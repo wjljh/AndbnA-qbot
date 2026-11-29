@@ -33,7 +33,12 @@ sys.path.insert(0, os.path.join(ROOT, "app", "src", "main", "python"))
 
 import bot_runner as br  # noqa: E402
 
-BASE = tempfile.mkdtemp(prefix="gm_test_")          # = filesDir
+# 真机布局：filesDir/localbots.json + filesDir/localbot 作 bot 根目录。
+# 夹具必须自己造出这两层：BASE 直接放在 /tmp 下时，_localbots_path 的「上一级」
+# 就落到 /tmp 本身，别人留在 /tmp/localbots.json 的残留会顶掉本夹具的名单。
+FILES_DIR = tempfile.mkdtemp(prefix="gm_test_")     # = filesDir
+BASE = os.path.join(FILES_DIR, "localbot")          # = filesDir/localbot（_base_dir）
+os.makedirs(BASE, exist_ok=True)
 BOT_A, BOT_B = "botA_appid", "botB_appid"
 NAME_A, NAME_B = "惜月", "大肥鱼"
 GID_A = "0FE14634BEA6824FA46E90118503AB56"          # 同一群，两个 bot 各一套 gid
@@ -169,6 +174,7 @@ def reset():
     with open(os.path.join(BASE, "llm.json"), "w", encoding="utf-8") as f:
         json.dump({"log_level": "detail"}, f)
     br._log_level_cache.clear()
+    br._roster_cache["stamp"] = None
     br._state["log"][:] = []
     br._seen_set.clear()
     del br._seen_ids[:]
@@ -206,7 +212,7 @@ def botdir(appid):
 def write_roster():
     rows = [{"appid": BOT_A, "name": NAME_A, "enabled": True},
             {"appid": BOT_B, "name": NAME_B, "enabled": True}]
-    with open(os.path.join(BASE, "localbots.json"), "w", encoding="utf-8") as f:
+    with open(os.path.join(FILES_DIR, "localbots.json"), "w", encoding="utf-8") as f:
         json.dump(rows, f, ensure_ascii=False)
 
 
@@ -1886,7 +1892,7 @@ def main():
     case_recall_timeout_split()
     reset()
     case_wired()
-    shutil.rmtree(BASE, ignore_errors=True)
+    shutil.rmtree(FILES_DIR, ignore_errors=True)
     bad = [r for r in RESULTS if not r[1]]
     print("\n==== 群管理：%d/%d 通过 ====" % (len(RESULTS) - len(bad), len(RESULTS)))
     return 0 if not bad else 1

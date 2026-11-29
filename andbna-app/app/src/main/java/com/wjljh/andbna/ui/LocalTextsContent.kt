@@ -381,8 +381,6 @@ fun LocalTextsContent(
                                         PanelTertiaryButton(text = "删", onClick = { deleteKeys(bot.appid, listOf(key)) })
                                     }
                                 },
-                                // 记忆页长按只进多选，不要 Tilt 那一歪
-                                feedback = false,
                             )
                         }
                     }

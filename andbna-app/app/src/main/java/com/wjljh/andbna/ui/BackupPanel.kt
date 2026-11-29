@@ -26,6 +26,7 @@ import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.theme.MiuixTheme.colorScheme
+import top.yukonga.miuix.kmp.layout.DialogMotion
 import top.yukonga.miuix.kmp.window.WindowDialog
 
 /**
@@ -111,6 +112,7 @@ fun BackupPanel(show: Boolean, onDismiss: () -> Unit) {
         show = show,
         title = "备份与恢复",
         onDismissRequest = onDismiss,
+        motion = DialogMotion.Glass,
         content = {
             Column(
                 modifier = Modifier.fillMaxWidth(),

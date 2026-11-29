@@ -80,6 +80,7 @@ import top.yukonga.miuix.kmp.basic.TopAppBar
 import top.yukonga.miuix.kmp.blur.LayerBackdrop
 import top.yukonga.miuix.kmp.blur.layerBackdrop
 import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
+import top.yukonga.miuix.kmp.glass.GlassTopAppBar
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.extended.More
 import top.yukonga.miuix.kmp.nav.core.NavDisplay
@@ -117,6 +118,9 @@ sealed interface Route : NavKey {
 
     /** 新建 bot 的独立页面（Bot 页的「+」/「添加」进来），结构与 BotEdit 同款。 */
     data object BotAdd : Route
+
+    /** 设置页「B 站登录」进来的二级页：二维码 / 登录态 / 昵称（转场与预测性返回同其它二级页）。 */
+    data object BiliLogin : Route
 }
 
 /**
@@ -223,6 +227,8 @@ private fun PanelAppContent(anchors: ToastAnchors) {
     // miuix-nav 的后栈：in-memory 即可（不涉及进程死亡恢复），所以不用 rememberNavBackStack
     // 新建 bot 后 +1：Bot 页据此重读 localbots.json（BotsPage 常驻，不重进就不会自己刷新）
     var botsRev by remember { mutableIntStateOf(0) }
+    // 从扫码页回来 +1：设置页据此重读登录态与昵称（登录/退出都发生在那个页面里）
+    var biliRev by remember { mutableIntStateOf(0) }
     val backStack = remember { navBackStackOf(Route.Main) }
     fun push(route: Route) {
         if (route !in backStack) backStack.add(route)
@@ -244,6 +250,8 @@ private fun PanelAppContent(anchors: ToastAnchors) {
         anchors.pageKey.value = routeKey.toString() + "#" + pagerState.currentPage
     }
 
+    // Expansion 转场要在组合里算（entry{} 的 lambda 不是 @Composable，不能就地调用）
+    val expand = navExpansion()
     CompositionLocalProvider(LocalMainPagerState provides mainPagerState) {
         NavDisplay(
             backStack = backStack,
@@ -269,6 +277,8 @@ private fun PanelAppContent(anchors: ToastAnchors) {
                     onOpenTexts = { push(Route.Texts) },
                     onOpenAbout = { push(Route.About) },
                     onOpenModelConfig = { push(Route.ModelConfig) },
+                    onOpenBili = { push(Route.BiliLogin) },
+                    biliRev = biliRev,
                     // 设置页「重看使用引导」：清标记 → 重新进引导（只 debug 包有这个入口）
                     onReplayOnboarding = {
                         OnboardStore.reset(ctx)
@@ -277,7 +287,7 @@ private fun PanelAppContent(anchors: ToastAnchors) {
                     },
                 )
             }
-            entry<Route.HeroDetail>(swipeDismiss = NavSwipeDirection.LeftToRight) {
+            entry<Route.HeroDetail>(transition = expand, swipeDismiss = NavSwipeDirection.LeftToRight) {
                 PredictiveBackGate(canPop = backStack.size > 1) { pop() }
                 HeroDetailScreen(
                     metrics = metrics,
@@ -289,18 +299,18 @@ private fun PanelAppContent(anchors: ToastAnchors) {
                     },
                 )
             }
-            entry<Route.Log>(swipeDismiss = NavSwipeDirection.LeftToRight) {
+            entry<Route.Log>(transition = expand, swipeDismiss = NavSwipeDirection.LeftToRight) {
                 PredictiveBackGate(canPop = backStack.size > 1) { pop() }
                 LogScreen(metrics) { pop() }
             }
             // 主题设置：kit 的 ColorPaletteScreen（它不是自带 Scaffold 的二级页，只是把 pop 灌进 composition local）
-            entry<Route.ThemePalette>(swipeDismiss = NavSwipeDirection.LeftToRight) {
+            entry<Route.ThemePalette>(transition = expand, swipeDismiss = NavSwipeDirection.LeftToRight) {
                 PredictiveBackGate(canPop = backStack.size > 1) { pop() }
                 CompositionLocalProvider(LocalPaletteBack provides { pop() }) {
                     ColorPaletteScreen()
                 }
             }
-            entry<Route.ModePick>(swipeDismiss = NavSwipeDirection.LeftToRight) {
+            entry<Route.ModePick>(transition = expand, swipeDismiss = NavSwipeDirection.LeftToRight) {
                 PredictiveBackGate(canPop = backStack.size > 1) { pop() }
                 ModePickScreen(
                     metrics = metrics,
@@ -317,27 +327,44 @@ private fun PanelAppContent(anchors: ToastAnchors) {
                     onBack = { pop() },
                 )
             }
-            entry<Route.About>(swipeDismiss = NavSwipeDirection.LeftToRight) {
+            entry<Route.About>(transition = expand, swipeDismiss = NavSwipeDirection.LeftToRight) {
                 PredictiveBackGate(canPop = backStack.size > 1) { pop() }
                 AboutScreen(metrics) { pop() }
             }
             // 模型配置：外壳由 ModelConfigScreen 自己给（顶栏 = 细线 Back + 标题，与关于页同款）
-            entry<Route.ModelConfig>(swipeDismiss = NavSwipeDirection.LeftToRight) {
+            entry<Route.ModelConfig>(transition = expand, swipeDismiss = NavSwipeDirection.LeftToRight) {
                 PredictiveBackGate(canPop = backStack.size > 1) { pop() }
                 ModelConfigScreen(metrics) { pop() }
             }
-            entry<Route.Texts>(swipeDismiss = NavSwipeDirection.LeftToRight) {
+            // B 站扫码登录：扫码页自带 Scaffold + 顶栏，整屏滑入 / 返回镜像由 NavDisplay 的
+            // kit 转场给（下层后退 + 变暗），预测性返回与其它二级页同一套 PredictiveBackGate
+            entry<Route.BiliLogin>(transition = expand, swipeDismiss = NavSwipeDirection.LeftToRight) {
+                PredictiveBackGate(canPop = backStack.size > 1) {
+                    pop()
+                    biliRev++
+                }
+                BiliLoginScreen(
+                    onBack = {
+                        pop()
+                        biliRev++
+                    },
+                )
+            }
+            entry<Route.Texts>(transition = expand, swipeDismiss = NavSwipeDirection.LeftToRight) {
                 PredictiveBackGate(canPop = backStack.size > 1) { pop() }
                 // 顶栏由 TextsPage 自己给（细线 MiuixIcons.Back + 标题，与关于页同款）
                 TextsPage(bottomInset = 0.dp) { pop() }
             }
-            entry<Route.Tasks>(swipeDismiss = NavSwipeDirection.LeftToRight) {
+            entry<Route.Tasks>(transition = expand, swipeDismiss = NavSwipeDirection.LeftToRight) {
                 route ->
                 PredictiveBackGate(canPop = backStack.size > 1) { pop() }
                 TasksScreen(metrics, route.appid) { pop() }
             }
             // Bot 详细配置：外壳由 BotEditScreen 自己给（顶栏 = 细线 Back + bot 名，与主题页同款）
-            entry<Route.BotEdit>(swipeDismiss = NavSwipeDirection.LeftToRight) {
+            entry<Route.BotEdit>(
+                transition = expand,
+                swipeDismiss = NavSwipeDirection.LeftToRight,
+            ) {
                 route ->
                 PredictiveBackGate(canPop = backStack.size > 1) { pop() }
                 // 返回时 +1：编辑页可能改了人格 / 名字，Bot 页那张卡要跟着重读
@@ -347,7 +374,7 @@ private fun PanelAppContent(anchors: ToastAnchors) {
                 }
             }
             // 新建 bot：独立页面（不再弹老对话框），结构与编辑页同款
-            entry<Route.BotAdd>(swipeDismiss = NavSwipeDirection.LeftToRight) {
+            entry<Route.BotAdd>(transition = expand, swipeDismiss = NavSwipeDirection.LeftToRight) {
                 PredictiveBackGate(canPop = backStack.size > 1) { pop() }
                 BotAddScreen(
                     metrics = metrics,
@@ -355,7 +382,7 @@ private fun PanelAppContent(anchors: ToastAnchors) {
                     onCreated = { botsRev++ },
                 )
             }
-            entry<Route.MemDetail>(swipeDismiss = NavSwipeDirection.LeftToRight) {
+            entry<Route.MemDetail>(transition = expand, swipeDismiss = NavSwipeDirection.LeftToRight) {
                 route ->
                 PredictiveBackGate(canPop = backStack.size > 1) { pop() }
                 var botTitle by remember(route.appid) { mutableStateOf("记忆") }
@@ -442,6 +469,8 @@ private fun MainTabs(
     onOpenTexts: () -> Unit,
     onOpenAbout: () -> Unit,
     onOpenModelConfig: () -> Unit,
+    onOpenBili: () -> Unit,
+    biliRev: Int,
     onReplayOnboarding: () -> Unit,
 ) {
     val ctx = LocalContext.current
@@ -488,6 +517,18 @@ private fun MainTabs(
         null
     }
 
+    // 顶栏玻璃（miuix-glass 的 GlassTopAppBar）也要消费同一张 backdrop，但它只跟「模糊」这一个
+    // 开关走，不要求液态底栏开着。底栏那层已经建了就共用（不多花一张离屏 layer），没建才另建。
+    val topBarBlurEnabled = LocalEnableBlur.current && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+    val glassBackdrop: LayerBackdrop? = backdrop ?: if (topBarBlurEnabled) {
+        rememberLayerBackdrop {
+            drawRect(surfaceColor)
+            drawContent()
+        }
+    } else {
+        null
+    }
+
     // 悬浮底栏：量一次它的真实占位（含导航条 inset），再 +12dp 安全距，
     // 作为「底部 content padding」交给每个页面的 LazyColumn（PanelScreen）。
     var barHeightPx by remember { mutableIntStateOf(0) }
@@ -521,7 +562,7 @@ private fun MainTabs(
         val contentModifier = if (materialMode) {
             Modifier.fillMaxSize().nestedScroll(materialScroll.nestedScrollConnection)
         } else {
-            val bd = backdrop
+            val bd = glassBackdrop
             Modifier.fillMaxSize()
                 .then(if (bd != null) Modifier.layerBackdrop(bd) else Modifier)
                 .nestedScroll(appBarScroll.nestedScrollConnection)
@@ -574,6 +615,8 @@ private fun MainTabs(
                             onOpenTexts = onOpenTexts,
                             onOpenAbout = onOpenAbout,
                             onOpenModelConfig = onOpenModelConfig,
+                            onOpenBili = onOpenBili,
+                            biliRev = biliRev,
                             onReplayOnboarding = onReplayOnboarding,
                         )
                     }
@@ -654,23 +697,46 @@ private fun MainTabs(
             contentWindowInsets = WindowInsets.systemBars.union(WindowInsets.displayCutout)
                 .only(WindowInsetsSides.Horizontal),
             topBar = {
-                TopAppBar(
-                    title = tabTitle,
-                    // 顶栏与页面同一底色：页面底换了色，顶栏还用主题 surface 就会在标题下留一道接缝
-                    color = surfaceColor,
-                    // 用户要求：顶栏任何状态下都显示当前页名，不再出现 AndbnA
-                    largeTitle = tabTitle,
-                    // 用户要求：去掉标题下的小字说明（root 托管 · N 个 bot 这类），状态页自己有 hero 展示
-                    subtitle = "",
-                    scrollBehavior = appBarScroll,
-                    actions = {
-                        IconButton(onClick = {
-                            scope.launch { pagerState.animateScrollToPage(3) }
-                        }) {
-                            Icon(MiuixIcons.More, contentDescription = "更多")
-                        }
-                    },
-                )
+                // 玻璃顶栏：内容滚到顶栏底下时压一条 OS4 渐进模糊带（miuix-glass 的 GlassTopAppBar）。
+                // 参数与下面的普通 TopAppBar 一一对应（标题 / 大标题 / 字号 / 折叠行为 / 动作按钮），
+                // 只把「底色」换成玻璃。backdrop 为 null（关了模糊 / 设备不支持 / 底栏玻璃没开也没建）
+                // 时整块退回原来的 TopAppBar，不留空白条、不改设计。
+                val bd = glassBackdrop
+                if (bd != null) {
+                    GlassTopAppBar(
+                        title = tabTitle,
+                        largeTitle = tabTitle,
+                        subtitle = "",
+                        backdrop = bd,
+                        progressiveBlur = true,
+                        scrollBehavior = appBarScroll,
+                        actions = {
+                            IconButton(onClick = {
+                                scope.launch { pagerState.animateScrollToPage(3) }
+                            }) {
+                                Icon(MiuixIcons.More, contentDescription = "更多")
+                            }
+                        },
+                    )
+                } else {
+                    TopAppBar(
+                        title = tabTitle,
+                        // 顶栏与页面同一底色：页面底换了色，顶栏还用主题 surface 就会在标题下留一道接缝
+                        color = surfaceColor,
+                        // 用户要求：顶栏任何状态下都显示当前页名，不再出现 AndbnA
+                        largeTitle = tabTitle,
+                        // 用户要求：去掉标题下的小字说明（root 托管 · N 个 bot 这类），状态页自己有 hero 展示
+                        subtitle = "",
+                        scrollBehavior = appBarScroll,
+                        actions = {
+                            IconButton(onClick = {
+                                scope.launch { pagerState.animateScrollToPage(3) }
+                            }) {
+                                Icon(MiuixIcons.More, contentDescription = "更多")
+                            }
+                        },
+                    )
+                }
             },
         ) { pad ->
             Box(
@@ -682,7 +748,7 @@ private fun MainTabs(
                 // 底栏被页面收走时（记忆页多选）留白只剩 12dp 安全距，不再空出胶囊那一截。
                 pages(miuixPageInset)
 
-                // kit 的液体玻璃胶囊底栏（FloatingBottomBar，内部由 BottomBarMiuix 驱动）。
+                // 底部玻璃胶囊（miuix-glass 的 GlassNavigationBar，由 BottomBarMiuix 驱动）。
                 // 外面这层 Box 只负责量它的真实占位高度，底栏自己不带背景，四周不会出现黑条。
                 if (barVisible) {
                     Box(

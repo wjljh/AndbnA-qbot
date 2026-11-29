@@ -11,6 +11,7 @@ import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.theme.MiuixTheme.colorScheme
+import top.yukonga.miuix.kmp.layout.DialogMotion
 import top.yukonga.miuix.kmp.window.WindowDialog
 
 /**
@@ -34,6 +35,7 @@ fun PanelConfirmDialog(
         show = show,
         title = title,
         onDismissRequest = onDismiss,
+        motion = DialogMotion.Glass,
         content = {
             Column(
                 modifier = Modifier.fillMaxWidth(),

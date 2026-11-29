@@ -50,6 +50,7 @@ import top.yukonga.miuix.kmp.nav.core.NavKey
 import top.yukonga.miuix.kmp.nav.core.navBackStackOf
 import top.yukonga.miuix.kmp.nav.core.rememberNavSystemCornerRadius
 import top.yukonga.miuix.kmp.nav.transition.NavSwipeDirection
+import top.yukonga.miuix.kmp.nav.transition.navTransitionSource
 import top.yukonga.miuix.kmp.preference.OverlayDropdownPreference
 import top.yukonga.miuix.kmp.preference.SwitchPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
@@ -98,6 +99,7 @@ fun GroupConfigScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
         val got = withContext(Dispatchers.IO) { GroupNames.fill(ctx, appid, r.map { it.id }) }
         if (got > 0) names = withContext(Dispatchers.IO) { GroupNames.load(ctx, appid) }
     }
+    val expand = navExpansion()
     NavDisplay(
         backStack = subStack,
         effects = NavDisplayEffects(cornerClipRadius = rememberNavSystemCornerRadius()),
@@ -117,7 +119,7 @@ fun GroupConfigScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
             )
         }
         // 单群设置：推入式 entry，侧滑时下层（列表）跟着露出来
-        entry<GroupSub.Edit>(swipeDismiss = NavSwipeDirection.LeftToRight) { route ->
+        entry<GroupSub.Edit>(transition = expand, swipeDismiss = NavSwipeDirection.LeftToRight) { route ->
             PredictiveBackGate(canPop = subStack.size > 1) { popSub() }
             GroupEditScreen(
                 metrics = metrics,
@@ -175,7 +177,7 @@ private fun GroupListPage(
                                 title = groupTitle(row.id, names[row.id]),
                                 summary = groupSummary(row.id, names[row.id]),
                                 icon = Icons.Filled.Forum,
-                                feedback = false,
+                                modifier = Modifier.navTransitionSource(route = GroupSub.Edit(row.id)),
                                 onClick = { onPick(row.id) },
                             )
                         }

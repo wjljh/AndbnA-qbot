@@ -2,12 +2,6 @@ package com.wjljh.andbna.ui.component.bottombar
 
 import android.os.Build
 import androidx.annotation.StringRes
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.asPaddingValues
-import androidx.compose.foundation.layout.defaultMinSize
-import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Dashboard
@@ -15,28 +9,23 @@ import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SmartToy
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.wjljh.andbna.R
 import com.wjljh.andbna.ui.LocalMainPagerState
-import com.wjljh.andbna.ui.component.FloatingBottomBar
-import com.wjljh.andbna.ui.component.FloatingBottomBarItem
 import com.wjljh.andbna.ui.theme.LocalEnableFloatingBottomBar
 import com.wjljh.andbna.ui.theme.LocalEnableFloatingBottomBarBlur
 import com.wjljh.andbna.ui.util.BlurredBar
-import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.NavigationBar
 import top.yukonga.miuix.kmp.basic.NavigationBarItem
 import top.yukonga.miuix.kmp.basic.NavigationItem
-import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.blur.Backdrop
 import top.yukonga.miuix.kmp.blur.LayerBackdrop
+import top.yukonga.miuix.kmp.glass.GlassNavigationBar
+import top.yukonga.miuix.kmp.glass.GlassNavigationItem
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 @Composable
@@ -51,13 +40,13 @@ fun BottomBarMiuix(
     val enableFloatingBottomBarBlur = LocalEnableFloatingBottomBarBlur.current &&
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
 
-    val items = BottomBarDestination.entries.map { destination ->
-        NavigationItem(
-            label = stringResource(destination.label),
-            icon = destination.icon,
-        )
-    }
     if (!enableFloatingBottomBar) {
+        val items = BottomBarDestination.entries.map { destination ->
+            NavigationItem(
+                label = stringResource(destination.label),
+                icon = destination.icon,
+            )
+        }
         BlurredBar(blurBackdrop) {
             NavigationBar(
                 modifier = modifier,
@@ -78,44 +67,27 @@ fun BottomBarMiuix(
             )
         }
     } else {
-        FloatingBottomBar(
-            modifier = modifier
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    onClick = {},
+        // 库 0.9.5-rc02 的 GlassNavigationBar（docs/components/glass/glassnavigationbar.md）。
+        // 点按与拖拽能共存的原因在库的结构里：四个 tab 只有 semantics(onClick) + focusable，
+        // 没有任何 clickable/pointerInput 子节点去消费 down/move；整条胶囊在 glassPanel 那一层
+        // 挂一个 pointerInput（awaitFirstDown(requireUnconsumed = false) → 跟手拖动 → 抬手
+        // onSelect(indexAt)）。同一个手势循环既负责点按也负责拖拽，不存在两套手势抢事件。
+        // backdrop == null（用户关了模糊 / 设备无 runtime shader）时库自己回落成
+        // surfaceContainer 不透明胶囊，不空白也不崩；渐显隐与描边仍由库默认值负责。
+        GlassNavigationBar(
+            items = BottomBarDestination.entries.map { destination ->
+                GlassNavigationItem(
+                    icon = destination.icon,
+                    label = stringResource(destination.label),
                 )
-                .padding(bottom = 12.dp + WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()),
-            selectedIndex = { mainState.selectedPage },
-            onSelected = { mainState.animateToPage(it) },
-            backdrop = backdrop,
-            tabsCount = items.size,
-            isBlurEnabled = enableFloatingBottomBarBlur,
-        ) {
-            items.forEachIndexed { index, item ->
-                FloatingBottomBarItem(
-                    onClick = {
-                        mainState.animateToPage(index)
-                    },
-                    modifier = Modifier.defaultMinSize(minWidth = 76.dp)
-                ) {
-                    Icon(
-                        imageVector = item.icon,
-                        contentDescription = item.label,
-                        tint = MiuixTheme.colorScheme.onSurface
-                    )
-                    Text(
-                        text = item.label,
-                        fontSize = 11.sp,
-                        lineHeight = 14.sp,
-                        color = MiuixTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Visible
-                    )
-                }
-            }
-        }
+            },
+            selectedIndex = mainState.selectedPage,
+            onSelect = { mainState.animateToPage(it) },
+            backdrop = backdrop.takeIf { enableFloatingBottomBarBlur },
+            // 底下的导航条 inset 交给库的 defaultWindowInsetsPadding（默认 true）处理，
+            // 这里只收左右各 12dp：胶囊贴着屏幕两侧时首尾两个 tab 太挤。
+            modifier = modifier.padding(horizontal = 12.dp),
+        )
     }
 }
 

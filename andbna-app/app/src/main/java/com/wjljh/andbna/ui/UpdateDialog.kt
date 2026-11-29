@@ -18,6 +18,7 @@ import com.wjljh.andbna.local.Updater
 import com.wjljh.andbna.ui.component.MarkdownText
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
+import top.yukonga.miuix.kmp.layout.DialogMotion
 import top.yukonga.miuix.kmp.window.WindowDialog
 
 /**
@@ -39,6 +40,7 @@ fun UpdateDialog(
         show = true,
         title = "新版 " + newer.versionName + "，你在用 " + current,
         onDismissRequest = onDismiss,
+        motion = DialogMotion.Glass,
         content = {
             Column(
                 modifier = Modifier.fillMaxWidth(),

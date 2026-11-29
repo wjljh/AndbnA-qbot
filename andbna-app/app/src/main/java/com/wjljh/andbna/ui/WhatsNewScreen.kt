@@ -9,6 +9,7 @@ import androidx.compose.ui.unit.dp
 import com.wjljh.andbna.BuildConfig
 import com.wjljh.andbna.ui.component.MarkdownText
 import top.yukonga.miuix.kmp.basic.TextButton
+import top.yukonga.miuix.kmp.layout.DialogMotion
 import top.yukonga.miuix.kmp.window.WindowDialog
 
 /**
@@ -281,6 +282,7 @@ fun WhatsNewScreen(onDismiss: () -> Unit) {
         show = true,
         title = "AndbnA " + BuildConfig.VERSION_NAME + " 更新说明",
         onDismissRequest = onDismiss,
+        motion = DialogMotion.Glass,
         content = {
             Column(
                 modifier = Modifier.fillMaxWidth(),

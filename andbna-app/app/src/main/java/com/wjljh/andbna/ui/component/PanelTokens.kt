@@ -269,9 +269,6 @@ object PanelTokens {
     val OnboardDetailToggleSize: TextUnit = 14.sp
     val OnboardDetailGlyph: Dp = 18.dp
 
-    /** 步骤切换 / 折叠展开的时长 300ms（spec 的 tween(300)）。 */
-    const val OnboardAnimMs: Int = 300
-
     /** 欢迎页「接下来 5 步」的序号列宽 22dp、行标题 15sp / 注脚 13sp。 */
     val OnboardStepIndexWidth: Dp = 22.dp
     val OnboardListTitleSize: TextUnit = 15.sp

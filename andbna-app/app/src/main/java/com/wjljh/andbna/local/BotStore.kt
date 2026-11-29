@@ -437,6 +437,44 @@ object BotStore {
         }
 
     /**
+     * 允许 bot 观看视频（默认关）：设置页「回复节奏 - 表情 / 图片库管理」卡里那一行。
+     *
+     * 与 [stickerEnabled] 同一套写法（缺键 → false，别让 getString 的默认值盖掉用户显式关闭）。
+     * prefs 存一份给界面读，llm.json 里再写一份 video_watch（Python 侧每条消息现读文件，不用重启）。
+     * 打开后 bot 才会去搜 B 站字幕＆标签和抖音标签。
+     */
+    var Context.videoWatch: Boolean
+        get() = sp(this).getString("video_watch", "0").orEmpty().trim() == "1"
+        set(v) {
+            sp(this).edit().putString("video_watch", if (v) "1" else "0").apply()
+        }
+
+    /** 每 bot 观看视频覆盖文件名（与 Python 侧同名）：{"enabled": true|false|null}，null = 跟随全局。 */
+    const val VIDEO_WATCH_CONF = "video_watch.json"
+
+    /** 本 bot 的覆盖文件路径（<botdir>/video_watch.json）。 */
+    fun videoWatchFile(ctx: Context, appid: String): File =
+        File(WordsStore.botDir(ctx, appid), VIDEO_WATCH_CONF)
+
+    /** 读覆盖：文件不在 / 读不出来 / enabled 是 null 或脏值，都当跟随全局。 */
+    fun videoWatchOverride(ctx: Context, appid: String): Boolean? {
+        val f = videoWatchFile(ctx, appid)
+        if (!f.isFile) return null
+        val o = try {
+            JSONObject(f.readText())
+        } catch (_: Exception) {
+            return null
+        }
+        return o.opt("enabled") as? Boolean
+    }
+
+    /** 写覆盖：null 写成显式 null（不是删键），Python 读到的就是「跟随全局」。 */
+    fun setVideoWatchOverride(ctx: Context, appid: String, value: Boolean?) {
+        val o = JSONObject().put("enabled", if (value == null) JSONObject.NULL else value)
+        writeAtomic(videoWatchFile(ctx, appid), o.toString(2))
+    }
+
+    /**
      * 自己发图频率的候选值：落盘就是这几个数（llm.json 的 sticker_every_n）。
      * -1 = 模型判断（发不发、发几张让它自己定），正的 = 每 N 条回复最多 1 张。
      */
@@ -663,6 +701,8 @@ object BotStore {
             // 发图节奏：隔几条回复发一张（-1 = 模型判断）/ 同一张图冷却多少分钟
             .put("sticker_every_n", ctx.stickerEveryN)
             .put("sticker_cooldown_min", ctx.stickerCooldownMin)
+            // 允许 bot 观看视频（默认 false）：开了才去搜 B 站字幕＆标签和抖音标签
+            .put("video_watch", ctx.videoWatch)
             // 全局每日上限：群配置「跟随全局」时 Python 侧读这一档（0 = 无上限）
             .put("daily_limit", ctx.dailyLimit)
             // 日志详细程度（simple / detail）：Python 写日志时按它决定是否带细节

@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
@@ -54,8 +55,10 @@ import com.wjljh.andbna.local.BotStore.masterWordGuard
 import com.wjljh.andbna.local.BotStore.nameHitAsCall
 import com.wjljh.andbna.local.BotStore.replyDelayMaxMs
 import com.wjljh.andbna.local.BotStore.replyDelayMinMs
+import com.wjljh.andbna.local.BiliAuth
 import com.wjljh.andbna.local.BotStore.stickerCooldownMin
 import com.wjljh.andbna.local.BotStore.stickerEveryN
+import com.wjljh.andbna.local.BotStore.videoWatch
 import com.wjljh.andbna.local.ModeStore
 import com.wjljh.andbna.local.PullBack
 import com.wjljh.andbna.local.RunMode
@@ -86,10 +89,12 @@ import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
+import top.yukonga.miuix.kmp.nav.transition.navTransitionSource
 import top.yukonga.miuix.kmp.preference.ArrowPreference
 import top.yukonga.miuix.kmp.preference.OverlayDropdownPreference
 import top.yukonga.miuix.kmp.preference.SwitchPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
+import top.yukonga.miuix.kmp.layout.DialogMotion
 import top.yukonga.miuix.kmp.window.WindowDialog
 
 /**
@@ -119,6 +124,10 @@ fun SettingsPage(
     onOpenAbout: () -> Unit = {},
     onOpenModelConfig: () -> Unit = {},
     onReplayOnboarding: () -> Unit = {},
+    /** B 站扫码页是 NavDisplay 的二级页（Route.BiliLogin），由 App 推栈 */
+    onOpenBili: () -> Unit = {},
+    /** 从扫码页回来 +1：设置页据此重读登录态与昵称（不用整页重进） */
+    biliRev: Int = 0,
     /** 当前运行模式由 App 统一持有：切换后立即重组，「自动拉回」那行该显示/隐藏不用重启 */
     mode: RunMode? = null,
 ) {
@@ -138,6 +147,7 @@ fun SettingsPage(
         onReplayOnboarding,
         onCustomDelay = { showCustomDelay = true },
         onCustomCool = { showCustomCool = true },
+        onOpenBili = onOpenBili,
     )
 
     // 「备份与恢复」小面板：就地弹，不新开二级页（导出 / 导入都在面板里完成）
@@ -176,21 +186,27 @@ fun SettingsPage(
     LaunchedEffect(visible) {
         if (visible) {
             vm.refreshArchive()
+            vm.refreshBili()
         }
     }
 
-    if (LocalUiMode.current == UiMode.Material) {
-        MaterialSettingsBody(
-            vm, actions, bottomInset, curMode,
-            onOpenBackup = { showBackup = true },
-            onOpenArchive = { showArchive = true },
-        )
-    } else {
-        MiuixSettingsBody(
-            vm, actions, bottomInset, curMode,
-            onOpenBackup = { showBackup = true },
-            onOpenArchive = { showArchive = true },
-        )
+    // 从扫码页回来（biliRev 变了）：登录态和昵称都可能变了，重读一次文件
+    LaunchedEffect(biliRev) { vm.refreshBili() }
+
+    Box(Modifier.fillMaxSize()) {
+        if (LocalUiMode.current == UiMode.Material) {
+            MaterialSettingsBody(
+                vm, actions, bottomInset, curMode,
+                onOpenBackup = { showBackup = true },
+                onOpenArchive = { showArchive = true },
+            )
+        } else {
+            MiuixSettingsBody(
+                vm, actions, bottomInset, curMode,
+                onOpenBackup = { showBackup = true },
+                onOpenArchive = { showArchive = true },
+            )
+        }
     }
 
     BackupPanel(show = showBackup, onDismiss = { showBackup = false })
@@ -257,6 +273,8 @@ private class SettingsActions(
     val onCustomDelay: () -> Unit = {},
     /** 「同一张图的冷却」里选「自定义…」：由页面弹分钟数面板（数值回写走 SettingsVm.putStickerCool） */
     val onCustomCool: () -> Unit = {},
+    /** 「B 站登录」：推 NavDisplay 的 Route.BiliLogin（转场 / 预测性返回由 App 那层给） */
+    val onOpenBili: () -> Unit = {},
 )
 
 /** 设置项的可变状态 + 落盘动作（两种结构共用同一份，切模式不会丢已填内容）。 */
@@ -393,6 +411,31 @@ private class SettingsVm(val ctx: Context, val scope: CoroutineScope) {
         ctx.stickerCooldownMin = v
         BotStore.writeLlmJson(ctx)
         AppToast.show("同一张图冷却：" + BotStore.stickerCooldownLabel(v))
+    }
+
+    // ── 允许 bot 观看视频（全局一档：prefs + llm.json 各一份）──
+    // 键与 Python 侧同名：video_watch（默认 false）。默认关，所以缺键读出来就是 false。
+    var videoWatch by mutableStateOf(ctx.videoWatch)
+    // B 站登录状态（只读文件在不在，页面里不显示 cookie）；进出扫码页各刷一次
+    var biliLogged by mutableStateOf(false)
+    // 昵称：只读 bili_user.txt（扫码页登录时写的），设置页不打接口
+    var biliName by mutableStateOf<String?>(null)
+
+    fun refreshBili() {
+        scope.launch {
+            val snapshot = withContext(Dispatchers.IO) {
+                BiliAuth.isLoggedIn(ctx) to BiliAuth.cachedName(ctx)
+            }
+            biliLogged = snapshot.first
+            biliName = if (snapshot.first) snapshot.second else null
+        }
+    }
+
+    fun switchVideoWatch(on: Boolean) {
+        videoWatch = on
+        ctx.videoWatch = on
+        BotStore.writeLlmJson(ctx)
+        AppToast.show(if (on) "观看视频开了：会去搜字幕和标签" else "观看视频关了：只看标题")
     }
 
     // ── 每日上限：5 个预设 +「无上限」+「自定义…」（选自定义就地输入数字）──
@@ -650,6 +693,7 @@ private fun MiuixSettingsBody(
             SettingsMiuixGroup {
                 ArrowPreference(
                     title = "主题设置",
+                    modifier = Modifier.navTransitionSource(route = Route.ThemePalette),
                     // 单行行（无副标题）：图标不要 -9dp 偏移，与标题同高
                     startAction = { SettingsRowIcon(Icons.Filled.Tune) },
                     onClick = actions.onOpenTheme,
@@ -662,6 +706,7 @@ private fun MiuixSettingsBody(
             SettingsMiuixGroup {
                 ArrowPreference(
                     title = "模型配置",
+                    modifier = Modifier.navTransitionSource(route = Route.ModelConfig),
                     summary = vm.llmSummary,
                     startAction = { SettingsRowIcon(Icons.Filled.Key) },
                     onClick = actions.onOpenModelConfig,
@@ -788,6 +833,29 @@ private fun MiuixSettingsBody(
                         if (i == vm.stickerCoolCustomIndex) actions.onCustomCool() else vm.pickStickerCool(i)
                     },
                 )
+                // 观看视频：全局一档（llm.json 的 video_watch，默认关）
+                SwitchPreference(
+                    title = VIDEO_CARD_TITLE,
+                    summary = VIDEO_CARD_SUMMARY,
+                    startAction = { SettingsRowIcon(Icons.Filled.PlayArrow) },
+                    checked = vm.videoWatch,
+                    onCheckedChange = { vm.switchVideoWatch(it) },
+                )
+                // B 站登录：右侧写登录状态，点开是扫码页
+                ArrowPreference(
+                    title = "B 站登录",
+                    modifier = Modifier.navTransitionSource(route = Route.BiliLogin),
+                    summary = BILI_SUMMARY,
+                    startAction = { SettingsRowIcon(Icons.Filled.Key) },
+                    endActions = {
+                        Text(
+                            text = biliStateText(vm.biliLogged, vm.biliName),
+                            fontSize = 15.sp,
+                            color = if (vm.biliLogged) PanelColors.primary else PanelColors.onSurfaceVariantSummary,
+                        )
+                    },
+                    onClick = actions.onOpenBili,
+                )
             }
             SettingsMiuixGroup {
                 SwitchPreference(
@@ -842,12 +910,14 @@ private fun MiuixSettingsBody(
             SettingsMiuixGroup {
                 ArrowPreference(
                     title = "人格 / 文案",
+                    modifier = Modifier.navTransitionSource(route = Route.Texts),
                     summary = "换角色预设，直接改文本文件",
                     startAction = { SettingsRowIcon(Icons.Filled.Person) },
                     onClick = actions.onOpenTexts,
                 )
                 ArrowPreference(
                     title = "日志",
+                    modifier = Modifier.navTransitionSource(route = Route.Log),
                     summary = "看日志，导出成文件",
                     startAction = { SettingsRowIcon(Icons.Filled.Notes) },
                     onClick = actions.onOpenLog,
@@ -866,6 +936,7 @@ private fun MiuixSettingsBody(
             SettingsMiuixGroup {
                 ArrowPreference(
                     title = "关于",
+                    modifier = Modifier.navTransitionSource(route = Route.About),
                     summary = "版本和开源致谢",
                     startAction = { SettingsRowIcon(Icons.Filled.Info) },
                     onClick = actions.onOpenAbout,
@@ -921,6 +992,20 @@ private const val JUDGE_CARD_RANDOM = "随机模式：模型判定配置不生�
 
 /** 表情 / 图片库节奏那张卡的标题（两套结构共用一份文案，属于全局设置）。 */
 private const val STICKER_CARD_TITLE = "回复节奏 - 表情 / 图片库管理"
+
+/** 「允许 bot 观看视频」那一行：开关名 + 副标题（两套结构同一份文案）。 */
+private const val VIDEO_CARD_TITLE = "允许 bot 观看视频"
+private const val VIDEO_CARD_SUMMARY = "是否允许 bot 搜索 B 站字幕＆标签和抖音标签"
+
+/** B 站登录那行右侧的状态字（cookie 内容绝不显示；昵称没有就只写已登录）。 */
+private fun biliStateText(logged: Boolean, name: String?): String = when {
+    !logged -> "未登录"
+    name.isNullOrBlank() -> "已登录"
+    else -> "已登录 · " + name
+}
+
+/** B 站登录那行的副标题（两套结构共用）：提醒用小号，别把大号拿去跑自动化。 */
+private const val BILI_SUMMARY = "建议用小号登录"
 
 /** 卡片底部的说明（原模型配置页那段，只把档位名换成 [JudgeLabels] 的叫法）。 */
 private const val JUDGE_CARD_NOTE =
@@ -1217,6 +1302,24 @@ private fun MaterialSettingsBody(
                         },
                     )
                 }
+                item {
+                    SegmentedSwitchItem(
+                        title = VIDEO_CARD_TITLE,
+                        summary = VIDEO_CARD_SUMMARY,
+                        icon = Icons.Filled.PlayArrow,
+                        checked = vm.videoWatch,
+                        onCheckedChange = { vm.switchVideoWatch(it) },
+                    )
+                }
+                item {
+                    SegmentedArrowItem(
+                        title = "B 站登录",
+                        summary = BILI_SUMMARY,
+                        icon = Icons.Filled.Key,
+                        value = biliStateText(vm.biliLogged, vm.biliName),
+                        onClick = actions.onOpenBili,
+                    )
+                }
             }
             SegmentedGroup(modifier = settingsGroupPadding()) {
                 item {
@@ -1411,6 +1514,7 @@ private fun DelayCustomDialog(
         show = show,
         title = "自定义回复延迟",
         onDismissRequest = onDismiss,
+        motion = DialogMotion.Glass,
         content = {
             Column(
                 modifier = Modifier.fillMaxWidth(),
@@ -1468,6 +1572,7 @@ private fun ArchiveDialog(
         show = show,
         title = "消息存档",
         onDismissRequest = onDismiss,
+        motion = DialogMotion.Glass,
         content = {
             Column(
                 modifier = Modifier.fillMaxWidth(),

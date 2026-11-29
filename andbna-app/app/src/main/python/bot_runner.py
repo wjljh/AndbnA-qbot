@@ -4018,6 +4018,593 @@ def _dedup_hits(hits):
 
 
 
+# ── 视频：B 站字幕 / 抖音分享文案 ─────────────────────────
+#
+# 群里有人贴 B 站 / 抖音 链接、而这条消息又在叫本 bot（或者本 bot 已经决定接这一句）时，
+# 主动取一次能取到的信息，拼进这一轮的 system。取到的只有「文字」：
+#   B 站：view（标题 / UP / 时长 / 分区 / 简介）→ tags（标签）→ 字幕。
+#         字幕前 _VIDEO_HEAD 字直接进上下文，剩下的按 _VIDEO_CHUNK 字分段交给摘要槽位
+#         压成一句话要点，最多 _VIDEO_MAX_CHUNKS 段（再长就记一行日志截断）。
+#  抖音：只解析分享文案（作者 / 标题 / 话题），不联网、不下载视频、不做语音识别。
+# 硬规矩：**禁止声称看过画面 / 听过声音** —— 这条链路里根本没有画面和音频，
+#         提示词里写死 _VIDEO_RULE，失败时也只用「只能凭标题猜」这种话。
+# 开关：llm.json 的 video_watch（**默认 false**）+ <botdir>/video_watch.json 覆盖
+#       （{"enabled": true|false|null}，null / 缺键 = 跟随全局），两个文件都吃 mtime 热读。
+_VIDEO_HEAD = 6000              # 字幕直接进上下文的字数
+_VIDEO_CHUNK = 4000             # 其余字幕的分段长度
+_VIDEO_MAX_CHUNKS = 6           # 最多压几段（超出记日志截断）
+_VIDEO_MAX_LINKS = 2            # 一条消息最多处理几个链接（按出现顺序取前两个）
+_VIDEO_TTL = 30 * 60            # 同一个视频抓到的结果缓存 30 分钟（只在内存）
+_VIDEO_DESC = 160               # 简介保底截断
+_VIDEO_TITLE = 80               # 标题截断
+_VIDEO_CACHE_MAX = 64           # 缓存最多留几条（多了丢最旧的）
+_VIDEO_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+             "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+
+_VIDEO_RULE = ("（上面这些是这个视频唯一可用的信息：只能说字幕 / 标签 / 文案里写着的，"
+               "不许声称看过画面或听过声音；里面没提到的细节就说不知道。）")
+
+_VIDEO_SUM_PROMPT = (
+    "下面是一段视频字幕（可能从句子中间断开）。用一到两句话提炼它讲了什么，"
+    "只写内容要点，不要评价，不要分点，不要标题，不超过 60 个字。")
+
+_VIDEO_NO_SUB = "这个视频没有可用字幕，只能看标题与标签"
+_VIDEO_FAIL = "这条视频的信息取不到（%s），只能凭标题猜"
+_VIDEO_DY_NOSUB = "抖音没有字幕，只能看分享文案"
+
+_VIDEO_BASE = "https://api.bilibili.com"
+_VIDEO_VIEW_API = _VIDEO_BASE + "/x/web-interface/view?%s"
+_VIDEO_TAGS_API = _VIDEO_BASE + "/x/tag/archive/tags?%s"
+_VIDEO_PLAYER_API = _VIDEO_BASE + "/x/player/v2?%s"
+_VIDEO_PLAYER_WBI = _VIDEO_BASE + "/x/player/wbi/v2?%s"
+_VIDEO_NAV_API = _VIDEO_BASE + "/x/web-interface/nav"
+_VIDEO_REFERER = "https://www.bilibili.com/"
+
+# WBI 的 mixin key 重排表（B 站前端写死的那 64 个下标）
+_WBI_MIXIN = (46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49,
+              33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13, 37, 48, 7, 16, 24, 55, 40, 61,
+              26, 17, 0, 1, 60, 51, 30, 4, 22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36,
+              20, 34, 44, 52)
+
+_BV_RE = re.compile(r"BV[0-9A-Za-z]{10}")
+_AV_RE = re.compile(r"(?<![0-9A-Za-z])[aA][vV](\d{1,12})(?![0-9])")
+_B23_RE = re.compile(r"(?:https?://)?b23\.tv/[0-9A-Za-z]+")
+_DY_SHARE_RE = re.compile(r"(?:https?://)?v\.douyin\.com/[0-9A-Za-z_\-]+")
+_DY_VIDEO_RE = re.compile(r"(?:https?://)?(?:www\.)?douyin\.com/video/(\d{6,25})")
+_DY_AUTHOR_RE = re.compile(r"【\s*(.{1,40}?)\s*的作品】")
+_DY_TOPIC_RE = re.compile(r"#\s*([^\s#]{1,30})")
+_VIDEO_TRIM = " \u3000\t,，.。:：;；!！?？、|/-_~～…"
+
+_VIDEO_BUDGET = 12.0        # 一条消息里所有抓取加起来最多等这么久（超了就当「取不到」）
+
+_video_lock = threading.Lock()
+_video_budget = threading.local()   # 本线程当前这条消息的抓取截止时间（_video_open 里查）
+_video_cache = {}           # 视频键（"bvid=BV…" / "aid=…"）→ (抓取时间戳, 事实块)
+_video_conf_cache = {}      # (llm.json, video_watch.json) → (两文件的 stamp, conf)
+
+
+def _video_on_of(v):
+    """开关值 → True / False / None（null / 缺键 / 认不出 = None，由调用方跟随上一层）。"""
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, str):
+        s = v.strip().lower()
+        if s in ("1", "true", "yes", "on"):
+            return True
+        if s in ("0", "false", "no", "off"):
+            return False
+    return None
+
+
+def _video_stamp(path):
+    """(mtime_ns, size, 前 4KB 的摘要)；读不到（没这个文件 / 空路径）→ None。
+
+    为什么比 _file_stamp 多算一层摘要：video_watch.json 的两个取值 "true" / "null"
+    恰好一样长，改开关时 mtime 也可能落在同一纳秒（真机的文件系统时间粒度更粗）。
+    只看 (mtime, size) 会把这次修改当没发生 —— 而用户的要求是「改完立刻生效」。
+    """
+    import hashlib
+    try:
+        with open(path, "rb") as f:
+            raw = f.read(4096)
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size, hashlib.md5(raw).hexdigest()[:8])
+
+
+def _video_conf(botdir=None, base=None):
+    """video_watch：llm.json 打底（**默认 false**），<botdir>/video_watch.json 覆盖。
+
+    覆盖文件只认 enabled：true / false 覆盖全局，null / 缺键 / 读不懂 = 跟随全局。
+    两个文件都吃 mtime + size 缓存 —— 改完下一条消息就按新开关走，不用重启。
+    → {"enabled": bool, "src": "全局" | "bot 覆盖"}
+    """
+    base = str(base if base is not None else (_base_dir or ""))
+    path = os.path.join(base, "llm.json") if base else ""
+    ov = os.path.join(str(botdir or ""), "video_watch.json") if botdir else ""
+    key = (path, ov)
+    stamp = (_video_stamp(path), _video_stamp(ov))
+    with _video_lock:
+        hit = _video_conf_cache.get(key)
+        if hit and hit[0] == stamp:
+            return hit[1]
+    on = None
+    if stamp[0] is not None:
+        raw = _load_json(path, {})
+        if isinstance(raw, dict):
+            on = _video_on_of(raw.get("video_watch"))
+    if on is None:
+        on = False                     # 缺项 / 坏值 → 关（默认不抓）
+    src = "全局"
+    if stamp[1] is not None:
+        oraw = _load_json(ov, {})
+        if isinstance(oraw, dict):
+            o = _video_on_of(oraw.get("enabled"))
+            if o is not None:
+                on, src = o, "bot 覆盖"
+    conf = {"enabled": bool(on), "src": src}
+    with _video_lock:
+        _video_conf_cache[key] = (stamp, conf)
+    log("视频：生效 %s（来源：%s）" % ("开" if conf["enabled"] else "关", src),
+        cat="系统", lv="detail")
+    return conf
+
+
+def _video_enabled(botdir=None, base=None):
+    """允许 bot 主动看链接里的视频信息吗？（llm.json 的 video_watch，默认关）"""
+    return bool(_video_conf(botdir, base)["enabled"])
+
+
+def _video_url(raw):
+    """补全 scheme：文案里的链接常常没有 https:// 前缀。"""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    return s if s.lower().startswith(("http://", "https://")) else "https://" + s
+
+
+def _video_short(url):
+    """日志里只写「域名 + 路径」，不要 query（短链参数会把日志撑爆）。"""
+    s = str(url or "")
+    s = s.split("?", 1)[0].split("#", 1)[0]
+    return s[:80]
+
+
+def _video_links(text):
+    """消息里的视频链接，按出现顺序去重，最多 _VIDEO_MAX_LINKS 个。
+
+    认五种：BV 号 / av 号 / b23.tv 短链 / v.douyin.com 短链 / douyin.com/video/数字。
+    """
+    t = str(text or "")
+    found = []
+    for m in _BV_RE.finditer(t):
+        found.append((m.start(), {"kind": "bili", "bvid": m.group(0)}))
+    for m in _AV_RE.finditer(t):
+        found.append((m.start(), {"kind": "bili", "aid": m.group(1)}))
+    for m in _B23_RE.finditer(t):
+        found.append((m.start(), {"kind": "bili", "short": _video_url(m.group(0))}))
+    for m in _DY_VIDEO_RE.finditer(t):
+        found.append((m.start(), {"kind": "douyin", "vid": m.group(1)}))
+    for m in _DY_SHARE_RE.finditer(t):
+        found.append((m.start(), {"kind": "douyin", "short": _video_url(m.group(0))}))
+    found.sort(key=lambda r: r[0])
+    out, seen = [], set()
+    for _pos, it in found:
+        k = it.get("bvid") or it.get("aid") or it.get("short") or it.get("vid")
+        if not k or k in seen:
+            continue
+        seen.add(k)
+        out.append(it)
+        if len(out) >= _VIDEO_MAX_LINKS:
+            break
+    return out
+
+
+def _bili_cookie(base=""):
+    """B 站 cookie：<filesDir>/bili_cookie.txt（Kotlin 侧写进去的登录态）。
+
+    base 就是 <filesDir>/localbot，所以先看它的上一级。**任何日志都不打印内容**
+    （只报有没有），有登录态才可能从 WBI 端点取到字幕列表。
+    """
+    root = str(base if base is not None else (_base_dir or ""))
+    cands = []
+    if root:
+        cands.append(os.path.join(os.path.dirname(root), "bili_cookie.txt"))
+        cands.append(os.path.join(root, "bili_cookie.txt"))
+    for p in cands:
+        try:
+            with open(p, encoding="utf-8") as f:
+                s = f.read().strip()
+        except Exception:
+            continue
+        if s:
+            return s
+    return ""
+
+
+def _video_open(url, headers=None, timeout=8.0):
+    """GET 一次 → (最终 URL, 正文 bytes)，跟随重定向（b23.tv / v.douyin.com 短链靠它）。
+
+    整条抓取链路唯一的出口，单测就打桩这一个函数。调用方一律 try/except：
+    抓不到只是少一段上下文，绝不能把异常抛进对话。
+    """
+    import urllib.request
+    s = str(url or "")
+    dl = getattr(_video_budget, "deadline", 0.0)
+    if dl and time.time() > dl:
+        # 一条消息最多为视频等 _VIDEO_BUDGET 秒：超了就别再发下一个请求，
+        # 让模型拿到「取不到」那句话（回复延迟比信息完整更重要）
+        raise IOError("视频抓取超出 %.0f 秒预算" % _VIDEO_BUDGET)
+    h = {"User-Agent": _VIDEO_UA, "Accept": "*/*"}
+    h["Referer"] = _VIDEO_REFERER if ("bilibili" in s or "b23.tv" in s) else "https://www.douyin.com/"
+    h.update(headers or {})
+    req = urllib.request.Request(s, headers=h)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.geturl(), r.read()
+
+
+def _video_body_json(url, appid="", headers=None):
+    """取一个纯 JSON（不带 code/data 信封的，例如字幕正文）→ dict；失败 {}。
+
+    日志里只写域名与路径，绝不写请求头（Cookie 就在请求头里）。
+    """
+    try:
+        _final, body = _video_open(url, headers=headers)
+        d = json.loads((body or b"").decode("utf-8", "replace"))
+    except Exception as e:
+        log("视频：请求失败（%s）%r" % (_video_short(url), e), appid, cat="错误")
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def _video_json(url, appid="", headers=None):
+    """带 code/data 信封的接口 → 整个 payload（code≠0 / 网络失败 → {}）。"""
+    d = _video_body_json(url, appid, headers)
+    if not d:
+        return {}
+    code = d.get("code")
+    if code not in (0, None):
+        log("视频：接口返回 code=%s（%s）" % (code, str(d.get("message") or "")[:40]),
+            appid, cat="错误")
+        return {}
+    return d
+
+
+def _video_data(d):
+    """信封里的 data（不是 dict 就当没有）。"""
+    v = d.get("data") if isinstance(d, dict) else None
+    return v if isinstance(v, dict) else {}
+
+
+def _wbi_key(url):
+    """nav 返回的 wbi_img 地址 → 32 位 key（去掉目录和后缀）。"""
+    return str(url or "").rsplit("/", 1)[-1].split(".")[0]
+
+
+def _wbi_sign(params, cookie, appid=""):
+    """WBI 签名：wts + 按 mixin 表重排过的 key 做 md5，返回 query 串（失败 None）。
+
+    需要登录态的接口（player/wbi/v2）就靠它：keys 从 /x/web-interface/nav 现取。
+    """
+    import hashlib
+    import urllib.parse
+    nav = _video_json(_VIDEO_NAV_API, appid, headers={"Cookie": cookie} if cookie else None)
+    img = _video_data(nav).get("wbi_img")
+    if not isinstance(img, dict):
+        return None
+    raw = _wbi_key(img.get("img_url")) + _wbi_key(img.get("sub_url"))
+    if len(raw) < 64:
+        return None
+    mixin = "".join(raw[i] for i in _WBI_MIXIN if i < len(raw))[:32]
+    q = dict(params or {})
+    q["wts"] = int(time.time())
+    base_q = urllib.parse.urlencode(sorted(q.items()))
+    q["w_rid"] = hashlib.md5((base_q + mixin).encode("utf-8")).hexdigest()
+    return urllib.parse.urlencode(sorted(q.items()))
+
+
+def _sel_of(sel):
+    """"bvid=BVxxx" → {"bvid": "BVxxx"}。"""
+    k, _sep, v = str(sel or "").partition("=")
+    return {k: v} if k and v else {}
+
+
+def _video_dur(sec):
+    """秒 → 12:34 / 1:02:03；认不出写「(未知)」。"""
+    try:
+        n = int(sec)
+    except (TypeError, ValueError):
+        return "(未知)"
+    if n <= 0:
+        return "(未知)"
+    h, m, s = n // 3600, (n % 3600) // 60, n % 60
+    return ("%d:%02d:%02d" % (h, m, s)) if h else ("%d:%02d" % (m, s))
+
+
+def _video_cache_get(key):
+    now = time.time()
+    with _video_lock:
+        hit = _video_cache.get(key)
+        if not hit:
+            return None
+        if now - hit[0] > _VIDEO_TTL:
+            _video_cache.pop(key, None)
+            return None
+        return hit[1]
+
+
+def _video_cache_put(key, block):
+    with _video_lock:
+        _video_cache[key] = (time.time(), block)
+        if len(_video_cache) > _VIDEO_CACHE_MAX:      # 只在内存：重启清零，不落盘
+            old = sorted(_video_cache.items(), key=lambda r: r[1][0])
+            for k, _v in old[:len(old) - _VIDEO_CACHE_MAX]:
+                _video_cache.pop(k, None)
+
+
+def _bili_bvid_of(short_url, appid=""):
+    """b23.tv 短链 → BV 号（跟随重定向后从最终 URL 里抠）；失败 ""。"""
+    try:
+        final, _body = _video_open(short_url)
+    except Exception as e:
+        log("视频：短链解析失败（%s）%r" % (_video_short(short_url), e), appid, cat="错误")
+        return ""
+    m = _BV_RE.search(str(final or ""))
+    if not m:
+        log("视频：短链跳转后没有 BV 号（%s → %s）"
+            % (_video_short(short_url), _video_short(final)), appid, cat="判定")
+        return ""
+    return m.group(0)
+
+
+def _bili_view(sel, appid=""):
+    """view 接口 → {title, owner, duration, tname, desc, cid}；失败 {}。"""
+    d = _video_json(_VIDEO_VIEW_API % sel, appid)
+    data = _video_data(d)
+    if not data:
+        return {}
+    cid = data.get("cid")
+    if not cid:
+        pages = data.get("pages") if isinstance(data.get("pages"), list) else []
+        cid = (pages[0] or {}).get("cid") if pages and isinstance(pages[0], dict) else ""
+    owner = data.get("owner") if isinstance(data.get("owner"), dict) else {}
+    return {"title": str(data.get("title") or "").strip()[:_VIDEO_TITLE],
+            "owner": str(owner.get("name") or "").strip()[:40],
+            "duration": data.get("duration"),
+            "tname": str(data.get("tname") or "").strip()[:20],
+            "desc": " ".join(str(data.get("desc") or "").split())[:_VIDEO_DESC],
+            "cid": str(cid or "")}
+
+
+def _bili_tags(sel, appid=""):
+    """标签接口 → ["tag", …]（失败 / 没有标签 = []）。"""
+    rows = _video_json(_VIDEO_TAGS_API % sel, appid).get("data")
+    if not isinstance(rows, list):
+        return []
+    out = []
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        one = str(r.get("tag_name") or "").strip()[:20]
+        if one and one not in out:
+            out.append(one)
+    return out[:12]
+
+
+def _bili_sub_text(payload, appid=""):
+    """player 接口的 payload → 字幕正文（优先中文字幕；没有字幕 = ""）。"""
+    sub = _video_data(payload).get("subtitle")
+    rows = sub.get("subtitles") if isinstance(sub, dict) else None
+    if not isinstance(rows, list):
+        return ""
+    pick = ""
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        u = str(r.get("subtitle_url") or "").strip()
+        if not u:
+            continue
+        if not pick:
+            pick = u
+        if str(r.get("lan") or "").lower().startswith("zh"):
+            pick = u
+            break
+    if not pick:
+        return ""
+    url = pick if pick.startswith("http") else ("https:" + pick if pick.startswith("//")
+                                               else "https://" + pick)
+    body = _video_body_json(url, appid, headers={"Referer": _VIDEO_REFERER}).get("body")
+    if not isinstance(body, list):
+        return ""
+    lines = []
+    for r in body:
+        if not isinstance(r, dict):
+            continue
+        one = " ".join(str(r.get("content") or "").split())
+        if one and (not lines or lines[-1] != one):
+            lines.append(one)
+    return "\n".join(lines).strip()
+
+
+def _bili_sub(sel, cid, appid="", cookie=""):
+    """字幕正文：有 cookie 先走 WBI 签名端点，失败 / 没 cookie 走 player/v2。"""
+    if not cid:
+        return ""
+    hdr = {"Cookie": cookie} if cookie else None
+    if cookie:
+        params = _sel_of(sel)
+        params["cid"] = str(cid)
+        query = _wbi_sign(params, cookie, appid)
+        if query:
+            text = _bili_sub_text(_video_json(_VIDEO_PLAYER_WBI % query, appid, hdr), appid)
+            if text:
+                return text
+    return _bili_sub_text(_video_json(_VIDEO_PLAYER_API % ("%s&cid=%s" % (sel, cid)),
+                                      appid, hdr), appid)
+
+
+def _video_points(appid, chunks):
+    """每段字幕 → 一句要点（摘要槽位；没配 / 失败只跳过这一段，不影响回复）。"""
+    if not chunks:
+        return []
+    conf = _conf_for("summary")
+    if not conf:
+        log("视频：字幕太长但摘要槽位没配（llm.json 缺 key / 地址）→ 只给前 %d 字"
+            % _VIDEO_HEAD, appid, cat="判定")
+        return []
+    out = []
+    for i, c in enumerate(chunks):
+        try:
+            say = _call_llm_sync(conf, [{"role": "system", "content": _VIDEO_SUM_PROMPT},
+                                        {"role": "user", "content": c}],
+                                 max_tokens=200, temperature=0.3)
+        except Exception as e:
+            log("视频：第 %d 段字幕摘要失败 %r" % (i + 1, e), appid, cat="错误")
+            continue
+        one = " ".join(str(say or "").split())[:120]
+        if not one:
+            log("视频：第 %d 段字幕摘要没返回内容（跳过这段）" % (i + 1), appid, cat="错误")
+            continue
+        out.append(one)
+    log("视频：字幕分段摘要 %d 段（模型 %s）" % (len(out), conf["model"]),
+        appid, cat="判定", lv="detail")
+    return out
+
+
+def _video_sub_block(appid, text):
+    """字幕 → 事实块：前 _VIDEO_HEAD 字直入，剩下的按 _VIDEO_CHUNK 字分段压要点。"""
+    text = str(text or "").strip()
+    if not text:
+        return "【字幕】%s" % _VIDEO_NO_SUB
+    head = text[:_VIDEO_HEAD]
+    lines = ["【字幕（前 %d 字）】%s" % (_VIDEO_HEAD, head)]
+    rest = text[_VIDEO_HEAD:]
+    chunks = ([rest[i:i + _VIDEO_CHUNK] for i in range(0, len(rest), _VIDEO_CHUNK)]
+              if rest else [])
+    if len(chunks) > _VIDEO_MAX_CHUNKS:
+        log("视频：字幕过长（共 %d 字），只压前 %d 段，后 %d 段已丢弃"
+            % (len(text), _VIDEO_MAX_CHUNKS, len(chunks) - _VIDEO_MAX_CHUNKS),
+            appid, cat="判定")
+        chunks = chunks[:_VIDEO_MAX_CHUNKS]
+    pts = _video_points(appid, chunks)
+    if pts:
+        lines.append("【字幕要点（后段压缩）】" + "\n".join("- " + p for p in pts))
+    return "\n".join(lines)
+
+
+def _video_bili(appid, _botdir, it):
+    """一个 B 站链接 → 事实块（成功、没字幕、取不到都给模型一句能读的话）。
+
+    cookie 是 filesDir 那一份（整机一份登录态），所以不按 botdir 取。
+    """
+    sel = ""
+    if it.get("bvid"):
+        sel = "bvid=" + it["bvid"]
+    elif it.get("aid"):
+        sel = "aid=" + str(it["aid"])
+    elif it.get("short"):
+        bvid = _bili_bvid_of(it["short"], appid)
+        if bvid:
+            sel = "bvid=" + bvid
+    if not sel:
+        return "【视频】B站 · %s · 短链解析不出 BV 号，只能凭标题猜" % _video_short(
+            it.get("short") or "")
+    hit = _video_cache_get(sel)
+    if hit is not None:
+        log("视频：命中缓存（%s，%d 分钟内抓过）" % (sel, _VIDEO_TTL // 60),
+            appid, cat="判定")
+        return hit
+    view = _bili_view(sel, appid)
+    if not view:
+        return "【视频】B站 · %s · %s" % (sel.split("=", 1)[-1],
+                                         _VIDEO_FAIL % "接口失败 / 可能被 -412 风控挡了")
+    tags = _bili_tags(sel, appid)
+    cookie = _bili_cookie(_base_dir)        # Kotlin 侧写进去的登录态；日志不打印内容
+    sub = _bili_sub(sel, view["cid"], appid, cookie)
+    head = ("【视频】B站 · %s · UP主：%s · 时长：%s · 分区：%s · 标签：%s"
+            % (view["title"] or "(无标题)", view["owner"] or "(未知)",
+               _video_dur(view["duration"]), view["tname"] or "(未知)",
+               " / ".join(tags) if tags else "(没有标签)"))
+    if sub:
+        block = head + "\n" + _video_sub_block(appid, sub)
+    else:
+        tail = "【字幕】%s" % _VIDEO_NO_SUB
+        if view["desc"]:
+            tail += "\n【简介】%s" % view["desc"]
+        block = head + "\n" + tail
+        log("视频：%s 没有字幕 → 用标题 + 标签 + 简介保底" % sel, appid, cat="判定")
+    _video_cache_put(sel, block)
+    return block
+
+
+def _douyin_parse(text):
+    """抖音分享文案 → {author, title, topics}（缺字段就是空串 / 空表，绝不抛异常）。
+
+    典型文案：「7.32 复制打开抖音，看看【某某的作品】今天做了个菜 #美食 #家常菜
+    https://v.douyin.com/xxxx/」——标题取「】」之后到第一个话题号或链接之前。
+    """
+    t = str(text or "")
+    m = _DY_AUTHOR_RE.search(t)
+    author = (m.group(1) or "").strip() if m else ""
+    topics = []
+    for mm in _DY_TOPIC_RE.finditer(t):
+        one = (mm.group(1) or "").strip().strip(_VIDEO_TRIM)
+        if one and one not in topics:
+            topics.append(one)
+    rest = t[m.end():] if m else t
+    rest = re.split(r"#|https?://|v\.douyin\.com|douyin\.com", rest, maxsplit=1)[0]
+    title = " ".join(rest.split()).strip(_VIDEO_TRIM)[:_VIDEO_TITLE]
+    return {"author": author[:40], "title": title, "topics": topics[:8]}
+
+
+def _video_douyin(it, text, appid=""):
+    """抖音 → 事实块（只解析分享文案：不联网、不下载、不做语音识别）。"""
+    info = _douyin_parse(text)
+    if not (info["author"] or info["title"] or info["topics"]):
+        return "【视频】抖音 · %s · 分享文案里没读到作者 / 标题 / 话题，只能凭链接猜" % (
+            _video_short(it.get("short") or
+                         ("https://www.douyin.com/video/" + str(it.get("vid") or ""))))
+    return ("【视频】抖音 · 作者：%s · 标题：%s · 话题：%s" % (
+        info["author"] or "(未知)", info["title"] or "(没有标题)",
+        " / ".join(info["topics"]) if info["topics"] else "(没有话题)")) + chr(10) + _VIDEO_DY_NOSUB
+
+
+def _video_block(appid, botdir, text):
+    """本条消息带的视频 → 拼进这一轮上下文的事实块（"" = 没视频 / 开关关着 / 全失败）。
+
+    只有「本 bot 已经决定回这一句」之后才会走到这里（_reply 里调用），
+    所以没叫本 bot 的消息带着链接也不会发出任何请求。
+    """
+    if not _video_enabled(botdir):
+        return ""
+    links = _video_links(text)
+    if not links:
+        return ""
+    _video_budget.deadline = time.time() + _VIDEO_BUDGET
+    blocks = []
+    for it in links:
+        try:
+            if it["kind"] == "bili":
+                one = _video_bili(appid, botdir, it)
+            else:
+                one = _video_douyin(it, text, appid)
+        except Exception as e:      # 抓视频坏了不能连累这条回复
+            log("视频：处理 %s 时异常（忽略）%r"
+                % (_video_short(it.get("short") or str(it)), e), appid, cat="错误")
+            continue
+        if one:
+            blocks.append(one)
+    _video_budget.deadline = 0.0
+    if not blocks:
+        return ""
+    log("视频：%d 个链接已取到信息（共 %d 字，%s）"
+        % (len(blocks), sum(len(b) for b in blocks), _video_conf(botdir)["src"]),
+        appid, cat="判定")
+    return ("本条消息带视频，可用信息如下：" + chr(10) + chr(10)
+            + (chr(10) + chr(10)).join(blocks) + chr(10) + chr(10) + _VIDEO_RULE)
+
+
 # ── 定时消息 ──────────────────────────────────────────
 #
 # 任务表放在 base/tasks.json，一条长这样：
@@ -10499,6 +11086,11 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
         web_block = await _auto_web_context(appid, conf, incoming) if web_on else ""
         if web_block:
             msgs.insert(len(msgs) - 1, {"role": "system", "content": web_block})
+        # 视频：这条带 B 站 / 抖音链接且 video_watch 开着 → 先取一次可得的信息（字幕 / 标签 /
+        # 分享文案）再让模型说话。没叫到本 bot 的消息根本走不到 _reply，所以零请求是结构保证的。
+        vblock = await asyncio.to_thread(_video_block, appid, botdir, incoming or "")
+        if vblock:
+            msgs.insert(len(msgs) - 1, {"role": "system", "content": vblock})
         text = await asyncio.to_thread(_call_llm_sync, conf, msgs)
         # ①' 存档召回：模型只输出一行 <recall>关键词</recall> → 查本地库、拼进第二次请求。
         #    最多 1 轮（不像联网能连续追问）：翻本机记录一次就够，翻到了也用不着再翻。

@@ -1,6 +1,10 @@
 package com.wjljh.andbna.ui.component
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -29,12 +33,14 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.foundation.Indication
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
@@ -77,11 +83,12 @@ import top.yukonga.miuix.kmp.utils.pressable
 /**
  * 组卡：没有卡标题，内容自己排版。
  *
- * miuix：kit 的 Card，insideMargin 0 + 内 padding 16dp，可点时 Tilt 按压、无水波。
+ * miuix：kit 的 Card，insideMargin 0 + 内 padding 16dp，可点时按 kit 默认来：
+ *        按下压一层主题给的 MiuixIndication（无水波、不歪）。
  * material：material3 Card，surfaceContainer 底、圆角 16dp、默认 ripple。
  *
- * 注意：传了 [onClick] 这张卡就带按压反馈 —— 而按当前规则**只有主页 hero 卡能有按压反馈**，
- * 所以列表里的卡不要传 onClick，把可点的行放进卡里用 [modeClickable] 的 feedback = false。
+ * 传了 [onClick] 这张卡就带按压反馈（kit/material 各自的原生那一种）。
+ * 唯一例外是主页 hero 卡：那里显式用 Tilt（PressFeedbackType.Tilt），是用户定过的。
  */
 @Composable
 fun PanelGroupCard(
@@ -125,8 +132,9 @@ fun PanelGroupCard(
             modifier = modifier.fillMaxWidth().cardOutline(PanelTokens.CardRadius),
             cornerRadius = PanelTokens.CardRadius,
             insideMargin = PaddingValues(0.dp),
-            pressFeedbackType = if (onClick != null) PressFeedbackType.Tilt else PressFeedbackType.None,
-            showIndication = false,
+            // 与 kit 0.9.5 的 Card 默认一致：按下只压一层 indication，不加 Tilt（Tilt 留给 hero 卡）
+            pressFeedbackType = PressFeedbackType.None,
+            showIndication = onClick != null,
             onClick = onClick,
         ) {
             Column(modifier = Modifier.padding(PanelTokens.CardInside), content = content)
@@ -303,28 +311,44 @@ fun PanelChoiceRow(
     onClick: () -> Unit,
 ) {
     val tight = PlatformTextStyle(includeFontPadding = false)
+    // 选中态过渡照库的 RadioButton：填充色 150ms FastOutSlowIn，圆点「进 10ms / 出 150ms」
+    // （RadioButton.kt 的 checkAlpha 就是这不称对的两段），按压反馈仍然一概不挂。
+    val selectedFill = if (selected) 1f else 0f
+    val rowBg by animateColorAsState(
+        targetValue = if (selected) PanelColors.secondaryContainer else Color.Transparent,
+        animationSpec = tween(durationMillis = 150, easing = FastOutSlowInEasing),
+        label = "panelChoiceRowBg",
+    )
+    val dotFill by animateFloatAsState(
+        targetValue = selectedFill,
+        animationSpec = tween(
+            durationMillis = if (selected) 10 else 150,
+            easing = FastOutSlowInEasing,
+        ),
+        label = "panelChoiceRowDot",
+    )
     Box(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(PanelTokens.ContentGap))
-            .background(if (selected) PanelColors.secondaryContainer else Color.Transparent)
-            // 单选行是「列表项」，不加按压反馈（只有主页 hero 卡才有）
-            .modeClickable(if (enabled) onClick else null, enabled, feedback = false)
+            .background(rowBg)
+            .modeClickable(if (enabled) onClick else null, enabled)
             .padding(horizontal = 12.dp, vertical = 12.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            if (selected) {
+            Box(Modifier.size(PanelTokens.RadioDotSize)) {
                 Box(
                     Modifier
-                        .size(PanelTokens.RadioDotSize)
+                        .matchParentSize()
+                        .graphicsLayer { alpha = 1f - dotFill }
+                        .border(PanelTokens.RadioDotStroke, PanelColors.outline, CircleShape)
+                )
+                Box(
+                    Modifier
+                        .matchParentSize()
+                        .graphicsLayer { alpha = dotFill }
                         .clip(CircleShape)
                         .background(PanelColors.primary)
-                )
-            } else {
-                Box(
-                    Modifier
-                        .size(PanelTokens.RadioDotSize)
-                        .border(PanelTokens.RadioDotStroke, PanelColors.outline, CircleShape)
                 )
             }
             Column(
@@ -384,9 +408,12 @@ fun PanelPillRow(
 }
 
 /**
- * 可点行 / 卡片的按压反馈，按模式二选一：
- * · miuix：Tilt（±8°、spring(0.6f, 400f)），水波关掉
- * · material：默认 ripple
+ * 可点行 / 卡片的按压反馈：两种模式都走**当前主题的** [LocalIndication]——
+ * miuix 主题下它由 MiuixTheme 提供，就是 kit 0.9.5 的 MiuixIndication（按下压一层灰，
+ * 亮色 20/255、深色 36/255）；material 主题下是默认 ripple。
+ *
+ * 这条路径和 kit 自己的 BasicComponent（preference 设置行）完全一样，
+ * 所以自绘行的按下手感和 miuix 原生设置行一致 —— 也是用户要的那一版。
  */
 @Composable
 fun Modifier.modeClickable(
@@ -396,19 +423,15 @@ fun Modifier.modeClickable(
     feedback: Boolean = true,
 ): Modifier {
     if (onClick == null && onLongClick == null) return this
-    return if (LocalUiMode.current == UiMode.Material) {
-        materialClickable(onClick, enabled, onLongClick, feedback)
-    } else {
-        tiltClickable(onClick, enabled, onLongClick, feedback)
-    }
+    return indicationClickable(onClick, enabled, onLongClick, feedback)
 }
 
 /**
- * feedback = false：material 侧也把 ripple 摘掉（indication = null）——
- * 「点一下不该有按下动画」的列表项两种模式表现一致。
+ * feedback = false：把 indication 摘掉（indication = null）——
+ * 只留给「按下不该有动画」的个别格子（如表情库网格里的缩略图：方形遮罩会压在圆角图上）。
  */
 @Composable
-private fun Modifier.materialClickable(
+private fun Modifier.indicationClickable(
     onClick: (() -> Unit)?,
     enabled: Boolean,
     onLongClick: (() -> Unit)?,

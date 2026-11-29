@@ -17,10 +17,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material3.BottomSheetDefaults
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -55,9 +51,11 @@ import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.Text
+import top.yukonga.miuix.kmp.layout.SheetMotion
 import top.yukonga.miuix.kmp.preference.OverlayDropdownPreference
 import top.yukonga.miuix.kmp.preference.SwitchPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
+import top.yukonga.miuix.kmp.window.WindowBottomSheet
 
 /**
  * 「模型配置」二级页（设置页那一行进来）。
@@ -587,28 +585,28 @@ fun ModelConfigScreen(metrics: Metrics, onBack: () -> Unit) {
         }
     }
 
-    // 底部选择卡片：ModalBottomSheet（现成组件，不自绘）+ miuix 的 BasicComponent 行
-    if (sheetFor.isNotBlank()) {
-        ModelPickSheet(
-            title = when (sheetFor) {
-                "vision" -> "选择识图模型"
-                "judge" -> "选择判定模型"
-                "summary" -> "选择摘要模型"
-                "search" -> "选择搜索模型"
-                else -> "选择主模型"
-            },
-            models = models,
-            current = when (sheetFor) {
-                "vision" -> visionModel
-                "judge" -> judgeModel
-                "summary" -> summaryModel
-                "search" -> searchModel
-                else -> mainModel
-            },
-            onPick = { pick(it) },
-            onDismiss = { sheetFor = "" },
-        )
-    }
+    // 底部选择卡片：miuix 的 WindowBottomSheet（motion = SheetMotion.Glass）+ miuix 的 BasicComponent 行
+    // 常驻组合、靠 show 开关：退出动画要留在组合里才播得完（material3 的 if 包法会直接抽掉）
+    ModelPickSheet(
+        show = sheetFor.isNotBlank(),
+        title = when (sheetFor) {
+            "vision" -> "选择识图模型"
+            "judge" -> "选择判定模型"
+            "summary" -> "选择摘要模型"
+            "search" -> "选择搜索模型"
+            else -> "选择主模型"
+        },
+        models = models,
+        current = when (sheetFor) {
+            "vision" -> visionModel
+            "judge" -> judgeModel
+            "summary" -> summaryModel
+            "search" -> searchModel
+            else -> mainModel
+        },
+        onPick = { pick(it) },
+        onDismiss = { sheetFor = "" },
+    )
 }
 
 /**
@@ -664,23 +662,24 @@ private fun SlotCard(
 /**
  * 从底部弹出的模型选择卡片。
  *
- * 用 Material3 的 ModalBottomSheet（现成组件，不自绘卡片形状 / 拖拽 / 遮罩），
- * 里面的候选行用 miuix 的 BasicComponent —— 与设置页同一个行样式。
+ * 用 miuix 的 WindowBottomSheet + [SheetMotion.Glass]（rc02 起这个参数才有）：进出、拖拽回落、
+ * 遮罩淡入淡出全部是库里的预设，这里不自绘卡片形状 / 拖拽 / 遮罩。
+ * 里面的候选行仍是 miuix 的 BasicComponent —— 与设置页同一个行样式。
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ModelPickSheet(
+    show: Boolean,
     title: String,
     models: List<String>,
     current: String,
     onPick: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    ModalBottomSheet(
+    WindowBottomSheet(
+        show = show,
         onDismissRequest = onDismiss,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        containerColor = MiuixTheme.colorScheme.surface,
-        dragHandle = { BottomSheetDefaults.DragHandle() },
+        motion = SheetMotion.Glass,
+        backgroundColor = MiuixTheme.colorScheme.surface,
     ) {
         Text(
             text = title,

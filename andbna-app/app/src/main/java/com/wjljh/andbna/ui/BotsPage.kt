@@ -42,6 +42,7 @@ import com.wjljh.andbna.ui.component.AppToast
 import com.wjljh.andbna.ui.component.PanelAnimatedNotice
 import com.wjljh.andbna.ui.component.PanelDangerSolidButton
 import com.wjljh.andbna.ui.component.PanelGroupCard
+import top.yukonga.miuix.kmp.nav.transition.navTransitionSource
 import com.wjljh.andbna.ui.component.PanelIconPillButton
 import com.wjljh.andbna.ui.component.PanelNotice
 import com.wjljh.andbna.ui.component.PanelPillRow
@@ -153,7 +154,10 @@ fun BotsPage(
             } else if (bots.isEmpty()) {
                 item(key = "empty") {
                     if (material) {
-                        SegmentedGroup(modifier = Modifier.segmentedGroupInsets()) {
+                        SegmentedGroup(
+                            modifier = Modifier.segmentedGroupInsets()
+                                .navTransitionSource(route = Route.BotAdd),
+                        ) {
                             item {
                                 SegmentedArrowItem(
                                     title = "还没有 bot",
@@ -164,7 +168,7 @@ fun BotsPage(
                             }
                         }
                     } else {
-                        PanelGroupCard {
+                        PanelGroupCard(modifier = Modifier.navTransitionSource(route = Route.BotAdd)) {
                             Text(
                                 text = "还没有 bot",
                                 fontSize = PanelTokens.EntityTitleSize,
@@ -229,8 +233,11 @@ fun BotsPage(
                         }
                     }
 
+                    // Expansion 的源锚点：卡片自己报 bounds，点击后二级页从这张卡展开
+                    val source = Modifier.navTransitionSource(route = Route.BotEdit(b.appid))
                     if (material) {
                         BotSegmentedGroup(
+                            modifier = source,
                             bot = b,
                             status = runtime[b.appid].orEmpty(),
                             onToggle = onToggle,
@@ -242,6 +249,7 @@ fun BotsPage(
                         )
                     } else {
                         BotCard(
+                            modifier = source,
                             bot = b,
                             status = runtime[b.appid].orEmpty(),
                             onToggle = onToggle,
@@ -333,6 +341,7 @@ fun BotsPage(
                 .align(Alignment.BottomEnd)
                 .padding(bottom = fabBottom, end = 20.dp)
                 .size(56.dp)
+                .navTransitionSource(route = Route.BotAdd)
                 .border(
                     width = 0.05.dp,
                     color = PanelColors.outline.copy(alpha = 0.5f),
@@ -366,6 +375,7 @@ fun BotsPage(
  */
 @Composable
 private fun BotSegmentedGroup(
+    modifier: Modifier = Modifier,
     bot: LocalBot,
     status: String,
     onToggle: (Boolean) -> Unit,
@@ -376,7 +386,7 @@ private fun BotSegmentedGroup(
     onConfirmDelete: () -> Unit,
 ) {
     val subtitle = botSubtitle(bot, status)
-    SegmentedGroup(modifier = Modifier.segmentedGroupInsets()) {
+    SegmentedGroup(modifier = modifier.segmentedGroupInsets()) {
         item {
             SegmentedRowItem(
                 title = bot.title,
@@ -408,6 +418,7 @@ private fun BotSegmentedGroup(
  */
 @Composable
 private fun BotCard(
+    modifier: Modifier = Modifier,
     bot: LocalBot,
     status: String,
     onToggle: (Boolean) -> Unit,
@@ -428,7 +439,7 @@ private fun BotCard(
     val summaryColor = PanelColors.onSurfaceVariantSummary
 
     Card(
-        modifier = Modifier.fillMaxWidth().cardOutline(PanelTokens.CardRadius),
+        modifier = modifier.fillMaxWidth().cardOutline(PanelTokens.CardRadius),
         cornerRadius = PanelTokens.CardRadius,
         insideMargin = PaddingValues(0.dp),
         // 整卡不可点：没有 onClick，也就不给按压反馈

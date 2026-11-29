@@ -71,6 +71,7 @@ import top.yukonga.miuix.kmp.nav.core.NavKey
 import top.yukonga.miuix.kmp.nav.core.navBackStackOf
 import top.yukonga.miuix.kmp.nav.core.rememberNavSystemCornerRadius
 import top.yukonga.miuix.kmp.nav.transition.NavSwipeDirection
+import top.yukonga.miuix.kmp.nav.transition.navTransitionSource
 import top.yukonga.miuix.kmp.preference.OverlayDropdownPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
@@ -125,6 +126,7 @@ fun GroupAdminScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
         names = n
         loaded = true
     }
+    val expand = navExpansion()
     NavDisplay(
         backStack = subStack,
         effects = NavDisplayEffects(cornerClipRadius = rememberNavSystemCornerRadius()),
@@ -148,7 +150,7 @@ fun GroupAdminScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
             )
         }
         // 单群规则页：推入式 entry，侧滑时下层（列表）跟着露出来
-        entry<AdminSub.Rule>(swipeDismiss = NavSwipeDirection.LeftToRight) { route ->
+        entry<AdminSub.Rule>(transition = expand, swipeDismiss = NavSwipeDirection.LeftToRight) { route ->
             PredictiveBackGate(canPop = subStack.size > 1) { popSub() }
             AdminRuleScreen(
                 metrics = metrics,
@@ -224,7 +226,7 @@ private fun AdminListPage(
                         title = adminGroupTitle(row.gid, names[row.gid]),
                         summary = adminGroupStatus(row),
                         icon = Icons.Filled.Forum,
-                        feedback = false,
+                        modifier = Modifier.navTransitionSource(route = AdminSub.Rule(row.gid)),
                         onClick = { onPick(row.gid) },
                     )
                 }

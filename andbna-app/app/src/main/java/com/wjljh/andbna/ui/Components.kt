@@ -1,6 +1,7 @@
 package com.wjljh.andbna.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -444,10 +445,10 @@ fun SuperRow(
         modifier = Modifier
             .fillMaxWidth()
             .then(
-                // 行不加按压反馈（只有主页 hero 卡才有）：把 ripple 的 indication 摘掉
+                // 按下反馈走主题的 LocalIndication（miuix 下就是 kit 0.9.5 的 MiuixIndication）
                 if (onClick != null) Modifier.clickable(
                     interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
+                    indication = LocalIndication.current,
                     onClick = onClick,
                 ) else Modifier
             )

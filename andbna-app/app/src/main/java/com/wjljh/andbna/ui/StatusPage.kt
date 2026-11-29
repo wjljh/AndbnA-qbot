@@ -93,6 +93,7 @@ import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.CardDefaults
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.Text
+import top.yukonga.miuix.kmp.nav.transition.navTransitionSource
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.utils.PressFeedbackType
 
@@ -291,6 +292,8 @@ private fun LocalStatusContent(
     PanelScreen(bottomInset) {
         item(key = "hero") {
             StatusHeroCard(
+                // 二级页 Route.HeroDetail 从这张卡展开
+                modifier = Modifier.navTransitionSource(route = Route.HeroDetail),
                 title = heroTitle,
                 subtitle = heroSubtitle,
                 modeLabel = heroMode,
@@ -501,6 +504,7 @@ private fun LocalStatusContent(
  */
 @Composable
 private fun StatusHeroCard(
+    modifier: Modifier = Modifier,
     title: String,
     subtitle: String,
     modeLabel: String,
@@ -519,7 +523,7 @@ private fun StatusHeroCard(
         else -> PanelColors.onSurfaceVariantSummary
     }
     Card(
-        modifier = Modifier.fillMaxWidth().cardOutline(PanelTokens.CardRadius),
+        modifier = modifier.fillMaxWidth().cardOutline(PanelTokens.CardRadius),
         cornerRadius = PanelTokens.CardRadius,
         insideMargin = androidx.compose.foundation.layout.PaddingValues(0.dp),
         colors = CardDefaults.defaultColors(color = StatusColors.surface(tone)),

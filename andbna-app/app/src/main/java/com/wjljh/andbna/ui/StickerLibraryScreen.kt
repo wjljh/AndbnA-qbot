@@ -76,6 +76,7 @@ import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.preference.OverlayDropdownPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
+import top.yukonga.miuix.kmp.layout.DialogMotion
 import top.yukonga.miuix.kmp.window.WindowDialog
 
 /**
@@ -561,6 +562,7 @@ private fun StickerEditDialog(
         show = show,
         title = if (item.desc.isBlank()) "填写描述，必填" else "编辑表情",
         onDismissRequest = onDismiss,
+        motion = DialogMotion.Glass,
         content = {
             Column(Modifier.fillMaxWidth()) {
                 if (thumb != null) {

@@ -7,6 +7,8 @@ plugins {
 android {
     namespace = "com.wjljh.andbna"
     compileSdk = 37
+    // miuix 0.9.5-rc02（及其带来的 Compose 1.13.0-rc01）的 AAR 元数据要求 compileSdk 37.2
+    compileSdkMinor = 2
     buildToolsVersion = "37.0.0"
 
     defaultConfig {
@@ -108,18 +110,33 @@ chaquopy {
     }
 }
 
+// 主题页的调色板依赖 material-kolor 4.1.1；miuix-glass 会把 material-color-utilities
+// 顶到 6.0.0，而 6.0.0 删掉了 DynamicScheme.Platform，release 包一进主题页就
+// NoClassDefFoundError（真机 2026-11-29 复现）。强制钉回 4.1.1。
+configurations.all {
+    resolutionStrategy {
+        force(
+            "com.materialkolor:material-color-utilities:4.1.1",
+            "com.materialkolor:material-color-utilities-android:4.1.1",
+        )
+    }
+}
+
 dependencies {
     implementation("androidx.core:core-ktx:1.19.1")
     implementation("androidx.activity:activity-compose:1.13.0")
     implementation("androidx.compose.material3:material3:1.5.0-beta01")
-    implementation("top.yukonga.miuix.kmp:miuix-ui-android:0.9.4")
-    implementation("top.yukonga.miuix.kmp:miuix-icons-android:0.9.4")
+    implementation("top.yukonga.miuix.kmp:miuix-ui-android:0.9.5-rc02")
+    implementation("top.yukonga.miuix.kmp:miuix-icons-android:0.9.5-rc02")
     // 设置行组件（ArrowPreference / SwitchPreference / OverlayDropdownPreference）
-    implementation("top.yukonga.miuix.kmp:miuix-preference-android:0.9.4")
+    implementation("top.yukonga.miuix.kmp:miuix-preference-android:0.9.5-rc02")
     // kit 的 FloatingBottomBar（液体玻璃胶囊底栏）依赖 miuix 的 blur 模块
-    implementation("top.yukonga.miuix.kmp:miuix-blur-android:0.9.4")
+    implementation("top.yukonga.miuix.kmp:miuix-blur-android:0.9.5-rc02")
     // 二级页转场：miuix-nav 的 NavDisplay / NavDisplayEffects（与 SukiSU 同一支）
-    implementation("top.yukonga.miuix.kmp:miuix-nav-android:0.9.4")
+    implementation("top.yukonga.miuix.kmp:miuix-nav-android:0.9.5-rc02")
+    // 玻璃材质（GlassTopAppBar / GlassCard / GlassTabRow…）：0.9.5 的视觉主力，
+    // 不在 miuix-ui 的传递依赖里，必须单独声明（它会自己带 blur/material/ui）
+    implementation("top.yukonga.miuix.kmp:miuix-glass-android:0.9.5-rc02")
     // 常规行图标（SukiSU 也是 Compose + Miuix 图标混用）
     implementation("androidx.compose.material:material-icons-core:1.7.8")
     // hero 状态图标要与 SukiSU 一致（Icons.Rounded.CheckCircleOutline）：圆环+勾，
@@ -135,4 +152,7 @@ dependencies {
     // Shizuku：ADB 模式靠它把命令提到 shell 权限去跑（不需要 root）
     implementation("dev.rikka.shizuku:api:13.1.5")
     implementation("dev.rikka.shizuku:provider:13.1.5")
+
+    // B 站扫码登录画二维码：只要纯 Java 的 zxing core（不带 android-embedded / 相机）
+    implementation("com.google.zxing:core:3.5.3")
 }

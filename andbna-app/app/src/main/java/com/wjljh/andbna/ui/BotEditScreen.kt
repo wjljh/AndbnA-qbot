@@ -60,6 +60,7 @@ import com.wjljh.andbna.local.BotStore.llmKey
 import com.wjljh.andbna.local.BotStore.llmModel
 import com.wjljh.andbna.local.BotStore.replyDelayMaxMs
 import com.wjljh.andbna.local.BotStore.replyDelayMinMs
+import com.wjljh.andbna.local.BotStore.videoWatch
 import com.wjljh.andbna.local.LocalBot
 import com.wjljh.andbna.local.PersonaAssets
 import com.wjljh.andbna.local.StickerStore
@@ -99,6 +100,7 @@ import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.basic.TextField
 import top.yukonga.miuix.kmp.basic.TopAppBar
+import top.yukonga.miuix.kmp.layout.DialogMotion
 import top.yukonga.miuix.kmp.window.WindowDialog
 import top.yukonga.miuix.kmp.preference.OverlayDropdownPreference
 import top.yukonga.miuix.kmp.icon.MiuixIcons
@@ -112,6 +114,7 @@ import top.yukonga.miuix.kmp.nav.core.NavKey
 import top.yukonga.miuix.kmp.nav.core.navBackStackOf
 import top.yukonga.miuix.kmp.nav.core.rememberNavSystemCornerRadius
 import top.yukonga.miuix.kmp.nav.transition.NavSwipeDirection
+import top.yukonga.miuix.kmp.nav.transition.navTransitionSource
 
 /**
  * Bot 编辑页内部的二级页（群配置 / 群管理 / 表情图片库）。
@@ -193,6 +196,11 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
     // 群里自动接话的**按 bot 覆盖**（BotStore.group_autochat_override）：""=跟随全局 / "1"=开 / "0"=关。
     // 组合期不读 prefs，等下面 IO 回来再填；生效优先级见 bot_runner._group_autochat_state。
     var autochatOverride by remember(appid) { mutableStateOf("") }
+
+    // 观看视频的按 bot 覆盖（<botdir>/video_watch.json）：null=跟随全局 / true / false
+    var videoWatchOverride by remember(appid) { mutableStateOf<Boolean?>(null) }
+    /** 全局观看视频（"跟随全局 · 现在 开/关" 里那一个字用） */
+    var globalVideoWatch by remember { mutableStateOf(false) }
 
     // 回复判定三档覆盖（localbots.json 的 judge_level_override）：""=跟随全局 / conservative / normal / eager
     var judgeOverride by remember(appid) { mutableStateOf("") }
@@ -278,6 +286,9 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
         judgeOverride = loaded?.judgeLevelOverride.orEmpty()
         delayMinMs = loaded?.replyDelayMinMs ?: 0
         delayMaxMs = loaded?.replyDelayMaxMs ?: 0
+        // 观看视频：本 bot 的覆盖（null = 跟随全局）+ 全局那一档
+        videoWatchOverride = withContext(Dispatchers.IO) { BotStore.videoWatchOverride(ctx, appid) }
+        globalVideoWatch = withContext(Dispatchers.IO) { ctx.videoWatch }
         globalJudge = withContext(Dispatchers.IO) { ctx.llmJudgeLevel }
         globalDelayMin = withContext(Dispatchers.IO) { ctx.replyDelayMinMs }
         globalDelayMax = withContext(Dispatchers.IO) { ctx.replyDelayMaxMs }
@@ -589,8 +600,8 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(min = PanelMetrics.RowMinHeight)
-                        // 列表入口：不加按压反馈（只有主页 hero 卡才有）
-                        .modeClickable(onClick = { openSub(BotSub.Stickers) }, feedback = false),
+                        .navTransitionSource(route = BotSub.Stickers)
+                        .modeClickable(onClick = { openSub(BotSub.Stickers) }),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(Modifier.weight(1f)) {
@@ -619,6 +630,29 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                         modifier = Modifier.size(PanelMetrics.RowIconSize),
                     )
                 }
+            }
+            Spacer(Modifier.height(PanelTokens.CardSpacing))
+
+            // ⑥″ 观看视频：按 bot 的三态覆盖（跟随全局 / 开 / 关）。改完立刻写文件，
+            //     不用点保存 —— Python 侧每条消息现读 <botdir>/video_watch.json。
+            BotFormSection(title = "观看视频") {
+                OverlayDropdownPreference(
+                    insideMargin = PanelTokens.PrefInside,
+                    title = "观看视频",
+                    summary = "搜不搜字幕和标签，右边是实际档",
+                    items = videoWatchLabels(globalVideoWatch),
+                    selectedIndex = videoWatchIndex(videoWatchOverride),
+                    onSelectedIndexChange = { i ->
+                        val v = videoWatchValue(i)
+                        videoWatchOverride = v
+                        BotStore.setVideoWatchOverride(ctx, appid, v)
+                        msg = "观看视频：" + when (v) {
+                            null -> "跟随全局"
+                            true -> "开"
+                            false -> "关"
+                        }
+                    },
+                )
             }
             Spacer(Modifier.height(PanelTokens.CardSpacing))
 
@@ -850,7 +884,7 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                 PanelArrowRow(
                     title = "按群单独设置",
                     summary = "单独拧开关，没配过的群跟上面的走",
-                    feedback = false,
+                    modifier = Modifier.navTransitionSource(route = BotSub.Groups),
                     onClick = { openSub(BotSub.Groups) },
                 )
             }
@@ -862,8 +896,8 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(min = PanelMetrics.RowMinHeight)
-                        // 列表入口：不加按压反馈（只有主页 hero 卡才有）
-                        .modeClickable(onClick = { openSub(BotSub.Admin) }, feedback = false),
+                        .navTransitionSource(route = BotSub.Admin)
+                        .modeClickable(onClick = { openSub(BotSub.Admin) }),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(Modifier.weight(1f)) {
@@ -919,10 +953,10 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
         }
     }
 
-    // 本页 / 群配置 / 群管理 / 表情图片库：同一条 NavDisplay 通道 —— 转场就是 App 层其它二级页
-    // 那份库里默认的 NavTransitions.MiuixDefault（整屏滑入 + 下层视差 + 暗幕，程序化 500ms），
-    // 这里不传 transition 参数，避免出现第二种口径。
+    // 本页 / 群配置 / 群管理 / 表情图片库：同一条 NavDisplay 通道，转场与 App 层二级页同源
+    // （navExpansion()：从被点的卡片展开；拿不到锚点时库自己退回滑入）。
     // 用本层自己的栈而不是往 App 的栈上 push：编辑页状态全在 remember 里，被新 entry 盖掉会丢。
+    val expand = navExpansion()
     NavDisplay(
         backStack = subStack,
         effects = NavDisplayEffects(cornerClipRadius = rememberNavSystemCornerRadius()),
@@ -976,15 +1010,15 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
         }
 
         // 三个子页：onBack 只回本层，进退都交给 NavDisplay（转场与 App 层二级页同源）
-        entry<BotSub.Groups>(swipeDismiss = NavSwipeDirection.LeftToRight) {
+        entry<BotSub.Groups>(transition = expand, swipeDismiss = NavSwipeDirection.LeftToRight) {
             PredictiveBackGate(canPop = subStack.size > 1) { popSub() }
             GroupConfigScreen(metrics = metrics, appid = appid) { popSub() }
         }
-        entry<BotSub.Admin>(swipeDismiss = NavSwipeDirection.LeftToRight) {
+        entry<BotSub.Admin>(transition = expand, swipeDismiss = NavSwipeDirection.LeftToRight) {
             PredictiveBackGate(canPop = subStack.size > 1) { popSub() }
             GroupAdminScreen(metrics = metrics, appid = appid) { popSub() }
         }
-        entry<BotSub.Stickers>(swipeDismiss = NavSwipeDirection.LeftToRight) {
+        entry<BotSub.Stickers>(transition = expand, swipeDismiss = NavSwipeDirection.LeftToRight) {
             PredictiveBackGate(canPop = subStack.size > 1) { popSub() }
             StickerLibraryScreen(metrics = metrics, appid = appid, botName = title) { popSub() }
         }
@@ -1429,6 +1463,27 @@ private fun GreetSlotRow(
 /** 「群里自动接话」三态的下拉文案：与 BotStore.group_autochat_override 的三个取值一一对应。 */
 private val AUTOCHAT_LABELS = listOf("跟随全局", "开", "关")
 
+/**
+ * 「观看视频」三态的下拉文案：第 0 项把全局实际档写进去（与判定那行同一个写法），
+ * 落盘是 <botdir>/video_watch.json 的 enabled（null / 缺文件 = 跟随全局）。
+ */
+private fun videoWatchLabels(globalOn: Boolean): List<String> =
+    listOf("跟随全局 · 现在 " + if (globalOn) "开" else "关", "开", "关")
+
+/** 落盘值 → 下拉下标（null 跟随 / true 开 / false 关）。 */
+private fun videoWatchIndex(value: Boolean?): Int = when (value) {
+    true -> 1
+    false -> 2
+    null -> 0
+}
+
+/** 下拉下标 → 落盘值（0 = 显式 null，Python 侧读到的就是跟随全局）。 */
+private fun videoWatchValue(index: Int): Boolean? = when (index) {
+    1 -> true
+    2 -> false
+    else -> null
+}
+
 /** 落盘值 → 下拉下标（"" 跟随 / "1" 开 / "0" 关，脏值一律按跟随）。 */
 private fun autochatIndex(value: String): Int = when (value.trim()) {
     "1" -> 1
@@ -1533,6 +1588,7 @@ private fun BotDelayDialog(
         show = show,
         title = "回复延迟 · 本 bot",
         onDismissRequest = onDismiss,
+        motion = DialogMotion.Glass,
         content = {
             Column(Modifier.fillMaxWidth()) {
                 Text(

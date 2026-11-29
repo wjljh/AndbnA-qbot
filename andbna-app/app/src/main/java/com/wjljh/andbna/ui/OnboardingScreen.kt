@@ -9,13 +9,10 @@ import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.AnimatedContentTransitionScope
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.ContentTransform
-import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateContentSize
-import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.SpringSpec
+import androidx.compose.animation.core.TweenSpec
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -23,9 +20,6 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -99,6 +93,8 @@ import top.yukonga.miuix.kmp.nav.core.NavDisplayEffects
 import top.yukonga.miuix.kmp.nav.core.NavKey
 import top.yukonga.miuix.kmp.nav.core.navBackStackOf
 import top.yukonga.miuix.kmp.nav.core.rememberNavSystemCornerRadius
+import top.yukonga.miuix.kmp.nav.transition.NavMotion
+import top.yukonga.miuix.kmp.nav.transition.NavSettleSpec
 import top.yukonga.miuix.kmp.nav.transition.NavSwipeDirection
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.extended.ChevronForward
@@ -126,16 +122,36 @@ import top.yukonga.miuix.kmp.icon.extended.Tune
  * 三态：通过 / 未通过 / 未检测，未通过都带一句「下一步做什么」，并且可以「重新检测」。
  *
  * 版式（只换视觉，逻辑与文案事实不变）：
- *  · 顶上 3dp 细进度条，宽度 animateFloatAsState(spring(StiffnessLow))；
+ *  · 顶上 3dp 细进度条，宽度 animateFloatAsState(libSettleSpring())；
  *  · 每步「大图标 + 27sp 大标题 + 15sp/22sp 说明」的 hero 区，上下各 24dp；
- *  · 步骤切换走 AnimatedContent，方向由 targetState 与 initialState 比较：
- *    slideInHorizontally(±宽/6) + fadeIn / slideOutHorizontally(∓宽/6) + fadeOut，tween(300)；
- *  · 第 ④ 步结果卡三态配色，卡高变化 animateContentSize(spring)，
+ *  · 步骤切换就是库的 NavDisplay 推栈（NavTransitions.MiuixDefault），方向与二级页同源；
+ *    页内元素（进度条 / 「上一步」淡入 / 详细信息展开 / 箭头旋转）库没有对应组件，
+ *    参数一律读 NavMotion.Default（spring 1.0/146、tween 500ms + NavSettleEasing(0.8,0.95)），不自己拍；
+ *  · 第 ④ 步结果卡三态配色，卡高变化 animateContentSize(libSettleSpring())，
  *    原始返回值收进默认收起的「详细信息」（PanelNotice mono）；
  *  · 第 ⑥ 步一张三行小结卡（保活方式 / 电池白名单 / 模型），行首通过或不通过的图标。
  */
 private const val STEPS = 6
 private val STEP_TITLES = listOf("欢迎", "@ 规则", "保活方式", "权限检测", "模型配置", "完成")
+
+/**
+ * 引导页页内动效的两条参数：**直接读库**，不在本文件里再造一套曲线。
+ *
+ *  · 手势落位 / 挤压回弹 = miuix-nav 的 NavMotion.Default.commit（rc02：spring(damping 1.0, stiffness 146)）
+ *  · 程序化推栈 = miuix-nav 的 NavMotion.Default.programmatic（rc02：tween(500ms, NavSettleEasing(0.8, 0.95))）
+ *
+ * 步骤之间的整屏转场本来就走库的 NavDisplay（NavTransitions.MiuixDefault），这里只服务页内元素
+ * ——库没有「元素淡入 / 折叠展开」的组件，所以只对齐参数，不是我方自定的时长。
+ */
+private fun <T> libSettleSpring(): SpringSpec<T> =
+    (NavMotion.Default.commit as? NavSettleSpec.Spring)
+        ?.let { spring(it.dampingRatio, it.stiffness) }
+        ?: spring()
+
+private fun <T> libSettleTween(): TweenSpec<T> =
+    (NavMotion.Default.programmatic as? NavSettleSpec.Tween)
+        ?.let { tween(it.durationMillis, easing = it.easing) }
+        ?: tween()
 
 /** 每一步 hero 的图形与三态图标：全部取自 MiuixIcons，顶层建一次（不在 Composable 里现场构造 Vector）。 */
 private object OnboardIcons {
@@ -350,8 +366,8 @@ fun OnboardingScreen(onFinish: () -> Unit) {
             ) {
                 AnimatedVisibility(
                     visible = step > 0,
-                    enter = fadeIn(tween(PanelTokens.OnboardAnimMs)),
-                    exit = fadeOut(tween(PanelTokens.OnboardAnimMs)),
+                    enter = fadeIn(libSettleTween()),
+                    exit = fadeOut(libSettleTween()),
                 ) {
                     Box(Modifier.padding(end = PanelTokens.ButtonGap)) {
                         PanelSecondaryButton(text = "上一步", onClick = { popStep() })
@@ -467,7 +483,7 @@ private fun OnboardHeader(step: Int, onSkip: () -> Unit) {
     // 进度 = (step + 1) / 5，低刚度 spring：走一步条子慢慢推过去，不弹
     val progress by animateFloatAsState(
         targetValue = (step + 1).toFloat() / STEPS.toFloat(),
-        animationSpec = spring(stiffness = Spring.StiffnessLow),
+        animationSpec = libSettleSpring(),
         label = "onboard-progress",
     )
     Column(
@@ -772,7 +788,7 @@ private fun ColumnScope.ProbeStep(
     // 三态换色 + 卡高变化都平滑：换状态时卡片自己 animateContentSize 长高/缩短
     PanelGroupCard(
         modifier = Modifier.animateContentSize(
-            animationSpec = spring(stiffness = Spring.StiffnessLow),
+            animationSpec = libSettleSpring(),
         ),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -826,7 +842,7 @@ private fun ColumnScope.ProbeStep(
             // 收起 = 箭头朝下（90°），展开 = 朝上（270°），角度自己转过去
             val arrow by animateFloatAsState(
                 targetValue = if (detailOpen) 270f else 90f,
-                animationSpec = tween(PanelTokens.OnboardAnimMs),
+                animationSpec = libSettleTween(),
                 label = "onboard-detail-arrow",
             )
             Row(
@@ -855,10 +871,10 @@ private fun ColumnScope.ProbeStep(
             }
             AnimatedVisibility(
                 visible = detailOpen,
-                enter = fadeIn(tween(PanelTokens.OnboardAnimMs)) +
-                    expandVertically(tween(PanelTokens.OnboardAnimMs)),
-                exit = fadeOut(tween(PanelTokens.OnboardAnimMs)) +
-                    shrinkVertically(tween(PanelTokens.OnboardAnimMs)),
+                enter = fadeIn(libSettleTween()) +
+                    expandVertically(libSettleTween()),
+                exit = fadeOut(libSettleTween()) +
+                    shrinkVertically(libSettleTween()),
             ) {
                 Box(Modifier.padding(top = PanelTokens.ButtonGap)) {
                     PanelNotice(

@@ -15,6 +15,7 @@ import com.wjljh.andbna.ui.component.miuix.EditText
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.theme.MiuixTheme
+import top.yukonga.miuix.kmp.layout.DialogMotion
 import top.yukonga.miuix.kmp.window.WindowDialog
 
 /**
@@ -38,6 +39,7 @@ internal fun StickerCoolDialog(
         show = show,
         title = "自定义冷却（分钟）",
         onDismissRequest = onDismiss,
+        motion = DialogMotion.Glass,
         content = {
             Column(
                 modifier = Modifier.fillMaxWidth(),

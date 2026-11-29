@@ -1,5 +1,6 @@
 package com.wjljh.andbna.ui.component.material
 
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -454,16 +455,18 @@ private fun SegmentedRow(
             .then(
                 when {
                     onClick == null && onLongClick == null -> Modifier
-                    // 设置行不加按压反馈（只有主页 hero 卡才有）：两种写法都把 indication 摘掉
+                    // 设置行的按下反馈用主题给的 LocalIndication：miuix 主题下就是 kit 0.9.5 的
+                    // MiuixIndication（按下压一层灰），material 主题下是 ripple。与 kit 的
+                    // BasicComponent 设置行走同一条路径，手感一致。
                     onLongClick == null -> Modifier.clickable(
                         interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
+                        indication = LocalIndication.current,
                         enabled = enabled,
                         onClick = { onClick?.invoke() },
                     )
                     else -> Modifier.combinedClickable(
                         interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
+                        indication = LocalIndication.current,
                         enabled = enabled,
                         onClick = { onClick?.invoke() },
                         onLongClick = onLongClick,
