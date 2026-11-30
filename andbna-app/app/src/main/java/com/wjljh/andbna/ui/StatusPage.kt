@@ -67,6 +67,7 @@ import com.wjljh.andbna.local.ShizukuShell
 import com.wjljh.andbna.local.ShizukuState
 import com.wjljh.andbna.local.UpdateDownloadService
 import com.wjljh.andbna.local.Updater
+import com.wjljh.andbna.ui.component.AppToast
 import com.wjljh.andbna.ui.component.PanelAnimatedNotice
 import com.wjljh.andbna.ui.component.PanelConfirmDialog
 import com.wjljh.andbna.ui.component.PanelGroupCard
@@ -203,9 +204,6 @@ private fun LocalStatusContent(
     // 但收尾一律看真实状态（见 reconcileStartStop）：点完不等点击回调里的局部变量。
     var op by remember { mutableStateOf("") }
     var opSince by remember { mutableLongStateOf(0L) }
-    // hero 卡正下方那条提示：启停结果只写这里（页内提示条），不走 8 秒就消失的 toast
-    var opTip by remember { mutableStateOf("") }
-    var opTipError by remember { mutableStateOf(false) }
     // 真实「在跑」状态的上一次采样：上升沿就是启动成功（点按钮、首屏自动拉起、看门狗拉起都算）
     var wasUp by remember { mutableStateOf(stateUp(status)) }
     // 每轮轮询采样的真实运行态：python 侧有无 bot 活着 / 前台服务是否活着
@@ -222,8 +220,7 @@ private fun LocalStatusContent(
         val now = System.currentTimeMillis()
         val held = now - opSince
         if (up && !wasUp) {
-            opTipError = false
-            opTip = "启动成功"
+            AppToast.show("启动成功")
         }
         wasUp = up
         if (op == "starting") {
@@ -231,16 +228,14 @@ private fun LocalStatusContent(
                 op = ""
             } else if ((status.contains("失败") && held > 1200L) || held > START_TIMEOUT_MS) {
                 op = ""
-                opTipError = true
-                opTip = "启动失败：" + startFailText()
+                AppToast.show("启动失败：" + startFailText())
             }
         } else if (op == "stopping") {
             if (held > STOP_TIMEOUT_MS || (held >= OP_MIN_VISIBLE_MS && !alive)) {
                 // 超时了还活着 = 没停干净，如实说；否则就是停好了
                 val stuck = alive
                 op = ""
-                opTipError = stuck
-                opTip = if (stuck) "停止失败：bot 还在跑" else "已停止"
+                AppToast.show(if (stuck) "停止失败：bot 还在跑" else "已停止")
             }
         }
     }
@@ -370,14 +365,6 @@ private fun LocalStatusContent(
             )
         }
 
-        // 启停结果：hero 卡正下方这一条（页内提示条，不是 toast）。
-        // 成功/进行中不进 toast；失败也只走这里，一种反馈只有一个位置。
-        if (opTip.isNotBlank()) item(key = "optip") {
-            PanelAnimatedNotice(visible = true) {
-                PanelNotice(opTip, isError = opTipError)
-            }
-        }
-
         // 发现新版本：临时提示卡紧贴 hero（Notice 级 = tertiaryContainer，与错误红卡分开）。
         // 卡上只留一行字，点它弹详情对话框（不直接开始下载）；
         // 「忽略此版本」只在对话框里给（见下方 UpdateDialog.onIgnore），卡上不再放第二个入口。
@@ -435,7 +422,6 @@ private fun LocalStatusContent(
                                     // 顺序在 stopByUser 里：先写停顿标记再停服务，看门狗不会中途拉回
                                     op = "stopping"
                                     opSince = System.currentTimeMillis()
-                                    opTip = ""
                                     BotService.stopByUser(ctx)
                                     BotHost.stopAll()
                                 }
@@ -449,15 +435,13 @@ private fun LocalStatusContent(
                             onClick = {
                                 // 没启用的 bot 也要能点：点了就说明原因，别给一个没反应的死按钮
                                 if (botCount == 0) {
-                                    opTipError = true
-                                    opTip = "还没启用任何一个 bot：去「Bot」页加一个"
+                                    AppToast.show("还没启用任何一个 bot：去「Bot」页加一个")
                                 } else if (op.isBlank() && !starting) {
                                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                                         askNotif.launch(Manifest.permission.POST_NOTIFICATIONS)
                                     }
                                     op = "starting"
                                     opSince = System.currentTimeMillis()
-                                    opTip = ""
                                     BotHost.init(ctx)
                                     // 用户想跑：清掉「停止全部」的停顿标记（看门狗重新上岗），再拉服务
                                     BotService.startByUser(ctx)
