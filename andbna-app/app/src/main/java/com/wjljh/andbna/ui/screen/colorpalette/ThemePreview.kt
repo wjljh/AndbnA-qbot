@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
@@ -13,6 +14,7 @@ import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.union
@@ -26,50 +28,36 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Folder
-import androidx.compose.material.icons.filled.Refresh
 import com.wjljh.andbna.ui.PanelColors
 import com.wjljh.andbna.ui.StatusHeroCard
-import com.wjljh.andbna.ui.component.PanelGroupCard
-import com.wjljh.andbna.ui.component.PanelInfoRow
-import com.wjljh.andbna.ui.component.PanelPillRow
-import com.wjljh.andbna.ui.component.PanelPrimaryButton
-import com.wjljh.andbna.ui.component.PanelSecondaryButton
-import com.wjljh.andbna.ui.component.PanelStatCard
 import com.wjljh.andbna.ui.component.PanelTokens
 import com.wjljh.andbna.ui.component.bottombar.BottomBarContent
+import com.wjljh.andbna.ui.component.cardOutline
 import com.wjljh.andbna.ui.design.StatusTone
-import top.yukonga.miuix.kmp.basic.Icon
-import top.yukonga.miuix.kmp.basic.IconButton
+import top.yukonga.miuix.kmp.basic.Button
+import top.yukonga.miuix.kmp.basic.ButtonDefaults
+import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
 import top.yukonga.miuix.kmp.basic.TopAppBar
-import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.extended.More
 import top.yukonga.miuix.kmp.theme.MiuixTheme.colorScheme
+import top.yukonga.miuix.kmp.utils.PressFeedbackType
 
 /*
- * 主题设置页顶部的「界面缩略图」。
+ * 主题设置页顶部的「界面缩略图」——主界面的**骨架**（这一版只留轮廓，不写字）。
  *
- * 不是手绘示意块：整张卡就是**主界面本体**的等比缩小版 —— 真组件、真排版、真色板。
- *   · 外层：0.4 屏宽 + 屏比 + 20dp 圆角 + 1dp 描边，负责「缩略图」这个壳
- *   · 内层：把 LocalDensity 乘上「卡片宽 / 屏宽」这个比值。里面的 dp/sp 仍按真机
- *     1:1 排（394dp 宽的窗口），换算成像素时自动缩到卡片大小 —— 于是排出来的就是
- *     主界面本身，而不是照着它画的方块图。（不用 graphicsLayer：那层的裁剪在本机
- *     会把内容锁进左上角一小块，实测过；改密度没有 transform，也没有超大离屏层。）
+ * 画法：整张卡就是主界面本体按屏宽的等比缩小版。缩小不是靠 graphicsLayer（那层在本机
+ * 会把内容裁进左上角一小块，实测过），而是把 LocalDensity 乘上「卡片宽 / 屏宽」：
+ * 里面所有 dp/sp 仍按真机 1:1 排（394dp 宽的窗口），换算成像素时自动落到 0.4 屏宽。
  *
- * 复用的真实组件（同一份代码，不是重画）：
- *   · TopAppBar（App.kt 那一支：大标题 + More 按钮）
- *   · StatusHeroCard（ui/StatusPage.kt 的 hero 卡，传假数据 + 空 onClick）
- *   · PanelStatCard ×2（数字 5 / 13）
- *   · PanelGroupCard + PanelPillRow + 启动 / 停止按钮（主界面紧跟数字卡的那张卡）
- *   · BottomBarContent（ui/component/bottombar/BottomBarMiuix.kt 的两条支路：
- *     悬浮玻璃胶囊 / 贴边普通栏，靠 enableFloatingBottomBar 切换）
+ * 留下的三样字：顶栏大标题「AndbnA-状态」、hero 卡里的状态标题「运行中」、hero 的 ✔。
+ * 其余全是形状，不写一个字：
+ *   · hero 卡 = 真 StatusHeroCard（大圆角 + 状态色底 + 右下 ✔ + 左侧那颗没字的模式胶囊）
+ *   · 数字卡 ×2 = 真 Card 的空卡壳（同一套 cardOutline / CardRadius / StatCardHeight）
+ *   · 按钮行 = 真 Button 的空壳（同一套 ButtonCornerRadius / ButtonHeight / secondaryContainer）
+ *   · 底栏 = 真 BottomBarContent（悬浮玻璃胶囊 / 贴边普通栏两条支路）
  *
- * 不触网、不碰 ViewModel / 真实 pager / suspend：所有回调都是空 lambda，
- * backdrop 传 null（关掉真毛玻璃，库自己回落成不透明胶囊；本机 AGSL 路径一次都不走）。
- * 颜色全部来自活色板（MiuixTheme / PanelColors），不给任何一个写死的色值。
- * 缩小后的 dp 会让 inset 放大 2.7 倍，所以缩略图里把系统栏 inset 吃掉（见 consumeWindowInsets）。
+ * 不触网、不碰 ViewModel / pager / suspend：回调全是空 lambda，backdrop 传 null
+ * （不建真毛玻璃，AGSL 一次都不走）。颜色全部来自活色板，没有写死的色值。
  */
 
 @Composable
@@ -94,7 +82,6 @@ internal fun ThemePreviewCardMiuix(enableFloatingBottomBar: Boolean) {
                 .background(PanelColors.pageBackground)
                 .border(1.dp, colorScheme.outline, RoundedCornerShape(20.dp)),
         ) {
-            // 卡片宽 / 屏宽 = 缩放比：density 乘它，里面的 dp 尺寸就整体缩到卡片上。
             val base = LocalDensity.current
             val scale = (maxWidth.value / screenW.toFloat()).coerceIn(0.1f, 1f)
             CompositionLocalProvider(
@@ -103,34 +90,30 @@ internal fun ThemePreviewCardMiuix(enableFloatingBottomBar: Boolean) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
+                        // inset 是像素量，缩小后会放大 2.7 倍：缩略图里把系统栏吃掉
                         .consumeWindowInsets(
                             WindowInsets.systemBars.union(WindowInsets.displayCutout),
                         ),
                 ) {
-                    MainPageBody(floatingBottomBar = enableFloatingBottomBar)
+                    MainPageSkeleton(floatingBottomBar = enableFloatingBottomBar)
                 }
             }
         }
     }
 }
 
-/** 主界面本体：顶栏 + 页面内容 + 底栏，全部按真机 1:1 排（外层密度负责缩小）。 */
+/** 主界面骨架：顶栏 + hero + 两块空卡 + 一条按钮条 + 底栏（细节一律不写）。 */
 @Composable
-private fun MainPageBody(floatingBottomBar: Boolean) {
+private fun MainPageSkeleton(floatingBottomBar: Boolean) {
     val appBarScroll = MiuixScrollBehavior()
     Column(modifier = Modifier.fillMaxSize()) {
-        // 顶栏与主界面同一支（App.kt 的普通 TopAppBar 支路）：大标题 = 当前页名
+        // 顶栏只留标题：不传 actions，右上角就没有那颗「三个点」
         TopAppBar(
             title = "AndbnA-状态",
             color = PanelColors.pageBackground,
             largeTitle = "AndbnA-状态",
             subtitle = "",
             scrollBehavior = appBarScroll,
-            actions = {
-                IconButton(onClick = {}) {
-                    Icon(imageVector = MiuixIcons.More, contentDescription = null)
-                }
-            },
         )
         Column(
             modifier = Modifier
@@ -143,68 +126,51 @@ private fun MainPageBody(floatingBottomBar: Boolean) {
                 ),
             verticalArrangement = Arrangement.spacedBy(PanelTokens.CardSpacing),
         ) {
-            // hero：真实卡片，假数据（运行中 / 已运行 xx / 内置 / 一行用量）
+            // hero：真卡片，只留「没字的空间胶囊 + 状态标题 + ✔」，副标题与用量行都不传。
+            // modeLabel 给零宽空格：PanelModePill 对空白串会整颗不画，给零宽字符就只留胶囊外形。
             StatusHeroCard(
                 title = "运行中",
-                subtitle = "已运行 2 小时 13 分",
-                modeLabel = "内置",
-                costCandidates = listOf("今日 128 次 · 26.4 万 tokens · ¥1.86"),
+                subtitle = "",
+                modeLabel = "\u200B",
+                costCandidates = emptyList(),
                 tone = StatusTone.Ok,
                 onClick = {},
             )
-            // 双数字卡：真实卡片，数字固定 5 / 13，不可点
+            // 两张数字卡：真卡的卡壳，不写数字也不写标签
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(PanelTokens.StatGap),
             ) {
-                PanelStatCard(
-                    number = "5",
-                    label = "启用 bot",
-                    modifier = Modifier.weight(1f),
-                    onClick = null,
-                )
-                PanelStatCard(
-                    number = "13",
-                    label = "条记忆",
-                    modifier = Modifier.weight(1f),
-                    onClick = null,
-                )
-            }
-            // 控制卡：主界面紧跟数字卡的那张「启动 / 停止」（运行中 = 启动灰、停止可用）
-            PanelGroupCard {
-                PanelPillRow {
-                    PanelPrimaryButton(
-                        text = "启动",
-                        modifier = Modifier.weight(1f),
-                        enabled = false,
-                        onClick = {},
-                    )
-                    PanelSecondaryButton(
-                        text = "停止",
-                        modifier = Modifier.weight(1f),
-                        enabled = true,
-                        onClick = {},
-                    )
+                repeat(2) {
+                    Card(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(PanelTokens.StatCardHeight)
+                            .cardOutline(PanelTokens.CardRadius),
+                        cornerRadius = PanelTokens.CardRadius,
+                        insideMargin = PaddingValues(0.dp),
+                        pressFeedbackType = PressFeedbackType.None,
+                        showIndication = false,
+                        onClick = null,
+                    ) {}
                 }
             }
-            // 再往下两行主界面真有的信息卡（资源占用那张会去读 /proc，缩略图不碰，
-            // 所以从「自动拉回」接上）：同一个 PanelGroupCard + PanelInfoRow，字是真页面上的字
-            PanelGroupCard {
-                PanelInfoRow(
-                    icon = Icons.Filled.Refresh,
-                    title = "自动拉回",
-                    value = "已启用 · 上次 21:33:47",
-                    last = true,
-                )
-            }
-            PanelGroupCard {
-                PanelInfoRow(
-                    icon = Icons.Filled.Folder,
-                    title = "数据目录",
-                    value = "/data/user/0/com.wjljh.andbna.qbot/files/localbot",
-                    last = true,
-                )
-            }
+            // 按钮行：真 Button 的空壳，形状/高度/底色与主界面的胶囊按钮同一套
+            Button(
+                onClick = {},
+                // 浅色下 secondaryContainer 和页面底几乎同色（实测 240 / 239），补一圈卡描边
+                // 才看得见这条按钮条；深色下 cardOutline 本身是透明，观感不变
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .cardOutline(PanelTokens.ButtonCornerRadius),
+                cornerRadius = PanelTokens.ButtonCornerRadius,
+                minHeight = PanelTokens.ButtonHeight,
+                insideMargin = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
+                colors = ButtonDefaults.buttonColors(
+                    color = PanelColors.secondaryContainer,
+                    contentColor = PanelColors.secondaryContainer,
+                ),
+            ) {}
         }
         // 底栏：BottomBarMiuix 本体的两条支路，悬浮开关一拨就换形态
         BottomBarContent(

@@ -604,13 +604,16 @@ private fun HeroBody(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                Text(
-                    text = subtitle,
-                    fontSize = PanelTokens.HeroSubtitleSize,
-                    color = PanelColors.onSurfaceVariantSummary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                // 空副标题就整行不画（主题页的界面缩略图只留标题，页面本身永远传非空串）
+                if (subtitle.isNotBlank()) {
+                    Text(
+                        text = subtitle,
+                        fontSize = PanelTokens.HeroSubtitleSize,
+                        color = PanelColors.onSurfaceVariantSummary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
             if (costCandidates.isNotEmpty()) {
                 // 左对齐 + 右侧让出图标实占的 83dp：放不下就退到更短的一条候选（字号不动）。
