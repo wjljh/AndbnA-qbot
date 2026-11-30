@@ -126,12 +126,12 @@ private fun MainPageSkeleton(floatingBottomBar: Boolean) {
                 ),
             verticalArrangement = Arrangement.spacedBy(PanelTokens.CardSpacing),
         ) {
-            // hero：真卡片，只留「没字的空间胶囊 + 状态标题 + ✔」，副标题与用量行都不传。
-            // modeLabel 给零宽空格：PanelModePill 对空白串会整颗不画，给零宽字符就只留胶囊外形。
+            // hero：真卡片，只留「状态标题 + ✔」，副标题、用量行、模式胶囊都不画（走简约那支）。
+            // modeLabel 传空串时 PanelModePill 整颗不画，比零宽字符少一颗看不出用途的小点。
             StatusHeroCard(
                 title = "运行中",
                 subtitle = "",
-                modeLabel = "\u200B",
+                modeLabel = "",
                 costCandidates = emptyList(),
                 tone = StatusTone.Ok,
                 onClick = {},
