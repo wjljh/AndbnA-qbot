@@ -134,10 +134,15 @@ object PanelTokens {
     val PageHintLineHeight: TextUnit = 16.sp
 
     /**
-     * 右上角状态图标的实际尺寸：卡片里不再「顶出去」，圆必须完整落在卡内，
-     * 四边各留 16dp（= [HeroPadding]）；72dp 更矮，卡片只长到文字块的高度。
+     * hero 右下角状态图标：110dp 贴 BottomEnd，再用 offset 推出 27/31，
+     * 溢出的右下角落到卡片圆角外面、被卡片自己裁掉（HyperExtreme 的水印摆法）。
      */
-    val HeroIconInnerSize: Dp = 72.dp
+    val HeroGlyphSize: Dp = 110.dp
+    val HeroGlyphOffsetX: Dp = 27.dp
+    val HeroGlyphOffsetY: Dp = 31.dp
+
+    /** 图标实占卡内的横向宽度 110-27 = 83dp：底部用量行靠右让出这么多，别钻到图标底下。 */
+    val HeroGlyphReserve: Dp = HeroGlyphSize - HeroGlyphOffsetX
 
     // ── 信息卡行（SukiSU HomeMiuix.kt:480-516 InfoText）─────────────────
 

@@ -2,13 +2,8 @@ package com.wjljh.andbna.ui.screen.colorpalette
 
 import android.os.Build
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
@@ -22,13 +17,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowRight
 import androidx.compose.material.icons.automirrored.rounded.MenuOpen
 import androidx.compose.material.icons.rounded.AspectRatio
 import androidx.compose.material.icons.rounded.BlurOn
@@ -45,9 +36,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -56,7 +45,6 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.materialkolor.PaletteStyle
 import com.materialkolor.dynamiccolor.ColorSpec
 import com.wjljh.andbna.R
@@ -69,7 +57,6 @@ import com.wjljh.andbna.ui.theme.keyColorOptions
 import com.wjljh.andbna.ui.util.BlurredBar
 import com.wjljh.andbna.ui.util.rememberBlurBackdrop
 import top.yukonga.miuix.kmp.basic.Card
-import top.yukonga.miuix.kmp.basic.CardDefaults
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
@@ -145,7 +132,13 @@ fun ColorPaletteScreenMiuix(
             ) {
                 item {
                     Spacer(modifier = Modifier.height(32.dp))
-                    ThemePreviewCardMiuix()
+                    // 预览读的是这份 uiState 的活值：拨一下悬浮底栏 / 模糊 / 液态玻璃，
+                    // 主题页根层重组，卡里的迷你底栏当场换形态（不用重进页面）。
+                    ThemePreviewCardMiuix(
+                        enableFloatingBottomBar = uiState.enableFloatingBottomBar,
+                        enableBlur = uiState.enableBlur,
+                        enableLiquidGlass = uiState.enableFloatingBottomBarBlur,
+                    )
                     Spacer(modifier = Modifier.height(72.dp))
 
                     val themeItems = listOf(
@@ -419,146 +412,4 @@ fun ColorPaletteScreenMiuix(
             }
         }
     }
-}
-
-@Composable
-private fun ThemePreviewCardMiuix() {
-    // 0.9.5 观感：一张 Card 当「示例页面」，里面再套一层 Card 装示例行 ——
-    // 圆角与层级底色都交给库（CardDefaults 默认 16dp 圆角 / surfaceContainer / onSurfaceContainer），
-    // 这里只把外层圆角放大到 20dp，其余走库默认。
-    // 颜色全部取活色板 MiuixTheme.colorScheme：莫奈 / 主题色 / 深浅一改，预览跟着真页面一起变。
-    // 旧版在这里用 materialkolor 自己重算一遍色板（rememberDynamicColorScheme），
-    // 既是之前的崩溃点，也会和真页面对不上。
-    Card(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(top = 12.dp)
-            .cardOutline(20.dp),
-        cornerRadius = 20.dp,
-    ) {
-        Column(
-            modifier = Modifier.padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            // ① 主色块
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(58.dp)
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(colorScheme.primary),
-                contentAlignment = Alignment.CenterStart,
-            ) {
-                Text(
-                    text = stringResource(id = R.string.app_name),
-                    fontSize = 15.sp,
-                    color = colorScheme.onPrimary,
-                    modifier = Modifier.padding(horizontal = 14.dp),
-                )
-            }
-
-            // ② 示例行：标题 + 副标题 + 开关 / 箭头
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                cornerRadius = 16.dp,
-                colors = CardDefaults.defaultColors(color = colorScheme.surfaceContainerHigh),
-                insideMargin = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
-            ) {
-                PreviewDemoRow(title = "悬浮底栏", subtitle = "底栏浮在页面之上") {
-                    PreviewDemoSwitch(on = true)
-                }
-                PreviewDemoDivider()
-                PreviewDemoRow(title = "模糊", subtitle = "页面与顶栏背景虚化") {
-                    PreviewDemoSwitch(on = false)
-                }
-                PreviewDemoDivider()
-                PreviewDemoRow(title = "主题色", subtitle = "跟随壁纸自动取色") {
-                    PreviewDemoArrow()
-                }
-            }
-
-            // ③ 示例正文
-            Text(
-                text = "示例正文：圆角、层级底色和字号都按 0.9.5 的排版走，用来对比当前主题的实际观感。",
-                fontSize = 12.sp,
-                lineHeight = 18.sp,
-                color = colorScheme.onSurfaceVariantSummary,
-                modifier = Modifier.padding(horizontal = 2.dp),
-            )
-        }
-    }
-}
-
-/** 示例行：左标题 + 副标题，右侧一个尾随控件（开关 / 箭头）。 */
-@Composable
-private fun PreviewDemoRow(
-    title: String,
-    subtitle: String,
-    trailing: @Composable () -> Unit,
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(48.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = title,
-                fontSize = 13.sp,
-                color = colorScheme.onSurfaceContainerHigh,
-                maxLines = 1,
-            )
-            Text(
-                text = subtitle,
-                fontSize = 11.sp,
-                color = colorScheme.onSurfaceContainerHigh.copy(alpha = 0.6f),
-                maxLines = 1,
-            )
-        }
-        trailing()
-    }
-}
-
-/** 只画形状的开关（纯预览，不接交互）。 */
-@Composable
-private fun PreviewDemoSwitch(on: Boolean) {
-    Box(
-        modifier = Modifier
-            .size(width = 34.dp, height = 20.dp)
-            .clip(RoundedCornerShape(10.dp))
-            .background(
-                if (on) colorScheme.primary
-                else colorScheme.onSurfaceContainerHigh.copy(alpha = 0.18f)
-            )
-            .padding(2.dp),
-        contentAlignment = if (on) Alignment.CenterEnd else Alignment.CenterStart,
-    ) {
-        Box(
-            modifier = Modifier
-                .size(16.dp)
-                .clip(CircleShape)
-                .background(if (on) colorScheme.onPrimary else colorScheme.surfaceContainerHighest)
-        )
-    }
-}
-
-@Composable
-private fun PreviewDemoArrow() {
-    Icon(
-        imageVector = Icons.AutoMirrored.Rounded.ArrowRight,
-        contentDescription = null,
-        tint = colorScheme.onSurfaceContainerHigh.copy(alpha = 0.6f),
-        modifier = Modifier.size(18.dp),
-    )
-}
-
-@Composable
-private fun PreviewDemoDivider() {
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(0.5.dp)
-            .background(colorScheme.dividerLine)
-    )
 }

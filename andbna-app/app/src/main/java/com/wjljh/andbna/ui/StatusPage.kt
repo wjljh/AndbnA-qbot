@@ -492,7 +492,7 @@ private fun LocalStatusContent(
 // ── 页面内私有拼装 ──────────────────────────────────────────────────────────
 
 /**
- * hero 中等卡：110dp 最小高 + 状态色淡底 + 右上角 92dp 状态图标 + 底部通栏用量小字。
+ * hero 中等卡：110dp 最小高 + 状态色淡底 + 右下角 110dp 状态图标（角被卡片裁掉）+ 底部用量小字。
  *
  * 左上角先放运行模式胶囊（SukiSU「Built-in」的位置），底下才是 22sp SemiBold 主标题
  * 与 14sp 副标题。可点（进 hero 详情）→ Tilt 按压反馈、无水波。
@@ -554,8 +554,8 @@ private fun StatusHeroCard(
 }
 
 /**
- * hero 卡的内容层：换外观只换了容器，这一层（右上图标 / 模式胶囊 / 22sp 标题 / 副标题 /
- * 通栏用量行）一行没动，数据仍是调用方传进来的那几项。两种容器共用它，才有「只改外观」。
+ * hero 卡的内容层：换外观只换了容器，这一层（右下图标 / 模式胶囊 / 22sp 标题 / 副标题 /
+ * 用量行）的数据仍是调用方传进来的那几项。两种容器共用它。
  */
 @Composable
 private fun HeroBody(
@@ -567,18 +567,18 @@ private fun HeroBody(
     subtitle: String,
     costCandidates: List<String>,
 ) {
-    // 图标贴右上角（垂直对齐胶囊那一行）；下面每一行都是**同一宽度**（卡内左右各 16dp），
-    // 所以上下两段的左右边界完全一致，不会出现「上窄下宽」。
+    // 图标在**底层**先画：贴右下角后整张 110dp 被 offset 推出去 27/31，溢出的右下角落到
+    // 卡片圆角外面，被卡片自己的 clip 裁掉（HyperExtreme 的水印摆法）。文字层后画 ⇒ 压在
+    // 图标上面，字色不透明，长标题也不会被图标吃掉。
     Box(Modifier.fillMaxWidth().heightIn(min = PanelTokens.HeroMinHeight)) {
-        // 图标完整落在卡内：距上边、右边各 16dp（= HeroPadding），不靠卡片圆角裁切。
         Icon(
             imageVector = icon,
             contentDescription = null,
             tint = iconTint,
             modifier = Modifier
-                .align(Alignment.TopEnd)
-                .padding(top = PanelTokens.HeroPadding, end = PanelTokens.HeroPadding)
-                .size(PanelTokens.HeroIconInnerSize),
+                .align(Alignment.BottomEnd)
+                .offset(x = PanelTokens.HeroGlyphOffsetX, y = PanelTokens.HeroGlyphOffsetY)
+                .size(PanelTokens.HeroGlyphSize),
         )
         Column(
             modifier = Modifier
@@ -613,9 +613,10 @@ private fun HeroBody(
                 )
             }
             if (costCandidates.isNotEmpty()) {
+                // 左对齐 + 右侧让出图标实占的 83dp：放不下就退到更短的一条候选（字号不动）。
                 CostLineText(
                     costCandidates,
-                    Modifier.padding(top = PanelTokens.HeroCostTopGap),
+                    Modifier.padding(top = PanelTokens.HeroCostTopGap, end = PanelTokens.HeroGlyphReserve),
                 )
             }
         }
@@ -741,9 +742,9 @@ internal fun costCandidates(c: CostSnapshot?): List<String> {
     val net = if (c.searchCalls > 0) "联网 ${c.searchCalls} 次" else null
     fun line(vararg parts: String?): String =
         parts.filterNotNull().filter { it.isNotBlank() }.joinToString(" · ")
-    // 通栏宽度下正常态能全放下；放不下才按序省：
+    // 让出右侧图标位（83dp）后正常态仍能全放下；放不下才按序省：
     //   ① 去掉「 tok」两个字 ② 去掉「今日」 ③ 省 tokens 段（次数/金额/联网优先）④ 省联网 ⑤ 只剩次数
-    // 字号与图标位一律不动（拍板要求）。
+    // 字号与图标几何（110dp/BottomEnd/offset 27,31）一律不跟着变。
     return listOf(
         line(head, toks, money, net),
         line(head, toksShort, money, net),

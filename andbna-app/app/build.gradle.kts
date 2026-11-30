@@ -110,18 +110,11 @@ chaquopy {
     }
 }
 
-// 主题页的调色板依赖 material-kolor 4.1.1；miuix-glass 会把 material-color-utilities
-// 顶到 6.0.0，而 6.0.0 删掉了 DynamicScheme.Platform，release 包一进主题页就
-// NoClassDefFoundError（真机 2026-11-29 复现）。强制钉回 4.1.1。
-configurations.all {
-    resolutionStrategy {
-        force(
-            "com.materialkolor:material-color-utilities:4.1.1",
-            "com.materialkolor:material-color-utilities-android:4.1.1",
-        )
-    }
-}
-
+// 曾经这里 force 到 material-color-utilities 4.1.1，是为了让 material-kolor 4.1.1 能跑；
+// 但 miuix 0.9.5-rc02 的莫奈路径（platformDynamicColors → colorsFromSeed）是编译在 6.0.0 上的，
+// 要 com.materialkolor.dynamiccolor.DynamicScheme$Platform（4.1.1 里这个类在 scheme 包下），
+// 钉死后一开「莫奈取色」就 ClassNotFoundException。
+// 现在 material-kolor 升到 5.0.1、不再 force，让依赖按 miuix 的要求解析到 color-utilities 6.0.0。
 dependencies {
     implementation("androidx.core:core-ktx:1.19.1")
     implementation("androidx.activity:activity-compose:1.13.0")
@@ -143,8 +136,9 @@ dependencies {
     // 不是 miuix 的裸勾。版本与上面 core 对齐，R8 会裁掉没引用到的图标
     implementation("androidx.compose.material:material-icons-extended:1.7.8")
 
-    // 主题设置页（kit 的 ColorPaletteScreenMiuix）：PaletteStyle / ColorSpec / rememberDynamicColorScheme
-    implementation("com.materialkolor:material-kolor:4.1.1")
+    // 主题设置页（kit 的 ColorPaletteScreenMiuix）：PaletteStyle / ColorSpec 两个枚举。
+    // 5.0.1 与 miuix 要求的 color-utilities 6.0.0 同代，不再和莫奈路径打架。
+    implementation("com.materialkolor:material-kolor:5.0.1")
     // 主题页的 collectAsStateWithLifecycle / dropUnlessResumed / viewModel()
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.10.0")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.10.0")
