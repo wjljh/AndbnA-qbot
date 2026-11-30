@@ -138,7 +138,16 @@ fun AndbnATheme(content: @Composable () -> Unit) {
             // rememberSaveable(pagerState) 随之丢失，表现就是「切完主题自动跳回第一个 tab」。
             AppMaterialTheme(
                 colorScheme = if (uiMode == UiMode.Material) materialScheme else bridge,
-            ) { content() }
+            ) {
+                // MaterialTheme 自己会把 LocalIndication 换成 material 的 ripple（在 MiuixTheme 之后），
+                // 所以 miuix 模式的按压层必须在它**里面**再盖一次才会生效 —— 否则上面那个
+                // pressIndication 会被 MaterialTheme 覆盖，改多少 pressAlpha 都看不出变化。
+                if (uiMode == UiMode.Miuix) {
+                    CompositionLocalProvider(LocalIndication provides pressIndication) { content() }
+                } else {
+                    content()
+                }
+            }
         }
     }
 }
