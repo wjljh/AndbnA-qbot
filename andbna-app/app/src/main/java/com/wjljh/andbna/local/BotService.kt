@@ -6,7 +6,9 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.chaquo.python.PyObject
@@ -45,9 +47,27 @@ class BotService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    /**
+     * 这里只做**不耗时**的事，而且**第一件事就是 startForeground**。
+     *
+     * 系统给 startForegroundService() 的窗口只有 10 秒：超时抛
+     * ForegroundServiceDidNotStartInTimeException，**整个进程被杀**（真机复现：装完包 / 开机后
+     * bot 没起来）。以前是先把 python 起起来、连 ws、读 localbots.json，最后才 startForeground ——
+     * 冷启动一旦超过 10 秒就必然踩这条线。现在顺序反过来：先挂「正在启动…」占住前台位置，
+     * 耗时的初始化交给 [startInit] 里的协程。
+     */
     override fun onCreate() {
         super.onCreate()
         alive = true
+        // BotHost 的 appCtx 以前只由 Activity 塞（MainActivity / 三个页面）：
+        // 开机广播、看门狗 am start-foreground-service、WakeActivity 这三条路**没有任何 Activity**，
+        // ctx 一直是 null → startAll 的 ensure() 立刻返回 null → bot 根本没起（真机实测：
+        // 只留下一条假「运行中」通知）。服务自己也有 context，这里先塞进去。
+        BotHost.init(this)
+        // 渠道必须先建好，否则这条「正在启动」在 Android 8+ 上落不了地（复用运行通知的同一条渠道）
+        RunNotification.ensureOnChannel(this)
+        startForeground(NOTIF_ID, buildNotification(TITLE, TEXT_STARTING, RunNotification.CHANNEL_ON))
+        Log.i(TAG, "前台服务：已先占前台（" + TEXT_STARTING + "），耗时初始化放到协程里做")
         // 渠道按落盘状态备好（顺带清掉旧版本遗留的「不显示」渠道）
         RunNotification.ensureChannels(this)
         // 记录服务本次启动的墙钟时间：hero 的「已运行」用它算，跨页面/进程重启都不丢
@@ -108,10 +128,74 @@ class BotService : Service() {
             Log.i(TAG, "启动：用户手动启动（已清停顿标记）")
         }
         // ACTION_REFRESH 只重挂通知（设置页刚切换了开关），不重启 bot
-        if (intent?.action != ACTION_REFRESH) BotHost.startAll(this)
-        // 通知内容就写「运行中」，不要把逐条启动结果塞进通知栏
-        applyNotification()
+        if (intent?.action == ACTION_REFRESH) {
+            // 通知内容就写「运行中」，不要把逐条启动结果塞进通知栏
+            applyNotification()
+        } else {
+            // 这里**绝不能**同步做初始化：onCreate 已经占住前台，慢活在协程里做
+            startInit()
+        }
         return START_STICKY
+    }
+
+    /** 初始化协程：起 python / 推运行时配置 / 连 ws / 读 localbots.json —— 都是可能十几秒的活 */
+    private val initScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var initJob: Job? = null
+
+    /** 通知与服务状态这几步回主线程做（跟 onStartCommand 同一线程，不和 applyNotification 交错） */
+    private val main = Handler(Looper.getMainLooper())
+
+    /**
+     * 把原来**同步**在 onStartCommand 里做的初始化挪进 IO 协程。
+     *
+     * 前台位置在 onCreate 就占住了，所以这里慢多久都不会再触发
+     * ForegroundServiceDidNotStartInTimeException。收尾只有两种：
+     *   成功 → 通知换「运行中」（[onStarted]）
+     *   失败 → 通知换「启动失败：<原因>」并 stopSelf（[onStartFailed]）
+     */
+    private fun startInit() {
+        if (initJob?.isActive == true) return
+        initJob = initScope.launch {
+            val (ok, detail) = BotHost.startAllResult(this@BotService)
+            // 留痕放这边（IO 线程）：logNote 走 python，失败路径上它也可能触发一次 Python.start
+            if (!ok) runCatching { BotHost.logNote("前台服务：初始化失败（" + detail + "）") }
+            main.post {
+                // 这期间服务被停掉了（用户点停止 / onDestroy）：别去动一个已经销毁的服务，
+                // 顺手把可能起了一半的 python 再停一遍，不留半死连接
+                if (!alive) BotHost.stopAll() else if (ok) onStarted() else onStartFailed(detail)
+            }
+        }
+    }
+
+    /** 初始化成功：通知从「正在启动…」换成「运行中」，前台状态按用户开关重挂一次 */
+    private fun onStarted() {
+        applyNotification()
+        Log.i(TAG, "初始化完成：通知改为「" + TEXT_RUNNING + "」")
+    }
+
+    /**
+     * 初始化真失败（python 都没起来 / 运行时配置推不进去）：绝不留一条死在「正在启动」的通知 ——
+     * 先把它换成一条**可划掉**的「启动失败：<原因>」，再用 DETACH 让这条通知脱离服务留在栏里
+     * （用户看得见原因），最后 stopSelf 退服务。
+     */
+    private fun onStartFailed(reason: String) {
+        val why = reason.replace("\n", " ").trim().ifBlank { "未知原因" }
+        Log.w(TAG, "初始化失败：" + why)
+        runCatching {
+            startForeground(
+                NOTIF_ID,
+                buildNotification(TITLE, TEXT_FAILED + why.take(80), RunNotification.CHANNEL_ON, ongoing = false),
+            )
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_DETACH)
+            } else {
+                @Suppress("DEPRECATION")
+                stopForeground(false)
+            }
+        }
+        // python 可能起了半截：真停一遍，别留「服务退了但连接还在」的半死状态
+        BotHost.stopAll()
+        stopSelf()
     }
 
     /**
@@ -119,17 +203,17 @@ class BotService : Service() {
      *  开 → IMPORTANCE_LOW 渠道挂通知，服务处于前台状态；
      *  关 → stopForeground(STOP_FOREGROUND_REMOVE)：通知真的消失，服务还在但不再是前台服务。
      *
-     * 关闭时也先 startForeground 一次：context.startForegroundService 要求 5 秒内必须进前台，
+     * 关闭时也先 startForeground 一次：context.startForegroundService 要求 10 秒内必须进前台，
      * 先进再退是合法顺序；否则冷启动即抛 ForegroundServiceDidNotStartInTimeException。
      */
-    private fun applyNotification() {
+    private fun applyNotification(text: String = TEXT_RUNNING) {
         val on = RunNotification.enabled(this)
         if (on) {
             RunNotification.ensureOnChannel(this)
-            startForeground(NOTIF_ID, buildNotification("AndbnA", "运行中", RunNotification.CHANNEL_ON))
+            startForeground(NOTIF_ID, buildNotification(TITLE, text, RunNotification.CHANNEL_ON))
             Log.i(TAG, "运行通知：开（前台服务+通知）")
         } else {
-            startForeground(NOTIF_ID, buildNotification("AndbnA", "运行中", RunNotification.CHANNEL_ON))
+            startForeground(NOTIF_ID, buildNotification(TITLE, text, RunNotification.CHANNEL_ON))
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                 stopForeground(STOP_FOREGROUND_REMOVE)
             } else {
@@ -143,6 +227,8 @@ class BotService : Service() {
 
     override fun onDestroy() {
         alive = false
+        runCatching { initJob?.cancel() }
+        runCatching { initScope.cancel() }
         runCatching { dailyJob?.cancel() }
         runCatching { dailyScope.cancel() }
         BotHost.stopAll()
@@ -153,7 +239,12 @@ class BotService : Service() {
         super.onDestroy()
     }
 
-    private fun buildNotification(title: String, text: String, channel: String = CHANNEL_ID): Notification {
+    private fun buildNotification(
+        title: String,
+        text: String,
+        channel: String = CHANNEL_ID,
+        ongoing: Boolean = true,
+    ): Notification {
         val open = PendingIntent.getActivity(
             this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
@@ -162,7 +253,7 @@ class BotService : Service() {
             .setContentTitle(title)
             .setContentText(text)
             .setSmallIcon(android.R.drawable.stat_sys_download_done)
-            .setOngoing(true)
+            .setOngoing(ongoing)
             .setContentIntent(open)
             .build()
     }
@@ -177,6 +268,11 @@ class BotService : Service() {
 
         const val CHANNEL_ID = RunNotification.CHANNEL_ON
         const val NOTIF_ID = 4711
+        /** 通知标题与三段状态文案：一条通知只换第二行 */
+        const val TITLE = "AndbnA"
+        const val TEXT_STARTING = "正在启动…"
+        const val TEXT_RUNNING = "运行中"
+        const val TEXT_FAILED = "启动失败："
         const val ACTION_START = "com.wjljh.andbna.START_LOCAL"
         const val ACTION_STOP = "com.wjljh.andbna.STOP_LOCAL"
         const val ACTION_REFRESH = "com.wjljh.andbna.REFRESH_NOTIF"
@@ -352,10 +448,19 @@ object BotHost {
         false
     }
 
-    /** 启动所有启用中的 bot，返回逐条结果 */
-    fun startAll(context: Context): String {
-        val m = ensure() ?: return lastError.ifBlank { "Python 未就绪" }
-        if (!pushRuntimeConfig(context)) return lastError.ifBlank { "Python 未就绪" }
+    /** 启动所有启用中的 bot，返回逐条结果（失败时就是失败原因，界面直接显示） */
+    fun startAll(context: Context): String = startAllResult(context).second
+
+    /**
+     * 同 [startAll]，但把「这次到底成没成」单独交出去 —— 前台服务据此决定通知是「运行中」还是
+     * 「启动失败」。两件事必须分开看：
+     *   python 起不来 / 运行时配置推不进去  = 初始化真失败（改通知 + 退服务）
+     *   某个 bot 自己没连上 / 没填 secret     = 只是逐条结果里的一行，服务照常「运行中」
+     * 也不再回读 [lastError] 判断成败（那是进程内共享字段，界面线程也会写）。
+     */
+    fun startAllResult(context: Context): Pair<Boolean, String> {
+        val m = ensure() ?: return false to lastError.ifBlank { "Python 未就绪" }
+        if (!pushRuntimeConfig(context)) return false to lastError.ifBlank { "Python 未就绪" }
         return try {
             // 每个人格先落到各自的数据目录，Python 侧读得到
             BotStore.load(context).forEach { b ->
@@ -371,12 +476,13 @@ object BotHost {
                     PersonaAssets.writeTo(context, b.persona, d)
                 }
             }
-            m.callAttr(
+            val text = m.callAttr(
                 "start_all", BotStore.enabledJson(context), dataDir(context).absolutePath
             ).toString().replace("\n", " · ")
+            true to text
         } catch (e: Throwable) {
             lastError = "启动异常：${e.message}"
-            lastError
+            false to lastError
         }
     }
 
