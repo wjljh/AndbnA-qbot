@@ -132,12 +132,11 @@ fun ColorPaletteScreenMiuix(
             ) {
                 item {
                     Spacer(modifier = Modifier.height(32.dp))
-                    // 预览读的是这份 uiState 的活值：拨一下悬浮底栏 / 模糊 / 液态玻璃，
-                    // 主题页根层重组，卡里的迷你底栏当场换形态（不用重进页面）。
+                    // 预览读的是这份 uiState 的活值：拨一下悬浮底栏，主题页根层重组，
+                    // 卡里的迷你底栏当场换形态（不用重进页面）。模糊 / 液态玻璃不参与缩略图：
+                    // 那两档要靠真 backdrop 才看得见，缩略图里一律不建（AGSL 一次都不走）。
                     ThemePreviewCardMiuix(
                         enableFloatingBottomBar = uiState.enableFloatingBottomBar,
-                        enableBlur = uiState.enableBlur,
-                        enableLiquidGlass = uiState.enableFloatingBottomBarBlur,
                     )
                     Spacer(modifier = Modifier.height(72.dp))
 

@@ -498,7 +498,7 @@ private fun LocalStatusContent(
  * 与 14sp 副标题。可点（进 hero 详情）→ Tilt 按压反馈、无水波。
  */
 @Composable
-private fun StatusHeroCard(
+internal fun StatusHeroCard(
     modifier: Modifier = Modifier,
     title: String,
     subtitle: String,

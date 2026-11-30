@@ -40,7 +40,33 @@ fun BottomBarMiuix(
     val enableFloatingBottomBarBlur = LocalEnableFloatingBottomBarBlur.current &&
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
 
-    if (!enableFloatingBottomBar) {
+    BottomBarContent(
+        floating = enableFloatingBottomBar,
+        blurBackdrop = blurBackdrop,
+        // backdrop 只在这一支下有意义：关模糊 / 不支持就传 null，绝不自己建 backdrop
+        backdrop = backdrop.takeIf { enableFloatingBottomBarBlur },
+        selectedIndex = mainState.selectedPage,
+        onSelect = { mainState.animateToPage(it) },
+        modifier = modifier,
+    )
+}
+
+/**
+ * 底栏本体（两条支路）：贴边普通栏 / 悬浮玻璃胶囊。
+ *
+ * 抽出来是为了给「主题设置 → 界面缩略图」复用同一份排版（缩略图里传假 selectedIndex
+ * 与空 onSelect，不碰 pager、不碰 backdrop），页面调用方行为一字未改。
+ */
+@Composable
+internal fun BottomBarContent(
+    floating: Boolean,
+    blurBackdrop: LayerBackdrop?,
+    backdrop: Backdrop?,
+    selectedIndex: Int,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (!floating) {
         val items = BottomBarDestination.entries.map { destination ->
             NavigationItem(
                 label = stringResource(destination.label),
@@ -57,10 +83,8 @@ fun BottomBarMiuix(
                             modifier = Modifier.weight(1f),
                             icon = item.icon,
                             label = item.label,
-                            selected = mainState.selectedPage == index,
-                            onClick = {
-                                mainState.animateToPage(index)
-                            }
+                            selected = selectedIndex == index,
+                            onClick = { onSelect(index) }
                         )
                     }
                 }
@@ -72,7 +96,7 @@ fun BottomBarMiuix(
         // 没有任何 clickable/pointerInput 子节点去消费 down/move；整条胶囊在 glassPanel 那一层
         // 挂一个 pointerInput（awaitFirstDown(requireUnconsumed = false) → 跟手拖动 → 抬手
         // onSelect(indexAt)）。同一个手势循环既负责点按也负责拖拽，不存在两套手势抢事件。
-        // backdrop == null（用户关了模糊 / 设备无 runtime shader）时库自己回落成
+        // backdrop == null（用户关了模糊 / 设备无 runtime shader / 缩略图里就是 null）时库自己回落成
         // surfaceContainer 不透明胶囊，不空白也不崩；渐显隐与描边仍由库默认值负责。
         GlassNavigationBar(
             items = BottomBarDestination.entries.map { destination ->
@@ -81,9 +105,10 @@ fun BottomBarMiuix(
                     label = stringResource(destination.label),
                 )
             },
-            selectedIndex = mainState.selectedPage,
-            onSelect = { mainState.animateToPage(it) },
-            backdrop = backdrop.takeIf { enableFloatingBottomBarBlur },
+            selectedIndex = selectedIndex,
+            onSelect = onSelect,
+            // 已经在外层判过「模糊开关 + API33」，这里直接给结果
+            backdrop = backdrop,
             // 底下的导航条 inset 交给库的 defaultWindowInsetsPadding（默认 true）处理。
             // 左右各 24dp 对齐 HyperExtreme（MaskSwapScreen.kt:427-430 同一支库、同一组默认
             // 高度 54dp / 圆角，只有这一处横向边距不同）：原来 12dp 时胶囊贴着屏幕两侧，
