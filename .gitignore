@@ -35,3 +35,8 @@ andbna-app/.kotlin/
 
 # miuix 组件预览工程（独立 demo，不随主仓库发布）
 gallery/
+
+# 签名密钥：任何位置都不进仓库
+*.jks
+*.keystore
+keystore.properties
