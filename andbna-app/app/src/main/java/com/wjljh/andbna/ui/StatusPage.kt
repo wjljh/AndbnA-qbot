@@ -3,13 +3,13 @@ package com.wjljh.andbna.ui
 import android.Manifest
 import android.content.Context
 import android.os.Build
-import android.util.Log
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -40,6 +40,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.layout.Placeable
@@ -93,6 +94,10 @@ import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.CardDefaults
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.Text
+import top.yukonga.miuix.kmp.glass.GlassCard
+import top.yukonga.miuix.kmp.glass.GlassCardDefaults
+import top.yukonga.miuix.kmp.material.isRenderEffectSupported
+import top.yukonga.miuix.kmp.material.isRuntimeShaderSupported
 import top.yukonga.miuix.kmp.nav.transition.navTransitionSource
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.utils.PressFeedbackType
@@ -120,9 +125,13 @@ fun StatusPage(
     mode: RunMode? = null,
     /** 「已暂停（手动关闭）」那行点下去要跳到设置页；不传就给一句提示（本页无权切页） */
     onOpenSettings: (() -> Unit)? = null,
+    /** 「启用 bot」数字卡点下去切到 Bot 页（App 的 pager 回调）；不传就是纯数字卡 */
+    onOpenBots: (() -> Unit)? = null,
+    /** 「条记忆」数字卡点下去切到记忆页（App 的 pager 回调）；不传就是纯数字卡 */
+    onOpenMemory: (() -> Unit)? = null,
 ) {
     // 模式入口只剩 hero（点卡片进「运行控制」页），信息卡里那行「运行模式」已删
-    LocalStatusContent(visible, bottomInset, onOpenDetail, mode, onOpenSettings)
+    LocalStatusContent(visible, bottomInset, onOpenDetail, mode, onOpenSettings, onOpenBots, onOpenMemory)
 }
 
 // ── 本机托管（普通 / ADB / root）────────────────────────────────────────────
@@ -134,6 +143,8 @@ private fun LocalStatusContent(
     onOpenDetail: () -> Unit,
     mode: RunMode?,
     onOpenSettings: (() -> Unit)?,
+    onOpenBots: (() -> Unit)?,
+    onOpenMemory: (() -> Unit)?,
 ) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -172,9 +183,6 @@ private fun LocalStatusContent(
     // 用户刚点「启动/停止」时先给即时反馈，别等下一轮轮询（否则体感很慢）
     var pending by remember { mutableStateOf("") }
     var memCount by remember { mutableIntStateOf(-1) }
-    // 自检只留一行结论（完整依赖清单进日志），30 秒后自动收起
-    var probeLine by remember { mutableStateOf("") }
-    var probeOk by remember { mutableStateOf(true) }
     // 「自动拉回」那行：文案与可点动作都只从 PullBack.status() 来（读文件，别在主线程）。
     // 设置页那个开关读的是同一个键（PullBack.autoEnabled / auto_pull），两处不各存一份内存状态。
     var pull by remember { mutableStateOf(PullBack.Status("")) }
@@ -187,7 +195,6 @@ private fun LocalStatusContent(
     }
     var msg by remember { mutableStateOf("") }
     var msgOk by remember { mutableStateOf(true) }
-    var busy by remember { mutableStateOf(false) }
 
     val askNotif = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -250,12 +257,6 @@ private fun LocalStatusContent(
             }
             delay(15000)
         }
-    }
-
-    LaunchedEffect(probeLine) {
-        if (probeLine.isBlank()) return@LaunchedEffect
-        delay(30000)
-        probeLine = ""
     }
 
     val running = status.contains("已上线") || status.contains("连接中")
@@ -322,6 +323,8 @@ private fun LocalStatusContent(
             }
         }
 
+        // 双数字卡：两张都可点（浅灰按压，不加 Tilt —— Tilt 只留给 hero），
+        // 跳转复用 App 的 pager 通道（底栏第 2/3 项），不新建导航栈
         item(key = "stats") {
             Row(
                 Modifier.fillMaxWidth(),
@@ -331,56 +334,23 @@ private fun LocalStatusContent(
                     number = countText(botCount),
                     label = "启用 bot",
                     modifier = Modifier.weight(1f),
+                    onClick = onOpenBots,
                 )
                 PanelStatCard(
                     number = countText(memCount),
                     label = "条记忆",
                     modifier = Modifier.weight(1f),
+                    onClick = onOpenMemory,
                 )
             }
         }
 
-        // 资源占用卡：root / ADB 两种模式显示（普通模式没有额外保活权限、也不该多耗），
-        // 位置固定排在「运行模式」那张卡上面
-        if (curMode != RunMode.NORMAL) item(key = "resource") {
-            ResourceUsageCard(visible = visible)
-        }
-
-        item(key = "info") {
-            PanelGroupCard {
-                // 只有「达上限」和「手动关闭」两种暂停可点：前者弹确认就地恢复，后者去设置页
-                val pullClick: (() -> Unit)? = when (pull.action) {
-                    PullBack.Action.RESUME -> ({ resumeAsk = true })
-                    PullBack.Action.SETTINGS -> ({
-                        val go = onOpenSettings
-                        if (go != null) {
-                            go()
-                        } else {
-                            msgOk = true
-                            msg = "自动拉回在设置里关着：去底栏「设置」打开"
-                        }
-                    })
-                    PullBack.Action.NONE -> null
-                }
-                PanelInfoRow(
-                    icon = Icons.Filled.Refresh,
-                    title = "自动拉回",
-                    value = pull.text.ifBlank { "检测中…" },
-                    onClick = pullClick,
-                )
-                PanelInfoRow(
-                    icon = Icons.Filled.Folder,
-                    title = "数据目录",
-                    value = BotHost.dataDir(ctx).absolutePath,
-                    last = true,
-                )
-            }
-        }
-
+        // 启动 / 停止：紧跟数字卡（原来压在页面最下方，用户要求上移）。
+        // 「自检」按钮已删（Python 依赖自检在「运行控制」页里还有），这里只剩两个按钮、样式不变。
         item(key = "control") {
             PanelGroupCard {
                 PanelPillRow {
-                    // 启动必须在「未运行」时可用，否则永远起不来；停止/自检跟着运行态走
+                    // 启动必须在「未运行」时可用，否则永远起不来；停止跟着运行态走
                     PanelPrimaryButton(
                         text = "启动",
                         onClick = {
@@ -407,7 +377,7 @@ private fun LocalStatusContent(
                             }
                         },
                         modifier = Modifier.weight(1f),
-                        enabled = !running && !busy && botCount > 0,
+                        enabled = !running && botCount > 0,
                     )
                     PanelSecondaryButton(
                         text = "停止",
@@ -419,29 +389,54 @@ private fun LocalStatusContent(
                             msg = "已让它停"
                         },
                         modifier = Modifier.weight(1f),
-                        enabled = running && !busy,
-                    )
-                    PanelSecondaryButton(
-                        text = "自检",
-                        onClick = {
-                            busy = true
-                            scope.launch {
-                                val raw = withContext(Dispatchers.Default) { BotHost.probe() }
-                                // 完整依赖清单只进日志，界面只留一行结论
-                                Log.i("AndbnA", "自检：" + raw)
-                                val summary = probeSummary(raw)
-                                probeOk = summary.first
-                                probeLine = summary.second
-                                busy = false
-                            }
-                        },
-                        modifier = Modifier.weight(1f),
-                        enabled = !busy,
+                        enabled = running,
                     )
                 }
-                PanelAnimatedNotice(visible = busy || probeLine.isNotBlank()) {
-                    if (busy) PanelNotice("自检中…") else PanelNotice(probeLine, isError = !probeOk)
+            }
+        }
+
+        // 资源占用卡：root / ADB 两种模式显示（普通模式没有额外保活权限、也不该多耗），
+        // 排在按钮行下面，保证 CPU / 内存 / 占用合计都在首屏
+        if (curMode != RunMode.NORMAL) item(key = "resource") {
+            ResourceUsageCard(visible = visible)
+        }
+
+        // 自动拉回：单独一张卡，紧跟资源占用；文案与可点动作仍只从 PullBack.status() 来
+        item(key = "pull") {
+            PanelGroupCard {
+                // 只有「达上限」和「手动关闭」两种暂停可点：前者弹确认就地恢复，后者去设置页
+                val pullClick: (() -> Unit)? = when (pull.action) {
+                    PullBack.Action.RESUME -> ({ resumeAsk = true })
+                    PullBack.Action.SETTINGS -> ({
+                        val go = onOpenSettings
+                        if (go != null) {
+                            go()
+                        } else {
+                            msgOk = true
+                            msg = "自动拉回在设置里关着：去底栏「设置」打开"
+                        }
+                    })
+                    PullBack.Action.NONE -> null
                 }
+                PanelInfoRow(
+                    icon = Icons.Filled.Refresh,
+                    title = "自动拉回",
+                    value = pull.text.ifBlank { "检测中…" },
+                    onClick = pullClick,
+                    last = true,
+                )
+            }
+        }
+
+        // 首屏之后：数据目录（接着是 root / ADB 托管卡）
+        item(key = "info") {
+            PanelGroupCard {
+                PanelInfoRow(
+                    icon = Icons.Filled.Folder,
+                    title = "数据目录",
+                    value = BotHost.dataDir(ctx).absolutePath,
+                    last = true,
+                )
             }
         }
 
@@ -522,66 +517,106 @@ private fun StatusHeroCard(
         StatusTone.Warn -> StatusColors.WarnAccent
         else -> PanelColors.onSurfaceVariantSummary
     }
-    Card(
-        modifier = modifier.fillMaxWidth().cardOutline(PanelTokens.CardRadius),
-        cornerRadius = PanelTokens.CardRadius,
-        insideMargin = androidx.compose.foundation.layout.PaddingValues(0.dp),
-        colors = CardDefaults.defaultColors(color = StatusColors.surface(tone)),
-        pressFeedbackType = PressFeedbackType.Tilt,
-        showIndication = false,
-        onClick = onClick,
-    ) {
-        // 图标贴右上角（垂直对齐胶囊那一行）；下面每一行都是**同一宽度**（卡内左右各 16dp），
-        // 所以上下两段的左右边界完全一致，不会出现「上窄下宽」。
-        Box(Modifier.fillMaxWidth().heightIn(min = PanelTokens.HeroMinHeight)) {
-            // 图标完整落在卡内：距上边、右边各 16dp（= HeroPadding），不靠卡片圆角裁切。
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = iconTint,
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(top = PanelTokens.HeroPadding, end = PanelTokens.HeroPadding)
-                    .size(PanelTokens.HeroIconInnerSize),
-            )
+    // GlassCard（0.9.5-rc02）在字节码里就是 Card 的一层薄壳：两支都直接调 CardKt.Card，
+    // 圆角默认 20dp（GlassCardDefaults.CornerRadius），不采样 backdrop、也不建 shader。
+    // 但它的默认色/默认几何属于 glass 那一套，本机 AGSL 路径（kVogel 数组初始化）会被拒，
+    // 所以先问运行时支持不支持：不支持就退回下面那支原来的淡色底 Card，绝不让 hero 崩。
+    val glassAvailable = remember { isRuntimeShaderSupported() && isRenderEffectSupported() }
+
+    if (glassAvailable) {
+        // 大圆角（库默认）+ 玻璃淡色底：状态色底压到 HeroGlassTintAlpha，让页面底色透出来一点。
+        // Tilt 按压与点击仍是 Card 那一套（GlassCard 的 clickable 支就是 Card 的同名参数转交）。
+        GlassCard(
+            modifier = modifier.fillMaxWidth().cardOutline(GlassCardDefaults.CornerRadius),
+            insideMargin = PaddingValues(0.dp),
+            colors = GlassCardDefaults.colors(
+                color = StatusColors.surface(tone).copy(alpha = PanelTokens.HeroGlassTintAlpha),
+            ),
+            pressFeedbackType = PressFeedbackType.Tilt,
+            showIndication = false,
+            onClick = onClick,
+        ) {
+            HeroBody(icon, iconTint, accent, modeLabel, title, subtitle, costCandidates)
+        }
+    } else {
+        Card(
+            modifier = modifier.fillMaxWidth().cardOutline(PanelTokens.CardRadius),
+            cornerRadius = PanelTokens.CardRadius,
+            insideMargin = PaddingValues(0.dp),
+            colors = CardDefaults.defaultColors(color = StatusColors.surface(tone)),
+            pressFeedbackType = PressFeedbackType.Tilt,
+            showIndication = false,
+            onClick = onClick,
+        ) {
+            HeroBody(icon, iconTint, accent, modeLabel, title, subtitle, costCandidates)
+        }
+    }
+}
+
+/**
+ * hero 卡的内容层：换外观只换了容器，这一层（右上图标 / 模式胶囊 / 22sp 标题 / 副标题 /
+ * 通栏用量行）一行没动，数据仍是调用方传进来的那几项。两种容器共用它，才有「只改外观」。
+ */
+@Composable
+private fun HeroBody(
+    icon: ImageVector,
+    iconTint: Color,
+    accent: Color,
+    modeLabel: String,
+    title: String,
+    subtitle: String,
+    costCandidates: List<String>,
+) {
+    // 图标贴右上角（垂直对齐胶囊那一行）；下面每一行都是**同一宽度**（卡内左右各 16dp），
+    // 所以上下两段的左右边界完全一致，不会出现「上窄下宽」。
+    Box(Modifier.fillMaxWidth().heightIn(min = PanelTokens.HeroMinHeight)) {
+        // 图标完整落在卡内：距上边、右边各 16dp（= HeroPadding），不靠卡片圆角裁切。
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = iconTint,
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(top = PanelTokens.HeroPadding, end = PanelTokens.HeroPadding)
+                .size(PanelTokens.HeroIconInnerSize),
+        )
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(
+                    start = PanelTokens.HeroPadding,
+                    end = PanelTokens.HeroPadding,
+                    top = PanelTokens.HeroPadding,
+                    bottom = PanelTokens.HeroCostBottomPadding,
+                ),
+        ) {
             Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(
-                        start = PanelTokens.HeroPadding,
-                        end = PanelTokens.HeroPadding,
-                        top = PanelTokens.HeroPadding,
-                        bottom = PanelTokens.HeroCostBottomPadding,
-                    ),
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(PanelTokens.HeroTextGap),
             ) {
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(PanelTokens.HeroTextGap),
-                ) {
-                    PanelModePill(text = modeLabel, tint = accent)
-                    Text(
-                        text = title,
-                        fontSize = PanelTokens.HeroTitleSize,
-                        lineHeight = PanelTokens.HeroTitleLineHeight,
-                        fontWeight = FontWeight.SemiBold,
-                        color = PanelColors.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = subtitle,
-                        fontSize = PanelTokens.HeroSubtitleSize,
-                        color = PanelColors.onSurfaceVariantSummary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                if (costCandidates.isNotEmpty()) {
-                    CostLineText(
-                        costCandidates,
-                        Modifier.padding(top = PanelTokens.HeroCostTopGap),
-                    )
-                }
+                PanelModePill(text = modeLabel, tint = accent)
+                Text(
+                    text = title,
+                    fontSize = PanelTokens.HeroTitleSize,
+                    lineHeight = PanelTokens.HeroTitleLineHeight,
+                    fontWeight = FontWeight.SemiBold,
+                    color = PanelColors.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = subtitle,
+                    fontSize = PanelTokens.HeroSubtitleSize,
+                    color = PanelColors.onSurfaceVariantSummary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (costCandidates.isNotEmpty()) {
+                CostLineText(
+                    costCandidates,
+                    Modifier.padding(top = PanelTokens.HeroCostTopGap),
+                )
             }
         }
     }
@@ -717,47 +752,6 @@ internal fun costCandidates(c: CostSnapshot?): List<String> {
         line(head, money),
         line(head),
     ).distinct()
-}
-
-/**
- * 把 Python 自检的多行依赖清单压成一行结论；完整清单只写日志（前缀「自检：」）。
- *
- * 原文形如：
- *   python   3.13.16
- *   platform android
- *   aiohttp  3.11.18
- *   botpy    ok
- * 失败的那一行末尾是「✗ 原因」；Python 没起来时 bot_runner 直接返回「Python 没起来」。
- */
-private fun probeSummary(raw: String): Pair<Boolean, String> {
-    val lines = raw.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
-    if (lines.isEmpty()) return false to "自检没过：python 没输出。先点「启动」再自检"
-
-    val bad = lines.firstOrNull { it.contains("✗") }
-    if (bad != null) {
-        val name = bad.substringBefore(' ').trim()
-        val why = bad.substringAfter("✗", "").trim()
-        return false to "自检没过：" +
-            (if (name.isBlank()) "依赖导入出错" else name + " 导入失败") +
-            (if (why.isBlank()) "" else "：" + why) + "。多半是依赖没装，去「日志」页看"
-    }
-    if (raw.startsWith("Python 没起来") || raw.startsWith("自检失败")) {
-        return false to "自检没过：" + lines.first().removePrefix("自检失败：").take(40) + "。先点「启动」再来"
-    }
-
-    fun value(name: String): String? = lines.firstOrNull { it.startsWith(name) }
-        ?.removePrefix(name)?.trim()?.takeIf { it.isNotEmpty() }
-
-    val py = value("python")
-    val botpy = value("botpy")
-    val parts = ArrayList<String>()
-    if (py != null) parts += "python " + py
-    parts += when {
-        botpy == null -> "botpy 未见"
-        botpy == "ok" -> "botpy 正常"
-        else -> "botpy " + botpy
-    }
-    return true to "自检过了：" + parts.joinToString(" · ")
 }
 
 /** 运行模式的显示用语（业务层 label 是「root 模式」，这里统一成「×× 托管」）。 */

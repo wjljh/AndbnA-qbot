@@ -39,6 +39,8 @@ import com.wjljh.andbna.local.BotHost
 import com.wjljh.andbna.local.BotStore
 import com.wjljh.andbna.local.BotStore.logLevel
 import com.wjljh.andbna.ui.component.AppToast
+import com.wjljh.andbna.ui.component.PanelDropdown
+import com.wjljh.andbna.ui.component.PanelTokens
 import com.wjljh.andbna.ui.component.material.SegmentedArrowItem
 import com.wjljh.andbna.ui.component.material.SegmentedContentItem
 import com.wjljh.andbna.ui.component.material.SegmentedDropdownItem
@@ -47,13 +49,13 @@ import com.wjljh.andbna.ui.component.material.segmentedGroupInsets
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import top.yukonga.miuix.kmp.basic.HorizontalDivider
 import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.SmallTopAppBar
 import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.preference.ArrowPreference
-import top.yukonga.miuix.kmp.preference.OverlayDropdownPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 /**
@@ -237,7 +239,7 @@ fun LogScreen(metrics: Metrics, onBack: () -> Unit) {
     }
 }
 
-/** miuix 那一套 body：preference 行，两个下拉都是 OverlayDropdownPreference。 */
+/** miuix 那一套 body：preference 行，两个下拉都是 PanelDropdown。 */
 @Composable
 private fun LogBodyMiuix(
     metrics: Metrics,
@@ -252,8 +254,9 @@ private fun LogBodyMiuix(
 ) {
     val iconTint = PanelColors.onSurfaceVariantSummary
 
+    // 筛选 + 动作原来是两张卡（每张只装几行 preference），并成一张：组与组之间一条细线。
     SectionCard(metrics, gap = 2.dp) {
-        OverlayDropdownPreference(
+        PanelDropdown(
             insideMargin = prefInside,
             title = "详细程度",
             summary = "简洁只留结论，详细带判定和出错细节",
@@ -262,7 +265,7 @@ private fun LogBodyMiuix(
             selectedIndex = levelIndex,
             onSelectedIndexChange = onPickLevel,
         )
-        OverlayDropdownPreference(
+        PanelDropdown(
             insideMargin = prefInside,
             title = "类别筛选",
             summary = "只留一类，认不出的算「系统」",
@@ -271,9 +274,11 @@ private fun LogBodyMiuix(
             selectedIndex = categoryIndex,
             onSelectedIndexChange = onPickCategory,
         )
-    }
-
-    SectionCard(metrics, gap = 2.dp) {
+        HorizontalDivider(
+            modifier = Modifier.padding(vertical = 2.dp),
+            thickness = PanelTokens.Divider,
+            color = PanelColors.dividerLine,
+        )
         ArrowPreference(
             insideMargin = prefInside,
             title = "保存日志",

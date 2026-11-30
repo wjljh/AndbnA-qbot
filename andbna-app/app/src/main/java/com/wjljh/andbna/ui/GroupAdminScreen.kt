@@ -41,6 +41,7 @@ import com.wjljh.andbna.local.GroupConfig
 import com.wjljh.andbna.local.GroupNames
 import com.wjljh.andbna.ui.component.BotFormSwitchRow
 import com.wjljh.andbna.ui.component.PanelArrowRow
+import com.wjljh.andbna.ui.component.PanelDropdown
 import com.wjljh.andbna.ui.component.PanelEmptyState
 import com.wjljh.andbna.ui.component.PanelIconPillButton
 import com.wjljh.andbna.ui.component.PanelListRow
@@ -55,6 +56,7 @@ import com.wjljh.andbna.ui.util.PredictiveBackGate
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import top.yukonga.miuix.kmp.basic.HorizontalDivider
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.basic.Scaffold
@@ -72,7 +74,6 @@ import top.yukonga.miuix.kmp.nav.core.navBackStackOf
 import top.yukonga.miuix.kmp.nav.core.rememberNavSystemCornerRadius
 import top.yukonga.miuix.kmp.nav.transition.NavSwipeDirection
 import top.yukonga.miuix.kmp.nav.transition.navTransitionSource
-import top.yukonga.miuix.kmp.preference.OverlayDropdownPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 /**
@@ -84,7 +85,7 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
  * 后者保证「配过的群」不会因为运行记录被清掉就在列表里消失。
  *
  * 样式与「群配置」页同一套：列表用 [PanelArrowRow]，规则页用 [SectionCard] +
- * kit 原生 preference（[OverlayDropdownPreference] / [Switch]）；输入框走 [PanelTextField]
+ * kit 原生 preference（[PanelDropdown] / [Switch]）；输入框走 [PanelTextField]
  * （miuix / material 两套样式由它自己分支），页面外壳按 [LocalUiMode] 给两套 body。
  */
 /** 「群管理」这一层自己的两条路由：群列表 ↔ 单个群的规则页。 */
@@ -319,8 +320,9 @@ private fun AdminRuleScreen(
         subtitle = if (name.isBlank()) "群 " + gid.take(8) else name + " · " + gid.take(8),
         onBack = onBack,
     ) {
-        // ① 三个开关：总开关 / 命中后撤回 / 撤回后 @ 警告
-        SectionCard(metrics, title = "开关", gap = 10.dp) {
+        // ① 开关 + 判定方式：同一张卡里两段（细线分隔）。
+        //    以前「判定方式」自己一张卡（卡里只有一个下拉），一屏五张卡就是这么堆出来的。
+        SectionCard(metrics, title = "开关与判定", gap = 10.dp) {
             AdminSwitchRow(
                 title = "启用本群管理",
                 summary = if (r.enabled) "开着 · 命中就按下面的阶梯处理"
@@ -343,11 +345,12 @@ private fun AdminRuleScreen(
                 onCheckedChange = { edit(r.copy(warnEnabled = it)) },
                 icon = Icons.Filled.Speed,
             )
-        }
-
-        // ② 判定方式三选一
-        SectionCard(metrics, title = "判定方式", gap = 10.dp) {
-            OverlayDropdownPreference(
+            HorizontalDivider(
+                modifier = Modifier.padding(vertical = 2.dp),
+                thickness = PanelTokens.Divider,
+                color = PanelColors.dividerLine,
+            )
+            PanelDropdown(
                 insideMargin = PanelTokens.PrefInside,
                 title = "怎么判定违规",
                 summary = MODE_SUMMARIES[modeIndex(r.mode)],
@@ -416,7 +419,7 @@ private fun AdminRuleScreen(
         SectionCard(metrics, title = "惩罚阶梯", gap = 10.dp) {
             r.steps.forEachIndexed { i, step ->
                 val custom = customStep == i && muteIndexOf(step.muteMin) == MUTE_CUSTOM
-                OverlayDropdownPreference(
+                PanelDropdown(
                     insideMargin = PanelTokens.PrefInside,
                     title = "第 " + step.n + " 次",
                     summary = "禁言 " + muteText(step.muteMin) + " · 点这里改，最后一项是删掉",
@@ -479,7 +482,7 @@ private fun AdminRuleScreen(
                 )
             }
             // 阶梯用尽后的一档：第 kick_at 次直接踢出
-            OverlayDropdownPreference(
+            PanelDropdown(
                 insideMargin = PanelTokens.PrefInside,
                 title = "第 " + r.kickAt + " 次 → 踢出群",
                 summary = "累计到这一次直接踢，数字可改",

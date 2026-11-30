@@ -24,6 +24,7 @@ import com.wjljh.andbna.local.BotStore.dailyLimit
 import com.wjljh.andbna.local.GroupConfig
 import com.wjljh.andbna.local.GroupNames
 import com.wjljh.andbna.ui.component.PanelArrowRow
+import com.wjljh.andbna.ui.component.PanelDropdown
 import com.wjljh.andbna.ui.component.PanelEmptyState
 import com.wjljh.andbna.ui.component.AppToast
 import com.wjljh.andbna.ui.component.PanelNotice
@@ -37,6 +38,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import com.wjljh.andbna.local.BotRestarts
+import top.yukonga.miuix.kmp.basic.HorizontalDivider
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.basic.Scaffold
@@ -51,7 +53,6 @@ import top.yukonga.miuix.kmp.nav.core.navBackStackOf
 import top.yukonga.miuix.kmp.nav.core.rememberNavSystemCornerRadius
 import top.yukonga.miuix.kmp.nav.transition.NavSwipeDirection
 import top.yukonga.miuix.kmp.nav.transition.navTransitionSource
-import top.yukonga.miuix.kmp.preference.OverlayDropdownPreference
 import top.yukonga.miuix.kmp.preference.SwitchPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
@@ -66,7 +67,7 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
  * 隔 200ms）。取不到名字/人数就只用 openid 前 8 位兜底 —— 绝不因为查不到而挡住整页。
  *
  * 行一律 [PanelArrowRow]（[feedback] = false：可点、但没有按压动画），编辑页每行是 kit 原生
- * preference（[OverlayDropdownPreference] / [SwitchPreference]），与设置页、模型配置页同一套。
+ * preference（[PanelDropdown] / [SwitchPreference]），与设置页、模型配置页同一套。
  */
 /** 「群配置」这一层自己的两条路由：列表 ↔ 单个群的设置。 */
 private sealed interface GroupSub : NavKey {
@@ -302,8 +303,8 @@ private fun GroupEditScreen(
             PageColumn(metrics) {
                 if (error.isNotBlank()) PanelNotice(error, isError = true)
 
-                SectionCard(metrics, title = "接话与联网", gap = 10.dp) {
-                    OverlayDropdownPreference(
+                SectionCard(metrics, title = "接话 · 联网 · 本群", gap = 10.dp) {
+                    PanelDropdown(
                         insideMargin = PanelTokens.PrefInside,
                         title = "自动接话",
                         summary = AUTO_SUMMARIES[autoIndex(autoReply)],
@@ -318,7 +319,7 @@ private fun GroupEditScreen(
                             }
                         },
                     )
-                    OverlayDropdownPreference(
+                    PanelDropdown(
                         insideMargin = PanelTokens.PrefInside,
                         title = "联网",
                         summary = WEB_SUMMARIES[autoIndex(webSearch)],
@@ -335,7 +336,7 @@ private fun GroupEditScreen(
                     )
                     // 每日额度：弹出列表（跟随全局 / 不限 / 5 / 10 / 20 / 50 / 自定义…）；
                     // 「跟随全局」不写自己的覆盖值，读设置页「每日上限」那一档
-                    OverlayDropdownPreference(
+                    PanelDropdown(
                         insideMargin = PanelTokens.PrefInside,
                         title = "每日额度",
                         summary = when (limitIndex) {
@@ -369,9 +370,13 @@ private fun GroupEditScreen(
                             numeric = true,
                         )
                     }
-                }
-
-                SectionCard(metrics, title = "本群", gap = 10.dp) {
+                    // 「本群」原来是自己一张卡（卡里只有一个开关）：并进这张卡，
+                    // 组与组之间用一条细线表达，不再多造一层卡。
+                    HorizontalDivider(
+                        modifier = Modifier.padding(vertical = 2.dp),
+                        thickness = PanelTokens.Divider,
+                        color = PanelColors.dividerLine,
+                    )
                     SwitchPreference(
                         insideMargin = PanelTokens.PrefInside,
                         title = "整群静音",

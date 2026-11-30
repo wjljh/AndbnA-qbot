@@ -56,6 +56,7 @@ import com.wjljh.andbna.local.ModeStore
 import com.wjljh.andbna.local.PullBack
 import com.wjljh.andbna.local.RunMode
 import com.wjljh.andbna.ui.component.AppToastHost
+import com.wjljh.andbna.ui.component.LocalPageBackdrop
 import com.wjljh.andbna.ui.component.PanelTokens
 import com.wjljh.andbna.ui.component.SecondaryTopBar
 import com.wjljh.andbna.ui.component.bottombar.BottomBarDestination
@@ -588,6 +589,14 @@ private fun MainTabs(
                             onOpenSettings = {
                                 scope.launch { pagerState.animateScrollToPage(3) }
                             },
+                            // 双数字卡跳转：仍是同一个 pager，「启用 bot」→ Bot 页（第 3 项）、
+                            // 「条记忆」→ 记忆页（第 2 项），不新建导航栈
+                            onOpenBots = {
+                                scope.launch { pagerState.animateScrollToPage(2) }
+                            },
+                            onOpenMemory = {
+                                scope.launch { pagerState.animateScrollToPage(1) }
+                            },
                         )
                         1 -> LocalTextsContent(
                             metrics = metrics,
@@ -687,7 +696,10 @@ private fun MainTabs(
                         bottom = 0.dp,
                     ),
             ) {
-                pages(inset)
+                // 玻璃下拉（PanelDropdown）要采样的页面录制层：与液态顶栏/底栏共用同一张 backdrop，
+                // 面板由 Scaffold 的 MiuixPopupHost 渲染（在录制层之外），采到的是整页内容。
+                // 拿不到（关了模糊 / 设备不支持）就是 null，组件自己退回不透明底，不崩也不漏白。
+                CompositionLocalProvider(LocalPageBackdrop provides glassBackdrop) { pages(inset) }
             }
         }
     } else {
@@ -746,7 +758,7 @@ private fun MainTabs(
             ) {
                 // 内容层：覆盖「整个内容区」——包括底栏那一条。
                 // 底栏被页面收走时（记忆页多选）留白只剩 12dp 安全距，不再空出胶囊那一截。
-                pages(miuixPageInset)
+                CompositionLocalProvider(LocalPageBackdrop provides glassBackdrop) { pages(miuixPageInset) }
 
                 // 底部玻璃胶囊（miuix-glass 的 GlassNavigationBar，由 BottomBarMiuix 驱动）。
                 // 外面这层 Box 只负责量它的真实占位高度，底栏自己不带背景，四周不会出现黑条。

@@ -41,11 +41,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.wjljh.andbna.ui.component.PanelDropdown
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.preference.OverlayDropdownPreference
 import top.yukonga.miuix.kmp.preference.SwitchPreference
 
 /**
@@ -82,7 +82,7 @@ fun ThemeScreen(metrics: Metrics, onBack: () -> Unit, onChanged: () -> Unit = {}
                 }
 
                 SectionCard(metrics) {
-                    OverlayDropdownPreference(
+                    PanelDropdown(
                         insideMargin = prefInside,
                         title = "主题色",
                         startAction = { RowIcon(Icons.Filled.Palette, iconTint) },
@@ -95,7 +95,7 @@ fun ThemeScreen(metrics: Metrics, onBack: () -> Unit, onChanged: () -> Unit = {}
                             onChanged()
                         },
                     )
-                    OverlayDropdownPreference(
+                    PanelDropdown(
                         insideMargin = prefInside,
                         title = "调色风格",
                         startAction = { RowIcon(Icons.Filled.Tune, iconTint) },

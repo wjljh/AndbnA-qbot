@@ -5,8 +5,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.runtime.Composable
@@ -20,16 +20,17 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.wjljh.andbna.local.ResourceSnapshot
 import com.wjljh.andbna.local.ResourceStats
 import com.wjljh.andbna.ui.component.PanelGroupCard
-import com.wjljh.andbna.ui.component.PanelInfoRow
 import com.wjljh.andbna.ui.component.PanelMetrics
 import com.wjljh.andbna.ui.component.PanelTokens
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.Text
 
 /** 刷新周期：5 秒（采样本身再花 ~0.3s，所以按实际耗时扣掉，保持节拍）。 */
@@ -87,17 +88,42 @@ fun ResourceUsageCard(visible: Boolean) {
             },
         )
 
-        Column(modifier = Modifier.padding(top = PanelMetrics.ContentGap)) {
-            PanelInfoRow(
-                icon = Icons.Filled.Memory,
-                title = "机器人占用",
-                value = mbText(snap.botPssMb),
+        // 「机器人占用」+「代理占用」压成一行：两个都读到就相加，缺一边就显示另一边并在
+        // 文案里标注哪边没取到（不显示 0，也不拿 0 冒充缺失）。
+        val botMb = snap.botPssMb
+        val proxyMb = snap.proxyRssMb
+        val occMb = if (botMb != null && proxyMb != null) botMb + proxyMb else (botMb ?: proxyMb)
+        val occNote = when {
+            botMb != null && proxyMb != null -> null
+            botMb != null -> "代理未取到"
+            proxyMb != null -> "机器人未取到"
+            else -> null
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(top = PanelTokens.RowSpacing),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                imageVector = Icons.Filled.Memory,
+                contentDescription = null,
+                tint = PanelColors.onSurface,
+                modifier = Modifier
+                    .padding(end = PanelTokens.InfoIconGap)
+                    .size(PanelTokens.InfoIconSize),
             )
-            PanelInfoRow(
-                icon = Icons.Filled.Build,
-                title = "代理占用",
-                value = mbText(snap.proxyRssMb),
-                last = true,
+            Text(
+                text = if (occNote == null) "机器人 + 代理" else "机器人 + 代理（" + occNote + "）",
+                fontSize = PanelMetrics.BodySize,
+                color = PanelColors.onSurface,
+                modifier = Modifier.weight(1f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = mbText(occMb),
+                fontSize = PanelMetrics.BodySize,
+                fontWeight = FontWeight.Medium,
+                color = PanelColors.onSurface,
             )
         }
     }
@@ -116,7 +142,7 @@ private fun UsageMeter(
     fraction: Int?,
     caption: String?,
 ) {
-    Column(modifier = Modifier.fillMaxWidth().padding(top = PanelMetrics.ContentGap)) {
+    Column(modifier = Modifier.fillMaxWidth().padding(top = PanelTokens.RowSpacing)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,

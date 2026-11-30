@@ -158,8 +158,9 @@ fun PageColumn(
                 )
                 .fillMaxWidth()
                 .padding(horizontal = metrics.pageGap)
-                .padding(top = metrics.cardGap),
-            verticalArrangement = Arrangement.spacedBy(metrics.cardGap),
+                .padding(top = PanelTokens.PageTop),
+            // 卡间距只有这一处：面板页面上不再各自 Spacer 一份
+            verticalArrangement = Arrangement.spacedBy(PanelTokens.CardSpacing),
             content = content,
         )
     }
@@ -168,7 +169,12 @@ fun PageColumn(
 /** preference 行的内边距：左右保持 16dp（图标对齐），上下压到 8dp 让行更紧凑 */
 val prefInside = PaddingValues(start = 12.dp, end = 16.dp, top = 8.dp, bottom = 8.dp)
 
-/** 卡片：用 Miuix 的 Card，圆角和色板都由主题给 */
+/**
+ * 卡片：一张卡只装一组内容，标题**一律画在卡片外面**（[PanelSectionTitle]）。
+ *
+ * 二级页瘦身的核心口径：卡内不再留一条 17sp 标题 —— 那层标题 + 卡片自己的内边距
+ * 叠起来正是「卡片里套卡片」的观感。分组改用「标题 + 10dp」表达，卡只有一层。
+ */
 @Composable
 fun SectionCard(
     metrics: Metrics,
@@ -177,31 +183,21 @@ fun SectionCard(
     // 子元素之间的间距。信息行卡片要传 0：行自带 24dp 下间距（spec §6 #8），
     // 两者一起加行距会翻倍。
     gap: Dp = Dp.Unspecified,
-    // true = 标题画在卡片**外面**（卡上方 8dp 一行小标题，见 [PanelSectionTitle]）；
-    // false = 老样子画在卡内。两种都只画一份标题，卡内绝不重复。
-    titleOutside: Boolean = false,
+    // 已废弃：标题现在一律画在卡外（保留参数只为不动调用点）。
+    @Suppress("UNUSED_PARAMETER") titleOutside: Boolean = false,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val card: @Composable () -> Unit = {
         Card(
-            cornerRadius = metrics.radiusCard,
-            // spec §2.3 / §2.4：SukiSU 的组卡就是 Card { Column(padding(16.dp)) }
-            insideMargin = PaddingValues(metrics.cardInside),
-            modifier = Modifier.fillMaxWidth().cardOutline(metrics.radiusCard),
+            cornerRadius = PanelTokens.CardRadius,
+            // 卡内只有一层 12dp：[PanelTokens.CardInside]
+            insideMargin = PanelTokens.CardInside,
+            modifier = Modifier.fillMaxWidth().cardOutline(PanelTokens.CardRadius),
         ) {
-            if (title != null && !titleOutside) {
-                Text(
-                    title,
-                    // spec 90 §2.2：组内标题 17sp / Medium / onBackground
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = PanelColors.onBackground,
-                )
-            }
             if (hint != null) {
                 Text(
                     hint,
-                    fontSize = 14.sp,
+                    fontSize = PanelTokens.SummarySize,
                     color = PanelColors.onSurfaceVariantSummary,
                 )
             }
@@ -214,7 +210,7 @@ fun SectionCard(
             }
         }
     }
-    if (title != null && titleOutside) {
+    if (title != null) {
         Column {
             PanelSectionTitle(title)
             card()

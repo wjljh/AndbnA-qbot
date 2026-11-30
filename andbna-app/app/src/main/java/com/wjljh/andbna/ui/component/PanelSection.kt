@@ -67,6 +67,7 @@ import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.basic.TextField
+import top.yukonga.miuix.kmp.utils.PressFeedbackType
 
 /**
  * 记忆页 / 设置页共用的卡片、行与按钮 —— 同样是 **UI 抽象层**：
@@ -76,7 +77,8 @@ import top.yukonga.miuix.kmp.basic.TextField
  */
 
 /**
- * 卡片**外面**的分组标题：17sp Medium + onSurface，与卡片相隔 8dp，左边 4dp 与行文字对齐。
+ * 卡片**外面**的分组标题：15sp Medium + onSurface，与卡片相隔 10dp（[PanelTokens.GroupTitleGap]），
+ * 左边 4dp 与行文字对齐。分组靠这个标题 + 间距表达，不再靠「再套一张卡」。
  *
  * 与 Bot 编辑页「模型」「群配置」那类组标题同一口径；[PanelSectionCard] /
  * [PanelGroupCard] 的 title / titleOutside 参数内部就是调它 —— 页面不用各拼一份 Text。
@@ -87,14 +89,14 @@ fun PanelSectionTitle(text: String, modifier: Modifier = Modifier) {
         text = text,
         modifier = modifier
             .fillMaxWidth()
-            .padding(start = 4.dp, bottom = 8.dp),
-        fontSize = PanelMetrics.CardTitleSize,
+            .padding(start = 4.dp, bottom = PanelTokens.GroupTitleGap),
+        fontSize = PanelTokens.GroupTitleSize,
         fontWeight = FontWeight.Medium,
         color = PanelColors.onSurface,
     )
 }
 
-/** 分组卡：标题 17sp Medium + 可选说明 + 内容。圆角 16dp、内边距 16dp。 */
+/** 分组卡：标题 15sp Medium + 可选说明 + 内容。圆角 16dp、内边距 12dp。 */
 @Composable
 fun PanelSectionCard(
     title: String,
@@ -107,40 +109,40 @@ fun PanelSectionCard(
         Column(verticalArrangement = Arrangement.spacedBy(PanelTokens.RowSpacing)) {
             Text(
                 text = title,
-                fontSize = PanelMetrics.CardTitleSize,
+                fontSize = PanelTokens.GroupTitleSize,
                 fontWeight = FontWeight.Medium,
                 color = PanelColors.onSurface,
             )
             if (subtitle != null) {
                 Text(
                     text = subtitle,
-                    fontSize = PanelMetrics.ValueSize,
+                    fontSize = PanelTokens.SummarySize,
                     color = PanelColors.onSurfaceVariantSummary,
                 )
             }
         }
-        Spacer(Modifier.size(PanelMetrics.ContentGap))
+        Spacer(Modifier.size(PanelTokens.ContentGap))
         Column(
-            verticalArrangement = Arrangement.spacedBy(PanelMetrics.ContentGap),
+            verticalArrangement = Arrangement.spacedBy(PanelTokens.ContentGap),
             content = content,
         )
     }
     if (LocalUiMode.current == UiMode.Material) {
         androidx.compose.material3.Card(
-            modifier = modifier.fillMaxWidth().cardOutline(PanelMetrics.CardRadius),
-            shape = RoundedCornerShape(PanelMetrics.CardRadius),
+            modifier = modifier.fillMaxWidth().cardOutline(PanelTokens.CardRadius),
+            shape = RoundedCornerShape(PanelTokens.CardRadius),
             colors = M3CardDefaults.cardColors(
                 containerColor = MaterialTheme.colorScheme.surfaceContainer,
             ),
             elevation = M3CardDefaults.cardElevation(defaultElevation = 0.dp),
         ) {
-            Column(modifier = Modifier.padding(PanelMetrics.CardInside)) { body() }
+            Column(modifier = Modifier.padding(PanelTokens.CardInside)) { body() }
         }
     } else {
         Card(
-            modifier = modifier.fillMaxWidth().cardOutline(PanelMetrics.CardRadius),
-            cornerRadius = PanelMetrics.CardRadius,
-            insideMargin = PanelMetrics.CardInside,
+            modifier = modifier.fillMaxWidth().cardOutline(PanelTokens.CardRadius),
+            cornerRadius = PanelTokens.CardRadius,
+            insideMargin = PanelTokens.CardInside,
         ) { body() }
     }
 }
@@ -158,7 +160,7 @@ fun PanelReadingRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = PanelMetrics.RowMinHeight),
+            .heightIn(min = PanelTokens.RowMinHeight),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
@@ -197,7 +199,7 @@ fun PanelListRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = PanelMetrics.RowMinHeight),
+            .heightIn(min = PanelTokens.RowMinHeight),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(
@@ -214,7 +216,7 @@ fun PanelListRow(
             if (meta.isNotBlank()) {
                 Text(
                     text = meta,
-                    fontSize = PanelMetrics.ValueSize,
+                    fontSize = PanelTokens.SummarySize,
                     color = PanelColors.onSurfaceVariantSummary,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
@@ -243,7 +245,7 @@ fun PanelArrowRow(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .heightIn(min = PanelMetrics.RowMinHeight)
+            .heightIn(min = PanelTokens.RowMinHeight)
             .modeClickable(onClick, feedback = feedback),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -265,7 +267,7 @@ fun PanelArrowRow(
             if (summary != null) {
                 Text(
                     text = summary,
-                    fontSize = PanelMetrics.ValueSize,
+                    fontSize = PanelTokens.SummarySize,
                     color = PanelColors.onSurfaceVariantSummary,
                 )
             }
@@ -652,7 +654,7 @@ fun PanelEmptyState(
         )
         Text(
             text = body,
-            fontSize = PanelMetrics.ValueSize,
+            fontSize = PanelTokens.SummarySize,
             color = PanelColors.onSurfaceVariantSummary,
         )
     }
@@ -720,6 +722,8 @@ fun PanelStatCard(
     number: String,
     label: String,
     modifier: Modifier = Modifier,
+    // 传了这张卡就可点：按压走卡自己的 showIndication（浅灰压一层，不加 Tilt —— Tilt 只留给 hero）
+    onClick: (() -> Unit)? = null,
 ) {
     // 对齐口径与 SukiSU 一致：不做任何 includeFontPadding=false / 负 offset 的「光学补偿」，
     // 那两样正是之前看起来"整体上移"的原因（文本 ink 被抬起，而卡片仍居中）。
@@ -755,19 +759,35 @@ fun PanelStatCard(
         }
     }
     if (LocalUiMode.current == UiMode.Material) {
-        androidx.compose.material3.Card(
-            modifier = modifier.cardOutline(PanelTokens.CardRadius),
-            shape = RoundedCornerShape(PanelTokens.CardRadius),
-            colors = M3CardDefaults.cardColors(
-                containerColor = MaterialTheme.colorScheme.surfaceContainer,
-            ),
-            elevation = M3CardDefaults.cardElevation(defaultElevation = 0.dp),
-        ) { body() }
+        val colors = M3CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainer,
+        )
+        val elevation = M3CardDefaults.cardElevation(defaultElevation = 0.dp)
+        if (onClick != null) {
+            androidx.compose.material3.Card(
+                onClick = onClick,
+                modifier = modifier.cardOutline(PanelTokens.CardRadius),
+                shape = RoundedCornerShape(PanelTokens.CardRadius),
+                colors = colors,
+                elevation = elevation,
+            ) { body() }
+        } else {
+            androidx.compose.material3.Card(
+                modifier = modifier.cardOutline(PanelTokens.CardRadius),
+                shape = RoundedCornerShape(PanelTokens.CardRadius),
+                colors = colors,
+                elevation = elevation,
+            ) { body() }
+        }
     } else {
         Card(
             modifier = modifier.cardOutline(PanelTokens.CardRadius),
             cornerRadius = PanelTokens.CardRadius,
             insideMargin = PaddingValues(0.dp),
+            // 与 PanelGroupCard 同一套：可点才开 indication，且不加 Tilt
+            pressFeedbackType = PressFeedbackType.None,
+            showIndication = onClick != null,
+            onClick = onClick,
         ) { body() }
     }
 }

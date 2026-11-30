@@ -1,5 +1,7 @@
 package com.wjljh.andbna.ui
 
+import android.content.Context
+import android.os.Build
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.darkColorScheme
@@ -15,6 +17,7 @@ import com.wjljh.andbna.ui.theme.rememberAppMaterialScheme
 import top.yukonga.miuix.kmp.theme.ColorSchemeMode
 import top.yukonga.miuix.kmp.theme.LocalContentColor
 import top.yukonga.miuix.kmp.theme.MiuixTheme
+import top.yukonga.miuix.kmp.theme.ThemeColorSpec
 import top.yukonga.miuix.kmp.theme.ThemeController
 import top.yukonga.miuix.kmp.theme.ThemePaletteStyle
 import top.yukonga.miuix.kmp.utils.MiuixIndication
@@ -46,6 +49,20 @@ object Tokens {
     val OkIcon = Color(0xFF36D167)
 }
 
+/**
+ * 平台动态色（壁纸取色）是否可用。
+ *
+ * miuix 的 Monet 模式在 keyColor == null 时直接调 platformDynamicColors()，后者读系统色板
+ * （Settings.Secure 的 theme_customization_overlay_packages / android.R.color.system_accent1_*）。
+ * 这些资源 API 31 才有，个别 ROM 还会裁掉；取不到时**库会静默退回固定色板**，
+ * 用户看到的就是「开了莫奈但界面没变色」。所以这里先探一次：取不到就自己退回普通色板，
+ * 并由主题页给一行说明（见 ColorPaletteScreenMiuix 的「莫奈取色」开关）。
+ */
+fun isPlatformDynamicColorSupported(ctx: Context): Boolean {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return false
+    return runCatching { ctx.getColor(android.R.color.system_accent1_500) }.isSuccess
+}
+
 @Composable
 fun AndbnATheme(content: @Composable () -> Unit) {
     val ctx = LocalContext.current
@@ -66,7 +83,16 @@ fun AndbnATheme(content: @Composable () -> Unit) {
     val style = runCatching { ThemePaletteStyle.valueOf(settings.paletteStyle) }
         .getOrDefault(ThemePaletteStyle.TonalSpot)
 
-    val controller = remember(uiMode, dark, keyColor, style, materialScheme.primary) {
+    // 「莫奈取色」开关落的是 color_mode 3/4/5（ui/theme/Theme.kt 的 ColorMode.isMonet）。
+    // 旧版这一支根本没读这个位，永远发 Light/Dark ⇒ 开关打开后配色纹丝不动（＝「莫奈取色用不了」）。
+    // monet 同时进 controller 的 remember key：否则开着莫奈时只翻转这个布尔，key 不变会复用旧控制器。
+    val monet = settings.colorMode.isMonet && remember(ctx) { isPlatformDynamicColorSupported(ctx) }
+
+    // 设置页「配色规范」下拉落的是 color_spec = SPEC_2025，之前压根没接进 ThemeController（选了不动）。
+    // 库默认 Spec2021，与旧行为一致，所以只有真选了 SPEC_2025 才改观感。
+    val colorSpec = if (settings.colorSpec2025) ThemeColorSpec.Spec2025 else ThemeColorSpec.Spec2021
+
+    val controller = remember(uiMode, dark, keyColor, style, monet, colorSpec, materialScheme.primary) {
         if (uiMode == UiMode.Material) {
             // 种子色 = 系统动态主色 ⇒ kit 组件与 material3 同一调色板
             ThemeController(
@@ -75,11 +101,22 @@ fun AndbnATheme(content: @Composable () -> Unit) {
                 isDark = dark,
                 paletteStyle = ThemePaletteStyle.TonalSpot,
             )
+        } else if (monet) {
+            // keyColor == null（主题色选「默认」）⇒ 库调 platformDynamicColors() 直接吃壁纸种子；
+            // 用户手选了主题色 ⇒ 用那个种子，仍然走莫奈模式（库内部按 Cmf 风格展开）。
+            ThemeController(
+                if (dark) ColorSchemeMode.MonetDark else ColorSchemeMode.MonetLight,
+                keyColor = keyColor,
+                isDark = dark,
+                colorSpec = colorSpec,
+                paletteStyle = style,
+            )
         } else {
             ThemeController(
                 if (dark) ColorSchemeMode.Dark else ColorSchemeMode.Light,
                 keyColor = keyColor,
                 isDark = dark,
+                colorSpec = colorSpec,
                 paletteStyle = style,
             )
         }

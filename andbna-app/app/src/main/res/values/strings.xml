@@ -14,6 +14,8 @@
     <string name="settings_theme_mode_light">浅色</string>
     <string name="settings_theme_mode_dark">深色</string>
     <string name="settings_monet">莫奈取色</string>
+    <!-- 取不到壁纸动态色时挂在开关下方的说明（系统 < Android 12 或 ROM 裁掉了 system_accent 资源） -->
+    <string name="settings_monet_unavailable">当前系统取不到壁纸动态色，已回退默认色板（需要 Android 12+ 且系统带动态取色）</string>
     <string name="settings_key_color">主题色</string>
     <string name="settings_key_color_default">默认</string>
     <string name="settings_color_style">调色风格</string>

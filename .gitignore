@@ -33,3 +33,5 @@ __pycache__/
 andbna-app/.kotlin/
 1.jpg
 
+# miuix 组件预览工程（独立 demo，不随主仓库发布）
+gallery/

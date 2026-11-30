@@ -57,6 +57,7 @@ import com.wjljh.andbna.ui.component.BotFormField
 import com.wjljh.andbna.ui.component.BotFormSection
 import com.wjljh.andbna.ui.component.BotFormSwitchRow
 import com.wjljh.andbna.ui.component.PanelConfirmDialog
+import com.wjljh.andbna.ui.component.PanelDropdown
 import com.wjljh.andbna.ui.component.PanelEmptyState
 import com.wjljh.andbna.ui.component.PanelGroupCard
 import com.wjljh.andbna.ui.component.PanelMetrics
@@ -74,7 +75,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.preference.OverlayDropdownPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.layout.DialogMotion
 import top.yukonga.miuix.kmp.window.WindowDialog
@@ -440,7 +440,7 @@ private fun followCoolLabel(globalCool: Int): String =
     "跟随全局（现在：" + BotStore.stickerCooldownLabel(globalCool) + "）"
 
 /**
- * 一行下拉：两个模式共用同一份内容 —— miuix 走 kit 原生 [OverlayDropdownPreference]，
+ * 一行下拉：两个模式共用同一份内容 —— miuix 走 kit 原生 [PanelDropdown]，
  * material 走 [SegmentedDropdownItem]（点开 DropdownMenu）。不要换成一行按钮。
  */
 @Composable
@@ -460,7 +460,7 @@ private fun StickerRhythmRow(
             onSelectedIndexChange = onSelectedIndexChange,
         )
     } else {
-        OverlayDropdownPreference(
+        PanelDropdown(
             insideMargin = PanelTokens.PrefInside,
             title = title,
             summary = summary,

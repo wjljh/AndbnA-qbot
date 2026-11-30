@@ -72,6 +72,7 @@ import com.wjljh.andbna.ui.component.BotFormSecretSection
 import com.wjljh.andbna.ui.component.BotFormSection
 import com.wjljh.andbna.ui.component.BotFormSwitchRow
 import com.wjljh.andbna.ui.component.AppToast
+import com.wjljh.andbna.ui.component.PanelDropdown
 import com.wjljh.andbna.ui.component.rememberPersonaImporter
 import com.wjljh.andbna.ui.component.PanelArrowRow
 import com.wjljh.andbna.ui.component.PanelGroupCard
@@ -102,7 +103,6 @@ import top.yukonga.miuix.kmp.basic.TextField
 import top.yukonga.miuix.kmp.basic.TopAppBar
 import top.yukonga.miuix.kmp.layout.DialogMotion
 import top.yukonga.miuix.kmp.window.WindowDialog
-import top.yukonga.miuix.kmp.preference.OverlayDropdownPreference
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.extended.Add
 import top.yukonga.miuix.kmp.icon.extended.Back
@@ -135,7 +135,7 @@ private sealed interface BotSub : NavKey {
  * 顶栏：细线返回箭头 (MiuixIcons.Back) + bot 名 + AppID 副标题。
  * 正文区块顺序：基本信息 / 密钥 / 主人 openid / 人格 / 称呼 / 问候 / 模型 / 动作；
  * 老的「按点发一条固定消息」整块已下线（改由「问候」的时段承担），页面里不再出现。
- * 区块标题 17sp，卡间距 12dp，卡内 16dp（[PanelGroupCard] 自带）。
+ * 区块标题 15sp + 10dp，卡间距 10dp，卡内 12dp（[PanelGroupCard] 自带）。
  *
  * 「称呼」「问候」两块是本 bot 自己的（<botdir>/phrases.json、<botdir>/greetings.json），
  * 与全局旧文案无关：口癖下线，称呼 / 问候按 bot 各存一份（见 local/WordsStore.kt）。
@@ -594,49 +594,23 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                 )
             }
 
-            // ⑥′ 表情 / 图片库：一行入口（右侧 N 张 / 未添加），点开二级页管理
+            // ⑥′ 表情 / 图片库：一行入口（张数写进 summary），点开二级页管理。
+            //     行本身用共享的 [PanelArrowRow]，不再自绘 Row + 尾部箭头。
             PanelGroupCard {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = PanelMetrics.RowMinHeight)
-                        .navTransitionSource(route = BotSub.Stickers)
-                        .modeClickable(onClick = { openSub(BotSub.Stickers) }),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            text = "表情 / 图片库",
-                            fontSize = PanelMetrics.BodySize,
-                            color = PanelColors.onSurface,
-                        )
-                        Text(
-                            text = "点开管理：导图、删图",
-                            fontSize = PanelMetrics.ValueSize,
-                            color = PanelColors.onSurfaceVariantSummary,
-                            modifier = Modifier.padding(top = PanelTokens.RowSpacing),
-                        )
-                    }
-                    Text(
-                        text = if (stickerCount > 0) stickerCount.toString() + " 张" else "未添加",
-                        fontSize = PanelMetrics.ValueSize,
-                        color = if (stickerCount > 0) PanelColors.primary else PanelColors.onSurfaceVariantSummary,
-                    )
-                    Spacer(Modifier.width(PanelMetrics.ButtonGap))
-                    Icon(
-                        imageVector = PanelIcons.ChevronForward,
-                        contentDescription = null,
-                        tint = PanelColors.onSurfaceVariantSummary,
-                        modifier = Modifier.size(PanelMetrics.RowIconSize),
-                    )
-                }
+                PanelArrowRow(
+                    title = "表情 / 图片库",
+                    summary = "点开管理：导图、删图 · " +
+                        (if (stickerCount > 0) stickerCount.toString() + " 张" else "未添加"),
+                    modifier = Modifier.navTransitionSource(route = BotSub.Stickers),
+                    onClick = { openSub(BotSub.Stickers) },
+                )
             }
             Spacer(Modifier.height(PanelTokens.CardSpacing))
 
             // ⑥″ 观看视频：按 bot 的三态覆盖（跟随全局 / 开 / 关）。改完立刻写文件，
             //     不用点保存 —— Python 侧每条消息现读 <botdir>/video_watch.json。
             BotFormSection(title = "观看视频") {
-                OverlayDropdownPreference(
+                PanelDropdown(
                     insideMargin = PanelTokens.PrefInside,
                     title = "观看视频",
                     summary = "搜不搜字幕和标签，右边是实际档",
@@ -801,7 +775,7 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
             // ⑧ 群里接话：按 bot 的三态覆盖（跟随全局 / 开 / 关）。设置页那一行是全局默认，
             //    两者是**不同的存储**：这里改的是 BotStore.group_autochat_override，只影响本 bot。
             BotFormSection(title = "群里接话") {
-                OverlayDropdownPreference(
+                PanelDropdown(
                     insideMargin = PanelTokens.PrefInside,
                     title = "群里自动接话",
                     summary = "关着时群里只回 @",
@@ -834,7 +808,7 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                         enabled = false,
                     )
                 } else {
-                    OverlayDropdownPreference(
+                    PanelDropdown(
                         insideMargin = PanelTokens.PrefInside,
                         title = "回复判定",
                         summary = "没被 @ 时多主动才插话，右边是实际生效档",
@@ -851,7 +825,7 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                     thickness = PanelTokens.Divider,
                     color = PanelColors.dividerLine,
                 )
-                OverlayDropdownPreference(
+                PanelDropdown(
                     insideMargin = PanelTokens.PrefInside,
                     title = "回复延迟",
                     summary = "区间里随机等一下再回",
@@ -892,40 +866,12 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
             // ⑨′ 群管理：一行入口（右侧「N 个群已配置」），点开二级页挑群设规则
             //     （<botdir>/group_admin/<openid>.json；没配过的群完全不管）
             PanelGroupCard {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = PanelMetrics.RowMinHeight)
-                        .navTransitionSource(route = BotSub.Admin)
-                        .modeClickable(onClick = { openSub(BotSub.Admin) }),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            text = "群管理",
-                            fontSize = PanelMetrics.BodySize,
-                            color = PanelColors.onSurface,
-                        )
-                        Text(
-                            text = "关键词和惩罚阶梯，点开挑群",
-                            fontSize = PanelMetrics.ValueSize,
-                            color = PanelColors.onSurfaceVariantSummary,
-                        )
-                    }
-                    Text(
-                        text = adminCount.toString() + " 个群已配置",
-                        fontSize = PanelMetrics.ValueSize,
-                        color = if (adminCount > 0) PanelColors.primary
-                        else PanelColors.onSurfaceVariantSummary,
-                    )
-                    Spacer(Modifier.width(PanelMetrics.ButtonGap))
-                    Icon(
-                        imageVector = PanelIcons.ChevronForward,
-                        contentDescription = null,
-                        tint = PanelColors.onSurfaceVariantSummary,
-                        modifier = Modifier.size(PanelMetrics.RowIconSize),
-                    )
-                }
+                PanelArrowRow(
+                    title = "群管理",
+                    summary = "关键词和惩罚阶梯，点开挑群 · " + adminCount + " 个群已配置",
+                    modifier = Modifier.navTransitionSource(route = BotSub.Admin),
+                    onClick = { openSub(BotSub.Admin) },
+                )
             }
             Spacer(Modifier.height(PanelTokens.CardSpacing))
 
@@ -942,12 +888,10 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                 onModel = { llmM = it },
             )
 
-            // ⑩ 动作
-            PanelGroupCard {
-                PanelPillRow {
-                    PanelPrimaryButton(text = "保存", onClick = { saveAll() }, modifier = Modifier.weight(1f))
-                    PanelSecondaryButton(text = "返回", onClick = onBack, modifier = Modifier.weight(1f))
-                }
+            // ⑩ 动作：两个胶囊本身有底，不再给它们套一层卡（一卡一行按钮 = 最典型的臃肿）
+            PanelPillRow {
+                PanelPrimaryButton(text = "保存", onClick = { saveAll() }, modifier = Modifier.weight(1f))
+                PanelSecondaryButton(text = "返回", onClick = onBack, modifier = Modifier.weight(1f))
             }
             Spacer(Modifier.height(PanelTokens.CardSpacing))
         }

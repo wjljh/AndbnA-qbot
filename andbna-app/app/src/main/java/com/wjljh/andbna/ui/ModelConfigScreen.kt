@@ -37,6 +37,7 @@ import com.wjljh.andbna.local.SecureStore
 import com.wjljh.andbna.ui.component.AppToast
 import com.wjljh.andbna.ui.component.PanelAnimatedNotice
 import com.wjljh.andbna.ui.component.PanelChip
+import com.wjljh.andbna.ui.component.PanelDropdown
 import com.wjljh.andbna.ui.component.PanelEllipsisField
 import com.wjljh.andbna.ui.component.PanelNotice
 import com.wjljh.andbna.ui.component.PanelPillRow
@@ -47,12 +48,12 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import top.yukonga.miuix.kmp.basic.BasicComponent
+import top.yukonga.miuix.kmp.basic.HorizontalDivider
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.layout.SheetMotion
-import top.yukonga.miuix.kmp.preference.OverlayDropdownPreference
 import top.yukonga.miuix.kmp.preference.SwitchPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.window.WindowBottomSheet
@@ -289,55 +290,58 @@ fun ModelConfigScreen(metrics: Metrics, onBack: () -> Unit) {
                     }
                 }
 
-                // ③ 三个槽位模型：识图 / 判定 / 摘要。留空 = 沿用主模型（落盘存空串）
-                SlotCard(
-                    metrics = metrics,
-                    title = "识图模型",
-                    help = "留空就跟主模型，看图用它",
-                    value = visionModel,
-                    main = mainModel,
-                    busy = busy == "vision",
-                    anyBusy = busy.isNotEmpty(),
-                    onValueChange = { visionModel = it },
-                    onRead = { readInto("vision") },
-                )
-                SlotCard(
-                    metrics = metrics,
-                    title = "判定模型",
-                    help = "留空就跟主模型，只回 0/1，配便宜的够",
-                    value = judgeModel,
-                    main = mainModel,
-                    busy = busy == "judge",
-                    anyBusy = busy.isNotEmpty(),
-                    onValueChange = { judgeModel = it },
-                    onRead = { readInto("judge") },
-                )
-                SlotCard(
-                    metrics = metrics,
-                    title = "摘要模型",
-                    help = "留空就跟主模型，压旧对话时用它",
-                    value = summaryModel,
-                    main = mainModel,
-                    busy = busy == "summary",
-                    anyBusy = busy.isNotEmpty(),
-                    onValueChange = { summaryModel = it },
-                    onRead = { readInto("summary") },
-                )
-                SlotCard(
-                    metrics = metrics,
-                    title = "搜索模型",
-                    help = "留空就跟主模型，#搜 / #读 转述靠它",
-                    value = searchModel,
-                    main = mainModel,
-                    busy = busy == "search",
-                    anyBusy = busy.isNotEmpty(),
-                    onValueChange = { searchModel = it },
-                    onRead = { readInto("search") },
-                )
+                // ③ 四个槽位模型：识图 / 判定 / 摘要 / 搜索。留空 = 沿用主模型（落盘存空串）。
+                //    版式完全一样，所以**合成一张卡**：组与组之间用 13sp 小标签 + 分隔线表达，
+                //    不再一屏四张同样的卡（原来这四张卡把页面撑得很长）。
+                SectionCard(metrics, title = "其他模型", gap = PanelTokens.ContentGap) {
+                    SlotBlock(
+                        title = "识图模型",
+                        help = "留空就跟主模型，看图用它",
+                        value = visionModel,
+                        main = mainModel,
+                        busy = busy == "vision",
+                        anyBusy = busy.isNotEmpty(),
+                        onValueChange = { visionModel = it },
+                        onRead = { readInto("vision") },
+                    )
+                    SlotDivider()
+                    SlotBlock(
+                        title = "判定模型",
+                        help = "留空就跟主模型，只回 0/1，配便宜的够",
+                        value = judgeModel,
+                        main = mainModel,
+                        busy = busy == "judge",
+                        anyBusy = busy.isNotEmpty(),
+                        onValueChange = { judgeModel = it },
+                        onRead = { readInto("judge") },
+                    )
+                    SlotDivider()
+                    SlotBlock(
+                        title = "摘要模型",
+                        help = "留空就跟主模型，压旧对话时用它",
+                        value = summaryModel,
+                        main = mainModel,
+                        busy = busy == "summary",
+                        anyBusy = busy.isNotEmpty(),
+                        onValueChange = { summaryModel = it },
+                        onRead = { readInto("summary") },
+                    )
+                    SlotDivider()
+                    SlotBlock(
+                        title = "搜索模型",
+                        help = "留空就跟主模型，#搜 / #读 转述靠它",
+                        value = searchModel,
+                        main = mainModel,
+                        busy = busy == "search",
+                        anyBusy = busy.isNotEmpty(),
+                        onValueChange = { searchModel = it },
+                        onRead = { readInto("search") },
+                    )
+                }
 
                 // ④ 思考强度：点一行 → 弹列表面板（与人格选择器同一个 miuix 下拉）→ 选中回填
-                SectionCard(metrics, title = "思考强度", gap = 10.dp, titleOutside = true) {
-                    OverlayDropdownPreference(
+                SectionCard(metrics, title = "思考强度", gap = 10.dp) {
+                    PanelDropdown(
                         insideMargin = PanelTokens.PrefInside,
                         title = "取值",
                         // 不指定 = 请求体里不带 reasoning_effort（用平台默认），右侧直接显示选中项
@@ -431,8 +435,8 @@ fun ModelConfigScreen(metrics: Metrics, onBack: () -> Unit) {
                 // ⑤ 上下文窗口（token）：与思考强度同一套「点一行 → 弹列表」样式
                 val winPreset = WINDOW_PRESETS.indexOfFirst { it.second == contextWindow.trim() }
                 val winCustomShown = windowCustom || winPreset < 0
-                SectionCard(metrics, title = "上下文窗口", titleOutside = true) {
-                    OverlayDropdownPreference(
+                SectionCard(metrics, title = "上下文窗口") {
+                    PanelDropdown(
                         insideMargin = PanelTokens.PrefInside,
                         title = "取值",
                         summary = if (winCustomShown)
@@ -474,7 +478,7 @@ fun ModelConfigScreen(metrics: Metrics, onBack: () -> Unit) {
                 }
 
                 // ⑥ 联网：搜索后端可换（DeepSeek 官方 / SearXNG / 自定义 JSON / 关）
-                SectionCard(metrics, title = "联网搜索", titleOutside = true) {
+                SectionCard(metrics, title = "联网搜索") {
                     SwitchPreference(
                         title = "联网搜索",
                         summary = if (webOn) "开着 · #搜 / #读 和自动搜索都能用"
@@ -483,7 +487,7 @@ fun ModelConfigScreen(metrics: Metrics, onBack: () -> Unit) {
                         onCheckedChange = { webOn = it },
                     )
                     // 搜索服务：与「思考强度」同一个弹出列表样式
-                    OverlayDropdownPreference(
+                    PanelDropdown(
                         insideMargin = PanelTokens.PrefInside,
                         title = "搜索服务",
                         summary = providerLabel(provider) +
@@ -507,7 +511,7 @@ fun ModelConfigScreen(metrics: Metrics, onBack: () -> Unit) {
                             label = "搜索地址",
                             mono = true,
                         )
-                        OverlayDropdownPreference(
+                        PanelDropdown(
                             insideMargin = PanelTokens.PrefInside,
                             title = "鉴权",
                             summary = AUTH_LABELS[AUTH_MODES.indexOf(authModeCoerced(authMode, provider))],
@@ -567,20 +571,19 @@ fun ModelConfigScreen(metrics: Metrics, onBack: () -> Unit) {
                     )
                 }
 
-                // ⑦ 保存：只在这里落盘（先读取后保存的顺序也成立）
-                SectionCard(metrics) {
-                    PanelPrimaryButton(
-                        text = "保存",
-                        modifier = Modifier.fillMaxWidth(),
-                        onClick = { save() },
-                    )
-                    Text(
-                        text = "这一页改完点保存才生效，没保存的不算。",
-                        fontSize = 13.sp,
-                        color = PanelColors.onSurfaceVariantSummary,
-                        modifier = Modifier.padding(top = 8.dp),
-                    )
-                }
+                // ⑦ 保存：只在这里落盘（先读取后保存的顺序也成立）。
+                //    按钮自己就有软底，不再给它套一层卡。
+                PanelPrimaryButton(
+                    text = "保存",
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = { save() },
+                )
+                Text(
+                    text = "这一页改完点保存才生效，没保存的不算。",
+                    fontSize = PanelTokens.SummarySize,
+                    color = PanelColors.onSurfaceVariantSummary,
+                    modifier = Modifier.padding(start = 4.dp),
+                )
             }
         }
     }
@@ -610,14 +613,15 @@ fun ModelConfigScreen(metrics: Metrics, onBack: () -> Unit) {
 }
 
 /**
- * 一个模型槽位（识图 / 判定 / 摘要）的卡片：输入框 +「当前 → 实际使用」+ 留空说明 + 读取模型。
+ * 一个模型槽位（识图 / 判定 / 摘要 / 搜索）在「其他模型」卡里的一段：小标签 + 输入框 +
+ * 「当前 → 实际使用」+ 留空说明 + 读取模型。
  *
- * 三个槽位版式完全一致，只有标题与说明不同，所以共用这一个 composable。
+ * 四个槽位版式完全一致，只有标题与说明不同，所以共用这一个 composable —— 段内**不再套卡**，
+ * 段落之间靠 [SlotDivider] 分隔。
  * 「实际使用」那一行就是 Python 侧 _conf_for 的回退结果：留空 → 主模型。
  */
 @Composable
-private fun SlotCard(
-    metrics: Metrics,
+private fun SlotBlock(
     title: String,
     help: String,
     value: String,
@@ -629,34 +633,49 @@ private fun SlotCard(
 ) {
     val cur = value.trim()
     val actual = cur.ifBlank { main.trim().ifBlank { "deepseek-chat" } }
-    SectionCard(metrics, title = title) {
-        PanelEllipsisField(
-            value = value,
-            onValueChange = onValueChange,
-            hint = "留空跟主模型",
-            mono = false,
+    Text(
+        text = title,
+        fontSize = PanelTokens.SummarySize,
+        fontWeight = FontWeight(550),
+        color = PanelColors.onSurfaceVariantSummary,
+        modifier = Modifier.padding(start = 4.dp),
+    )
+    PanelEllipsisField(
+        value = value,
+        onValueChange = onValueChange,
+        hint = "留空跟主模型",
+        mono = false,
+    )
+    Text(
+        text = "填的是 " + cur.ifBlank { "空着" } + " → 实际用 " + actual,
+        fontSize = PanelTokens.SummarySize,
+        color = PanelColors.primary,
+        modifier = Modifier.padding(start = 4.dp),
+    )
+    Text(
+        text = help,
+        fontSize = PanelTokens.SummarySize,
+        color = PanelColors.onSurfaceVariantSummary,
+        modifier = Modifier.padding(start = 4.dp),
+    )
+    PanelPillRow(modifier = Modifier.padding(top = 4.dp)) {
+        PanelPrimaryButton(
+            text = if (busy) "读取中…" else "读取模型",
+            modifier = Modifier.fillMaxWidth(),
+            enabled = !anyBusy,
+            onClick = onRead,
         )
-        Text(
-            text = "填的是 " + cur.ifBlank { "空着" } + " → 实际用 " + actual,
-            fontSize = 13.sp,
-            color = PanelColors.primary,
-            modifier = Modifier.padding(top = 6.dp),
-        )
-        Text(
-            text = help,
-            fontSize = 13.sp,
-            color = PanelColors.onSurfaceVariantSummary,
-            modifier = Modifier.padding(top = 6.dp),
-        )
-        PanelPillRow(modifier = Modifier.padding(top = 10.dp)) {
-            PanelPrimaryButton(
-                text = if (busy) "读取中…" else "读取模型",
-                modifier = Modifier.fillMaxWidth(),
-                enabled = !anyBusy,
-                onClick = onRead,
-            )
-        }
     }
+}
+
+/** 槽位之间的分隔线：只画一条 0.5dp 细线，不再靠「另一张卡」分隔。 */
+@Composable
+private fun SlotDivider() {
+    HorizontalDivider(
+        modifier = Modifier.padding(vertical = 2.dp),
+        thickness = PanelTokens.Divider,
+        color = PanelColors.dividerLine,
+    )
 }
 
 /**

@@ -10,23 +10,23 @@ import androidx.compose.ui.unit.sp
 /**
  * 四个 tab 页共用的数值 token（间距 / 字号 / 圆角 / 高度）。
  *
- * 取值全部按 SukiSU 真机实测：页边距 12、卡间距 12、卡圆角 16、卡内边距 16、
- * 标题 17sp Medium、行标签 17sp、行值 14sp、行高 ≥56dp、行间 0.5dp、
- * 按钮软底胶囊 35dp/40dp、hero 22sp SemiBold、双数字卡 58dp/30sp。
- * 页面里不再出现裸 dp / 裸 sp。
+ * 取值全部按 SukiSU 真机实测 + 二级页瘦身口径：页边距 12、卡间距 10、卡圆角 16、
+ * 卡内边距 12、分组标题 15sp（到卡片 10dp）、说明文字 13sp、行标签 17sp、行值 14sp、
+ * 行高 ≥52dp（实体行 64dp）、行间 0.5dp、按钮软底胶囊 35dp/40dp、hero 22sp SemiBold、
+ * 双数字卡 58dp/30sp。页面里不再出现裸 dp / 裸 sp。
  */
 object PanelTokens {
     /** 页面左右边距 12dp。 */
     val PageHorizontal: Dp = 12.dp
 
-    /** 卡片之间的间距 12dp。 */
-    val CardSpacing: Dp = 12.dp
+    /** 卡片之间的间距 10dp（瘦身后比原来紧 2dp，一屏多出一行的呼吸）。 */
+    val CardSpacing: Dp = 10.dp
 
     /** 页面顶部第一个元素的间距 12dp。 */
     val PageTop: Dp = 12.dp
 
-    /** 卡片内边距 16dp。 */
-    val CardInside: PaddingValues = PaddingValues(16.dp)
+    /** 卡片内边距 12dp（16dp 太松，两层内边距叠起来就是「臃肿」的主因）。 */
+    val CardInside: PaddingValues = PaddingValues(12.dp)
 
     /** 卡片内部行与行之间的间距。 */
     val RowSpacing: Dp = 6.dp
@@ -34,19 +34,28 @@ object PanelTokens {
     /** 卡片标题块与内容之间的间距。 */
     val ContentGap: Dp = 12.dp
 
+    /** 分组标题 15sp Medium：分组靠标题 + 间距表达，不再靠「再套一张卡」。 */
+    val GroupTitleSize: TextUnit = 15.sp
+
+    /** 分组标题与它下面那张卡之间 10dp。 */
+    val GroupTitleGap: Dp = 10.dp
+
+    /** 说明文字（summary）统一 13sp。 */
+    val SummarySize: TextUnit = 13.sp
+
     /** 错误文案的颜色。 */
     val ErrorColor: Color = Color(0xFFF72727)
 
     /** 卡片圆角 16dp。 */
     val CardRadius: Dp = 16.dp
 
-    /** 读数行最小高度（行高 ≥56dp）。 */
-    val RowMinHeight: Dp = 56.dp
+    /** 表单 / 读数行最小高度（行高 ≥52dp；实体行仍走 [EntityRowMinHeight] 的 64dp）。 */
+    val RowMinHeight: Dp = 52.dp
 
     /** 行间分隔线 0.5dp。 */
     val Divider: Dp = 0.5.dp
 
-    /** preference 行的内边距：卡已经有 16dp 内边距，行自己不再留边。 */
+    /** preference 行的内边距：卡已经有 12dp 内边距，行自己不再留边。 */
     val PrefInside: PaddingValues = PaddingValues(0.dp)
 
     /** 浮动底栏与内容之间的安全距：实测底栏高度之外再留 12dp。 */
@@ -97,6 +106,12 @@ object PanelTokens {
 
     /** hero 左右内边距 16dp。 */
     val HeroPadding: Dp = 16.dp
+
+    /**
+     * GlassCard（0.9.5-rc02）那支 hero 的状态色底透明度：0.88 让页面底色透出来一点点（玻璃的「淡色底」），
+     * 又不至于把状态色（绿 / 红 / 橙）洗掉。降级支路仍用 [StatusColors.surface] 的不透明淡底。
+     */
+    const val HeroGlassTintAlpha: Float = 0.88f
 
     /** 右侧状态图标 92dp + 偏移（贴卡片右下角，靠 Card 圆角裁切）。 */
     val HeroIconSize: Dp = 92.dp

@@ -84,9 +84,11 @@ fun BottomBarMiuix(
             selectedIndex = mainState.selectedPage,
             onSelect = { mainState.animateToPage(it) },
             backdrop = backdrop.takeIf { enableFloatingBottomBarBlur },
-            // 底下的导航条 inset 交给库的 defaultWindowInsetsPadding（默认 true）处理，
-            // 这里只收左右各 12dp：胶囊贴着屏幕两侧时首尾两个 tab 太挤。
-            modifier = modifier.padding(horizontal = 12.dp),
+            // 底下的导航条 inset 交给库的 defaultWindowInsetsPadding（默认 true）处理。
+            // 左右各 24dp 对齐 HyperExtreme（MaskSwapScreen.kt:427-430 同一支库、同一组默认
+            // 高度 54dp / 圆角，只有这一处横向边距不同）：原来 12dp 时胶囊贴着屏幕两侧，
+            // 用户反馈「偏宽」。高度仍由 App.kt 的 onSizeChanged 实测，页面底部留白不受影响。
+            modifier = modifier.padding(horizontal = 24.dp),
         )
     }
 }

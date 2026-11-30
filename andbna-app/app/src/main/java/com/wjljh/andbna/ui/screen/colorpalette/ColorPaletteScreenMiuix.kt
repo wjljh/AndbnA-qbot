@@ -1,21 +1,19 @@
 package com.wjljh.andbna.ui.screen.colorpalette
 
-import android.annotation.SuppressLint
 import android.os.Build
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.add
 import androidx.compose.foundation.layout.asPaddingValues
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.captionBar
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -27,8 +25,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowRight
 import androidx.compose.material.icons.automirrored.rounded.MenuOpen
 import androidx.compose.material.icons.rounded.AspectRatio
 import androidx.compose.material.icons.rounded.BlurOn
@@ -51,7 +51,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.nestedScroll
-import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.LayoutDirection
@@ -59,15 +59,17 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.materialkolor.PaletteStyle
 import com.materialkolor.dynamiccolor.ColorSpec
-import com.materialkolor.rememberDynamicColorScheme
 import com.wjljh.andbna.R
+import com.wjljh.andbna.ui.component.PanelDropdown
 import com.wjljh.andbna.ui.component.cardOutline
 import com.wjljh.andbna.ui.component.miuix.ScaleDialog
+import com.wjljh.andbna.ui.isPlatformDynamicColorSupported
 import com.wjljh.andbna.ui.theme.LocalEnableBlur
 import com.wjljh.andbna.ui.theme.keyColorOptions
 import com.wjljh.andbna.ui.util.BlurredBar
 import com.wjljh.andbna.ui.util.rememberBlurBackdrop
 import top.yukonga.miuix.kmp.basic.Card
+import top.yukonga.miuix.kmp.basic.CardDefaults
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
@@ -81,7 +83,6 @@ import top.yukonga.miuix.kmp.blur.layerBackdrop
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.extended.Back
 import top.yukonga.miuix.kmp.preference.ArrowPreference
-import top.yukonga.miuix.kmp.preference.OverlayDropdownPreference
 import top.yukonga.miuix.kmp.preference.SwitchPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme.colorScheme
 import top.yukonga.miuix.kmp.utils.overScrollVertical
@@ -98,8 +99,7 @@ fun ColorPaletteScreenMiuix(
     val blurActive = backdrop != null
     val barColor = if (blurActive) Color.Transparent else colorScheme.surface
     val uiState = state.uiState
-    val currentColorMode = state.currentColorMode
-    val isDark = currentColorMode.isDark || currentColorMode.isSystem && isSystemInDarkTheme()
+    val ctx = LocalContext.current
 
     Scaffold(
         topBar = {
@@ -126,7 +126,9 @@ fun ColorPaletteScreenMiuix(
                 )
             }
         },
-        popupHost = { },
+        // 不再传空的 popupHost：那会把祖先 Scaffold 的 MiuixPopupHost 挡掉，
+        // 本页的玻璃下拉（主题色/调色风格/色彩规范）就没有宿主、点了没反应（真机 2026-11-30 复现）。
+        // 留空走库默认 popupHost = { MiuixPopupHost() }。
         contentWindowInsets = WindowInsets.systemBars.add(WindowInsets.displayCutout).only(WindowInsetsSides.Horizontal)
     ) { innerPadding ->
         val showScaleDialog = rememberSaveable { mutableStateOf(false) }
@@ -143,15 +145,7 @@ fun ColorPaletteScreenMiuix(
             ) {
                 item {
                     Spacer(modifier = Modifier.height(32.dp))
-                    ThemePreviewCardMiuix(
-                        keyColor = uiState.keyColor,
-                        isDark = isDark,
-                        miuixMonet = uiState.miuixMonet,
-                        enableFloatingBottomBar = uiState.enableFloatingBottomBar,
-                        enableFloatingBottomBarBlur = uiState.enableFloatingBottomBarBlur,
-                        paletteStyle = state.currentPaletteStyle,
-                        colorSpec = state.currentColorSpec,
-                    )
+                    ThemePreviewCardMiuix()
                     Spacer(modifier = Modifier.height(72.dp))
 
                     val themeItems = listOf(
@@ -174,8 +168,14 @@ fun ColorPaletteScreenMiuix(
                             .fillMaxWidth()
                             .cardOutline(),
                     ) {
+                        val monetSupported = remember(ctx) { isPlatformDynamicColorSupported(ctx) }
                         SwitchPreference(
                             title = stringResource(id = R.string.settings_monet),
+                            summary = if (uiState.miuixMonet && !monetSupported) {
+                                stringResource(id = R.string.settings_monet_unavailable)
+                            } else {
+                                null
+                            },
                             startAction = {
                                 Icon(
                                     Icons.Rounded.Wallpaper,
@@ -213,7 +213,7 @@ fun ColorPaletteScreenMiuix(
                                     stringResource(id = R.string.color_sakura),
                                 )
                                 val colorValues = listOf(0) + keyColorOptions
-                                OverlayDropdownPreference(
+                                PanelDropdown(
                                     title = stringResource(id = R.string.settings_key_color),
                                     items = colorItems,
                                     startAction = {
@@ -235,7 +235,7 @@ fun ColorPaletteScreenMiuix(
                                 ) {
                                     Column {
                                         val styles = PaletteStyle.entries
-                                        OverlayDropdownPreference(
+                                        PanelDropdown(
                                             title = stringResource(R.string.settings_color_style),
                                             startAction = {
                                                 Icon(
@@ -253,7 +253,7 @@ fun ColorPaletteScreenMiuix(
                                         )
 
                                         val specs = ColorSpec.SpecVersion.entries
-                                        OverlayDropdownPreference(
+                                        PanelDropdown(
                                             title = stringResource(R.string.settings_color_spec),
                                             startAction = {
                                                 Icon(
@@ -421,175 +421,144 @@ fun ColorPaletteScreenMiuix(
     }
 }
 
-@SuppressLint("ConfigurationScreenWidthHeight")
 @Composable
-private fun ThemePreviewCardMiuix(
-    keyColor: Int,
-    isDark: Boolean,
-    miuixMonet: Boolean,
-    enableFloatingBottomBar: Boolean = false,
-    enableFloatingBottomBarBlur: Boolean = false,
-    paletteStyle: PaletteStyle = PaletteStyle.TonalSpot,
-    colorSpec: ColorSpec.SpecVersion = ColorSpec.SpecVersion.SPEC_2021,
-) {
-    val configuration = LocalConfiguration.current
-    val screenWidth = configuration.screenWidthDp.toFloat()
-    val screenHeight = configuration.screenHeightDp.toFloat()
-    val screenRatio = screenWidth / screenHeight
-
-    val seedColor = if (keyColor == 0) colorScheme.primary else Color(keyColor)
-    val effectiveStyle = if (keyColor == 0) PaletteStyle.TonalSpot else paletteStyle
-    val effectiveSpec = if (keyColor == 0) ColorSpec.SpecVersion.Default else colorSpec
-    val dynamicCs = rememberDynamicColorScheme(
-        seedColor = seedColor,
-        isDark = isDark,
-        style = effectiveStyle,
-        specVersion = effectiveSpec,
-    )
-
-    val bgColor = if (miuixMonet) dynamicCs.background else colorScheme.surface
-    val textColor = if (miuixMonet) dynamicCs.onSurface else colorScheme.onBackground
-    val accentCardColor = when {
-        miuixMonet -> dynamicCs.secondaryContainer
-        isDark -> Color(0xFF1A3825)
-        else -> Color(0xFFDFFAE4)
-    }
-    val cardColor = if (miuixMonet) dynamicCs.surfaceContainerHighest else colorScheme.surfaceVariant
-    val navBarColor = if (miuixMonet) dynamicCs.surfaceContainer else colorScheme.surface
-    val iconColor = if (miuixMonet) dynamicCs.primary else colorScheme.primary
-    val navSelectedColor = colorScheme.onSurfaceContainer
-    val navUnselectedColor = colorScheme.onSurfaceContainer.copy(alpha = 0.5f)
-
-    Box(
+private fun ThemePreviewCardMiuix() {
+    // 0.9.5 观感：一张 Card 当「示例页面」，里面再套一层 Card 装示例行 ——
+    // 圆角与层级底色都交给库（CardDefaults 默认 16dp 圆角 / surfaceContainer / onSurfaceContainer），
+    // 这里只把外层圆角放大到 20dp，其余走库默认。
+    // 颜色全部取活色板 MiuixTheme.colorScheme：莫奈 / 主题色 / 深浅一改，预览跟着真页面一起变。
+    // 旧版在这里用 materialkolor 自己重算一遍色板（rememberDynamicColorScheme），
+    // 既是之前的崩溃点，也会和真页面对不上。
+    Card(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(top = 12.dp),
-        contentAlignment = Alignment.TopCenter
+            .padding(top = 12.dp)
+            .cardOutline(20.dp),
+        cornerRadius = 20.dp,
     ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth(0.4f)
-                .aspectRatio(screenRatio)
-                .clip(RoundedCornerShape(20.dp))
-                .background(bgColor)
-                .border(1.dp, colorScheme.outline, RoundedCornerShape(20.dp))
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Column {
-                Row(
-                    modifier = Modifier
-                        .height(48.dp)
-                        .fillMaxWidth()
-                        .padding(start = 12.dp, top = 24.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = stringResource(id = R.string.app_name),
-                        fontSize = 12.sp,
-                        color = textColor
-                    )
-                }
-
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .padding(horizontal = 8.dp, vertical = 6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    PreviewBlockMiuix(
-                        color = accentCardColor,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(78.dp)
-                    )
-                    PreviewBlockMiuix(
-                        color = cardColor,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(34.dp)
-                    )
-                    PreviewBlockMiuix(
-                        color = cardColor,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(42.dp)
-                    )
-                }
-
+            // ① 主色块
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(58.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(colorScheme.primary),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                Text(
+                    text = stringResource(id = R.string.app_name),
+                    fontSize = 15.sp,
+                    color = colorScheme.onPrimary,
+                    modifier = Modifier.padding(horizontal = 14.dp),
+                )
             }
 
-            if (enableFloatingBottomBar) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(bottom = 8.dp),
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .height(28.dp)
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(
-                                if (enableFloatingBottomBarBlur) navBarColor.copy(alpha = 0.5f)
-                                else navBarColor
-                            )
-                            .border(0.5.dp, textColor.copy(alpha = 0.1f), RoundedCornerShape(14.dp))
-                            .padding(horizontal = 12.dp),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        repeat(2) {
-                            Box(
-                                modifier = Modifier
-                                    .size(13.dp)
-                                    .clip(RoundedCornerShape(2.dp))
-                                    .background(if (it == 0) iconColor else textColor)
-                            )
-                        }
-                    }
+            // ② 示例行：标题 + 副标题 + 开关 / 箭头
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                cornerRadius = 16.dp,
+                colors = CardDefaults.defaultColors(color = colorScheme.surfaceContainerHigh),
+                insideMargin = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
+            ) {
+                PreviewDemoRow(title = "悬浮底栏", subtitle = "底栏浮在页面之上") {
+                    PreviewDemoSwitch(on = true)
                 }
-            } else {
-                Column(
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .fillMaxWidth()
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(0.5.dp)
-                            .background(textColor.copy(alpha = 0.1f))
-                    )
-                    Row(
-                        modifier = Modifier
-                            .height(36.dp)
-                            .fillMaxWidth()
-                            .background(navBarColor)
-                            .padding(top = 2.dp, bottom = 8.dp),
-                        horizontalArrangement = Arrangement.SpaceEvenly,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        repeat(2) {
-                            Box(
-                                modifier = Modifier
-                                    .size(15.dp)
-                                    .clip(RoundedCornerShape(3.dp))
-                                    .background(if (it == 0) navSelectedColor else navUnselectedColor)
-                            )
-                        }
-                    }
+                PreviewDemoDivider()
+                PreviewDemoRow(title = "模糊", subtitle = "页面与顶栏背景虚化") {
+                    PreviewDemoSwitch(on = false)
+                }
+                PreviewDemoDivider()
+                PreviewDemoRow(title = "主题色", subtitle = "跟随壁纸自动取色") {
+                    PreviewDemoArrow()
                 }
             }
+
+            // ③ 示例正文
+            Text(
+                text = "示例正文：圆角、层级底色和字号都按 0.9.5 的排版走，用来对比当前主题的实际观感。",
+                fontSize = 12.sp,
+                lineHeight = 18.sp,
+                color = colorScheme.onSurfaceVariantSummary,
+                modifier = Modifier.padding(horizontal = 2.dp),
+            )
         }
     }
 }
 
+/** 示例行：左标题 + 副标题，右侧一个尾随控件（开关 / 箭头）。 */
 @Composable
-private fun PreviewBlockMiuix(
-    color: Color,
-    modifier: Modifier,
+private fun PreviewDemoRow(
+    title: String,
+    subtitle: String,
+    trailing: @Composable () -> Unit,
 ) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(48.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                fontSize = 13.sp,
+                color = colorScheme.onSurfaceContainerHigh,
+                maxLines = 1,
+            )
+            Text(
+                text = subtitle,
+                fontSize = 11.sp,
+                color = colorScheme.onSurfaceContainerHigh.copy(alpha = 0.6f),
+                maxLines = 1,
+            )
+        }
+        trailing()
+    }
+}
+
+/** 只画形状的开关（纯预览，不接交互）。 */
+@Composable
+private fun PreviewDemoSwitch(on: Boolean) {
     Box(
-        modifier = modifier
-            .clip(RoundedCornerShape(6.dp))
-            .background(color)
+        modifier = Modifier
+            .size(width = 34.dp, height = 20.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(
+                if (on) colorScheme.primary
+                else colorScheme.onSurfaceContainerHigh.copy(alpha = 0.18f)
+            )
+            .padding(2.dp),
+        contentAlignment = if (on) Alignment.CenterEnd else Alignment.CenterStart,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(16.dp)
+                .clip(CircleShape)
+                .background(if (on) colorScheme.onPrimary else colorScheme.surfaceContainerHighest)
+        )
+    }
+}
+
+@Composable
+private fun PreviewDemoArrow() {
+    Icon(
+        imageVector = Icons.AutoMirrored.Rounded.ArrowRight,
+        contentDescription = null,
+        tint = colorScheme.onSurfaceContainerHigh.copy(alpha = 0.6f),
+        modifier = Modifier.size(18.dp),
+    )
+}
+
+@Composable
+private fun PreviewDemoDivider() {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(0.5.dp)
+            .background(colorScheme.dividerLine)
     )
 }

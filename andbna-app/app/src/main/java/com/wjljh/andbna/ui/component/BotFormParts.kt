@@ -47,15 +47,14 @@ import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextField
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.extended.Delete
-import top.yukonga.miuix.kmp.preference.OverlayDropdownPreference
 
 /**
  * Bot 表单的共享积木：「编辑 bot」页（ui/BotEditScreen.kt）与「添加 bot」页（ui/BotAddScreen.kt）
  * 用同一套区块 / 输入框 / 开关行 / 人格区块 / 模型区块，结构参数只在这一份里定：
  *
- *  · 区块：17sp 标题 + 卡（卡内 16dp 由 [PanelGroupCard] 给）+ 12dp 卡间距 —— [BotFormSection]
+ *  · 区块：15sp 标题 + 10dp + 卡（卡内 12dp 由 [PanelGroupCard] 给）+ 10dp 卡间距 —— [BotFormSection]
  *  · 输入框：13sp 标签 + kit 的 miuix [TextField]（自带圆角底 / 边框 / 聚焦高亮）—— [BotFormField]
- *  · 开关行：17sp 标题 + 14sp 说明 + 行尾 Switch —— [BotFormSwitchRow]
+ *  · 开关行：17sp 标题 + 13sp 说明 + 行尾 Switch —— [BotFormSwitchRow]
  *  · 密钥 / 人格 / 模型三块整块共享（[BotFormSecretSection] / [BotFormPersonaSection] / [BotFormModelSection]）
  *
  * 两页只负责「有哪些值、保存时怎么写」，布局一行都不重复。
@@ -64,16 +63,16 @@ import top.yukonga.miuix.kmp.preference.OverlayDropdownPreference
 /** 人格下拉末尾的导入项（选它 = 拉起系统文件选择器）。 */
 const val PERSONA_IMPORT_ITEM = "自定义…（导入文件）"
 
-/** 区块：17sp 标题 + 卡（卡内 16dp 由 [PanelGroupCard] 给）+ 12dp 卡间距。 */
+/** 区块：15sp 标题 + 10dp + 卡（卡内 12dp 由 [PanelGroupCard] 给）+ 10dp 卡间距。 */
 @Composable
 fun BotFormSection(title: String, content: @Composable ColumnScope.() -> Unit) {
     Column(Modifier.fillMaxWidth()) {
         Text(
             text = title,
-            fontSize = 17.sp,
+            fontSize = PanelTokens.GroupTitleSize,
             fontWeight = FontWeight(550),
             color = PanelColors.onSurface,
-            modifier = Modifier.padding(start = 4.dp, bottom = 8.dp),
+            modifier = Modifier.padding(start = 4.dp, bottom = PanelTokens.GroupTitleGap),
         )
         PanelGroupCard { content() }
         Spacer(Modifier.height(PanelTokens.CardSpacing))
@@ -117,7 +116,7 @@ fun BotFormField(
     Column(modifier.padding(vertical = 6.dp)) {
         Text(
             text = label,
-            fontSize = 13.sp,
+            fontSize = PanelTokens.SummarySize,
             fontWeight = FontWeight(550),
             color = PanelColors.onSurfaceVariantSummary,
             modifier = Modifier.padding(start = 4.dp, bottom = 6.dp),
@@ -172,7 +171,7 @@ fun BotFormSwitchRow(
             )
             Text(
                 text = summary,
-                fontSize = PanelTokens.InfoValueSize,
+                fontSize = PanelTokens.SummarySize,
                 color = PanelColors.onSurfaceVariantSummary,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
@@ -229,7 +228,7 @@ fun BotFormPersonaSection(
 ) {
     val items = remember(personas) { personas + PERSONA_IMPORT_ITEM }
     BotFormSection(title = "人格") {
-        OverlayDropdownPreference(
+        PanelDropdown(
             insideMargin = PanelTokens.PrefInside,
             title = "人格",
             // 没选中时右侧会显示候选首项（dropdown 自身行为），说明里点明「点开才算选中」
@@ -389,7 +388,7 @@ fun BotFormModelSection(
             }
             if (models.isNotEmpty()) {
                 Spacer(Modifier.height(6.dp))
-                OverlayDropdownPreference(
+                PanelDropdown(
                     insideMargin = PanelTokens.PrefInside,
                     title = "从列表选模型",
                     summary = "共 " + models.size + " 个（" +

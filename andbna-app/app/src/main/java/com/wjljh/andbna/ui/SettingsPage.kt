@@ -67,6 +67,7 @@ import com.wjljh.andbna.local.SecureStore
 import com.wjljh.andbna.ui.component.AppToast
 import com.wjljh.andbna.ui.component.PanelAnimatedNotice
 import com.wjljh.andbna.ui.component.PanelConfirmDialog
+import com.wjljh.andbna.ui.component.PanelDropdown
 import com.wjljh.andbna.ui.component.PanelNotice
 import com.wjljh.andbna.ui.component.PanelSectionTitle
 import com.wjljh.andbna.ui.component.PanelTokens
@@ -91,7 +92,6 @@ import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.nav.transition.navTransitionSource
 import top.yukonga.miuix.kmp.preference.ArrowPreference
-import top.yukonga.miuix.kmp.preference.OverlayDropdownPreference
 import top.yukonga.miuix.kmp.preference.SwitchPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.layout.DialogMotion
@@ -102,7 +102,7 @@ import top.yukonga.miuix.kmp.window.WindowDialog
  *
  *  · miuix（SukiSU SettingsMiuix.kt）：LazyColumn（页边距 horizontal 12dp）+ 每组一张
  *    Card(Modifier.fillMaxWidth().padding(top = 12.dp))，卡内**没有**自定义 padding，
- *    行一律是 kit 原生 preference：ArrowPreference / SwitchPreference / OverlayDropdownPreference
+ *    行一律是 kit 原生 preference：ArrowPreference / SwitchPreference / PanelDropdown
  *    （数值项用 kit 的 TextField 行 EditText，与 preference 同一套 16dp 内边距与图标列）。
  *  · material（SukiSU SettingsMaterial.kt + ui/component/material/SegmentedList.kt）：
  *    每组一个 SegmentedGroup（组内每行独立圆角块 + 2dp 空隙），
@@ -727,7 +727,7 @@ private fun MiuixSettingsBody(
                     checked = vm.gate,
                     onCheckedChange = { vm.switchGate(it) },
                 )
-                OverlayDropdownPreference(
+                PanelDropdown(
                     title = "每个 bot 连续发言上限",
                     summary = "连说这么多条就先停，把话头让人",
                     startAction = { SettingsRowIcon(Icons.Filled.Notes) },
@@ -735,7 +735,7 @@ private fun MiuixSettingsBody(
                     selectedIndex = vm.turnIndex,
                     onSelectedIndexChange = { vm.pickTurns(it) },
                 )
-                OverlayDropdownPreference(
+                PanelDropdown(
                     title = "到上限后静默",
                     summary = "静默期间不接话，到点自动回来",
                     startAction = { SettingsRowIcon(Icons.Filled.Notifications) },
@@ -743,7 +743,7 @@ private fun MiuixSettingsBody(
                     selectedIndex = vm.silenceIndex,
                     onSelectedIndexChange = { vm.pickSilence(it) },
                 )
-                OverlayDropdownPreference(
+                PanelDropdown(
                     title = "真人每小时上限",
                     summary = "真人说得比这多，bot 就只围观",
                     startAction = { SettingsRowIcon(Icons.Filled.Person) },
@@ -751,7 +751,8 @@ private fun MiuixSettingsBody(
                     selectedIndex = vm.humanIndex,
                     onSelectedIndexChange = { vm.pickHumanLimit(it) },
                 )
-                OverlayDropdownPreference(
+                // 试点：换成玻璃下拉（miuix-glass 的 GlassDropdownPreference，见 PanelDropdown）
+                PanelDropdown(
                     title = "回复延迟",
                     summary = "随机等一会儿再回，别秒回",
                     startAction = { SettingsRowIcon(Icons.Filled.Speed) },
@@ -770,7 +771,7 @@ private fun MiuixSettingsBody(
         item(key = "reply") {
             SettingsGroupTitle("回复节奏")
             SettingsMiuixGroup(topPadding = 0.dp) {
-                OverlayDropdownPreference(
+                PanelDropdown(
                     title = "回复判定",
                     summary = "非 @ 消息是否插话",
                     startAction = { SettingsRowIcon(Icons.Filled.Notes) },
@@ -789,7 +790,7 @@ private fun MiuixSettingsBody(
                         SettingsPrefs.put(vm.ctx, "chat_prob", it)
                     },
                 )
-                OverlayDropdownPreference(
+                PanelDropdown(
                     title = "每日上限",
                     summary = "每天最多回多少条，群配置能单设",
                     startAction = { SettingsRowIcon(Icons.Filled.Speed) },
@@ -814,7 +815,7 @@ private fun MiuixSettingsBody(
             // 表情 / 图片库的全局节奏：频率（含「模型判断」）+ 同一张图冷却（分钟制，可自定义）
             SettingsGroupTitle(STICKER_CARD_TITLE)
             SettingsMiuixGroup(topPadding = 0.dp) {
-                OverlayDropdownPreference(
+                PanelDropdown(
                     title = "自己发图的频率",
                     summary = "隔几条回一张，模型也能自己挑",
                     startAction = { SettingsRowIcon(Icons.Rounded.Image) },
@@ -822,7 +823,7 @@ private fun MiuixSettingsBody(
                     selectedIndex = vm.stickerEveryIndex,
                     onSelectedIndexChange = { vm.pickStickerEvery(it) },
                 )
-                OverlayDropdownPreference(
+                PanelDropdown(
                     title = "同一张图的冷却",
                     summary = "同一张图多久内不重复发",
                     startAction = { SettingsRowIcon(Icons.Filled.Speed) },
@@ -1033,7 +1034,7 @@ private fun JudgeConfigCardMiuix(vm: SettingsVm) {
                 JudgeCardText(JUDGE_CARD_RANDOM)
             }
         } else {
-            OverlayDropdownPreference(
+            PanelDropdown(
                 title = "主动程度",
                 summary = "没 @ 本 bot 时多主动才插话",
                 startAction = { SettingsRowIcon(Icons.Filled.Tune) },
