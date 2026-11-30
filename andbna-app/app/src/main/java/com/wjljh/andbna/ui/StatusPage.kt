@@ -116,6 +116,25 @@ import top.yukonga.miuix.kmp.utils.PressFeedbackType
 private val HeroIconRunning: ImageVector = Icons.Rounded.CheckCircleOutline
 private val HeroIconStopped: ImageVector = Icons.Rounded.ErrorOutline
 
+/** python 的 state_text 里哪些算「真的在跑」：只有这两个说明 bot 已连上网关。 */
+private fun stateUp(s: String): Boolean = s.contains("已上线") || s.contains("连接中")
+
+/** 启动最多等这么久（python 起来 + bot 登录）：超时就把按钮放回可点，别卡在「启动中」。 */
+private const val START_TIMEOUT_MS = 20_000L
+
+/** 停止最多等这么久：python 停不掉时也要把按钮放回可点。 */
+private const val STOP_TIMEOUT_MS = 10_000L
+
+/** 「正在停止」至少显示这么久：停止本身是瞬时的，没有下限就一闪而过（肉眼和截图都抓不到）。 */
+private const val OP_MIN_VISIBLE_MS = 2_000L
+
+/** 启动失败的一句话原因：先认 python state_text 里的「启动失败：…」，退到 BotHost.lastError。 */
+private fun startFailText(): String {
+    val fromState = Regex("启动失败\\s*[：:](.+)")
+        .find(BotHost.stateText())?.groupValues?.get(1)?.trim().orEmpty()
+    return fromState.ifBlank { BotHost.lastError.trim() }.ifBlank { "python 没起来，日志页有细节" }.take(40)
+}
+
 @Composable
 fun StatusPage(
     visible: Boolean,
@@ -180,8 +199,51 @@ private fun LocalStatusContent(
     var svcSince by remember { mutableLongStateOf(0L) }
     // 每轮轮询都变的自增 tick：给「运行时长」这类依赖墙钟的文案制造重组（值不变时 Compose 不会重组）
     var tick by remember { mutableLongStateOf(0L) }
-    // 用户刚点「启动/停止」时先给即时反馈，别等下一轮轮询（否则体感很慢）
-    var pending by remember { mutableStateOf("") }
+    // 启停的「即时操作态」："" / "starting" / "stopping"。按钮文案只看它，
+    // 但收尾一律看真实状态（见 reconcileStartStop）：点完不等点击回调里的局部变量。
+    var op by remember { mutableStateOf("") }
+    var opSince by remember { mutableLongStateOf(0L) }
+    // hero 卡正下方那条提示：启停结果只写这里（页内提示条），不走 8 秒就消失的 toast
+    var opTip by remember { mutableStateOf("") }
+    var opTipError by remember { mutableStateOf(false) }
+    // 真实「在跑」状态的上一次采样：上升沿就是启动成功（点按钮、首屏自动拉起、看门狗拉起都算）
+    var wasUp by remember { mutableStateOf(stateUp(status)) }
+    // 每轮轮询采样的真实运行态：python 侧有无 bot 活着 / 前台服务是否活着
+    var pyRunning by remember { mutableStateOf(false) }
+    var svcAlive by remember { mutableStateOf(BotService.alive) }
+
+    /**
+     * 启停收尾，只按真实状态推进（谁触发的都放过）：
+     *  · 有 bot 上线 = 启动完成 → 按钮回「停止」，提示写「启动成功」
+     *  · 起不来（state_text 已经是「启动失败」或超时）→ 按钮回到可点，提示写「启动失败：原因」
+     *  · 停到没进程/没服务 → 按钮回「启动」，提示写「已停止」（「正在停止」有个最短显示时长）
+     */
+    fun reconcileStartStop(up: Boolean, alive: Boolean) {
+        val now = System.currentTimeMillis()
+        val held = now - opSince
+        if (up && !wasUp) {
+            opTipError = false
+            opTip = "启动成功"
+        }
+        wasUp = up
+        if (op == "starting") {
+            if (up) {
+                op = ""
+            } else if ((status.contains("失败") && held > 1200L) || held > START_TIMEOUT_MS) {
+                op = ""
+                opTipError = true
+                opTip = "启动失败：" + startFailText()
+            }
+        } else if (op == "stopping") {
+            if (held > STOP_TIMEOUT_MS || (held >= OP_MIN_VISIBLE_MS && !alive)) {
+                // 超时了还活着 = 没停干净，如实说；否则就是停好了
+                val stuck = alive
+                op = ""
+                opTipError = stuck
+                opTip = if (stuck) "停止失败：bot 还在跑" else "已停止"
+            }
+        }
+    }
     var memCount by remember { mutableIntStateOf(-1) }
     // 「自动拉回」那行：文案与可点动作都只从 PullBack.status() 来（读文件，别在主线程）。
     // 设置页那个开关读的是同一个键（PullBack.autoEnabled / auto_pull），两处不各存一份内存状态。
@@ -214,8 +276,9 @@ private fun LocalStatusContent(
         if (hasEnabled && !BotHost.isRunning() && !PullBack.isUserStopped(ctx)) {
             BotHost.init(ctx)
             BotService.start(ctx)
-            // 自动拉起时也给即时反馈，别让用户以为没启动
-            pending = "启动中"
+            // 自动拉起（不是用户点的）同样进「启动中」：按钮文案不认来源，只认状态
+            op = "starting"
+            opSince = System.currentTimeMillis()
         }
     }
 
@@ -234,13 +297,15 @@ private fun LocalStatusContent(
             // 成本快照：3 轮取一次（轮询一格 3 秒），用计数取模，不新起循环
             costTick++
             if (costTick % 3 == 1) cost = withContext(Dispatchers.IO) { loadCost(ctx) }
-            // 启动阶段更快：还没跑起来时 1 秒一次，跑起来后 3 秒一次，省电
-            val up = status.contains("已上线") || status.contains("连接中")
+            // 真实状态每轮采一次：按钮文案与那条提示都只认它（切页回来 / 看门狗拉起都靠这条）
+            val up = stateUp(status)
+            pyRunning = BotHost.isRunning()
+            svcAlive = BotService.alive
             if (up && runSince == 0L) runSince = System.currentTimeMillis()
-            if (up && pending.isNotBlank()) pending = ""
-            if (!up && runSince != 0L && !BotHost.isRunning()) runSince = 0L
-            val starting = !up && BotHost.isRunning()
-            delay(if (up) 3000L else if (starting) 800L else 1000L)
+            if (!up && runSince != 0L && !pyRunning) runSince = 0L
+            reconcileStartStop(up, pyRunning || svcAlive)
+            // 启动阶段更快：还没跑起来时 1 秒一次（操作态 0.8 秒），跑起来后 3 秒一次，省电
+            delay(if (up) 3000L else if (pyRunning || op.isNotEmpty()) 800L else 1000L)
         }
     }
 
@@ -259,7 +324,10 @@ private fun LocalStatusContent(
         }
     }
 
-    val running = status.contains("已上线") || status.contains("连接中")
+    val running = stateUp(status)
+    // 即时操作态：starting 也包含「服务/python 已经在起，但还没上线」——不看是谁点的
+    val starting = op == "starting" || (!running && pyRunning)
+    val stopping = op == "stopping"
     val hasError = status.contains("失败") || status.contains("异常")
     val tone = when {
         running -> StatusTone.Ok
@@ -268,8 +336,7 @@ private fun LocalStatusContent(
     }
     val heroTitle = when {
         running -> "运行中"
-        pending.isNotBlank() -> pending
-        BotHost.isRunning() -> "启动中"
+        starting -> "启动中"
         else -> "未运行"
     }
     // 兜底来源：本进程启动时长（SystemClock.elapsedRealtime - Process.getStartElapsedRealtime）
@@ -280,9 +347,8 @@ private fun LocalStatusContent(
         running && svcSince > 0L -> "已运行 " + uptimeText(svcSince)
         running && procSince > 0L -> "已运行 " + uptimeText(procSince)
         running && runSince > 0L -> "已运行 " + uptimeText(runSince)
-        pending == "启动中" -> "在起 Python 和 " + botCount + " 个 bot…"
+        starting -> "在起 Python 和 " + botCount + " 个 bot…"
         running -> "已运行"
-        BotHost.isRunning() -> "在连…"
         else -> status.ifBlank { "点这里开始" }
         }
     }
@@ -302,6 +368,14 @@ private fun LocalStatusContent(
                 tone = tone,
                 onClick = onOpenDetail,
             )
+        }
+
+        // 启停结果：hero 卡正下方这一条（页内提示条，不是 toast）。
+        // 成功/进行中不进 toast；失败也只走这里，一种反馈只有一个位置。
+        if (opTip.isNotBlank()) item(key = "optip") {
+            PanelAnimatedNotice(visible = true) {
+                PanelNotice(opTip, isError = opTipError)
+            }
         }
 
         // 发现新版本：临时提示卡紧贴 hero（Notice 级 = tertiaryContainer，与错误红卡分开）。
@@ -346,51 +420,63 @@ private fun LocalStatusContent(
         }
 
         // 启动 / 停止：紧跟数字卡（原来压在页面最下方，用户要求上移）。
-        // 「自检」按钮已删（Python 依赖自检在「运行控制」页里还有），这里只剩两个按钮、样式不变。
+        // 只剩一个按钮，文案跟着真实状态走：空闲「启动」→ 点了「启动中」（禁用防重复点）
+        // → 起完「停止」（= 已运行态）；运行中「停止」→ 点了「正在停止」（禁用）→ 停完「启动」。
+        // 结果不弹 toast，只写 hero 正下方那条提示（见上面的 optip）。
         item(key = "control") {
             PanelGroupCard {
                 PanelPillRow {
-                    // 启动必须在「未运行」时可用，否则永远起不来；停止跟着运行态走
-                    PanelPrimaryButton(
-                        text = "启动",
-                        onClick = {
-                            if (botCount == 0) {
-                                msgOk = false
-                                msg = "还没有启用中的 bot：去「Bot」页加一个"
-                            } else {
-                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                    askNotif.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    // 运行中（含刚点停止那一小段）：显示「停止 / 正在停止」
+                    if (running || stopping) {
+                        PanelSecondaryButton(
+                            text = if (stopping) "正在停止" else "停止",
+                            onClick = {
+                                if (op.isBlank()) {
+                                    // 顺序在 stopByUser 里：先写停顿标记再停服务，看门狗不会中途拉回
+                                    op = "stopping"
+                                    opSince = System.currentTimeMillis()
+                                    opTip = ""
+                                    BotService.stopByUser(ctx)
+                                    BotHost.stopAll()
                                 }
-                                BotHost.init(ctx)
-                                // 用户想跑：清掉「停止全部」的停顿标记（看门狗重新上岗），再拉服务
-                                BotService.startByUser(ctx)
-                                msgOk = true
-                                msg = "前台服务起来了，" + botCount + " 个 bot"
-                                pending = "启动中"
-                                scope.launch {
-                                    listOf(400L, 1200L, 2500L).forEach { wait ->
-                                        delay(wait)
-                                        status = BotHost.stateText()
+                            },
+                            modifier = Modifier.weight(1f),
+                            enabled = !stopping,
+                        )
+                    } else {
+                        PanelPrimaryButton(
+                            text = if (starting) "启动中" else "启动",
+                            onClick = {
+                                // 没启用的 bot 也要能点：点了就说明原因，别给一个没反应的死按钮
+                                if (botCount == 0) {
+                                    opTipError = true
+                                    opTip = "还没启用任何一个 bot：去「Bot」页加一个"
+                                } else if (op.isBlank() && !starting) {
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                        askNotif.launch(Manifest.permission.POST_NOTIFICATIONS)
                                     }
-                                    pending = ""
+                                    op = "starting"
+                                    opSince = System.currentTimeMillis()
+                                    opTip = ""
+                                    BotHost.init(ctx)
+                                    // 用户想跑：清掉「停止全部」的停顿标记（看门狗重新上岗），再拉服务
+                                    BotService.startByUser(ctx)
+                                    // 起 Python 要几秒：连读几次真实状态，别等 3 秒那轮轮询
+                                    scope.launch {
+                                        listOf(400L, 1200L, 2500L).forEach { wait ->
+                                            delay(wait)
+                                            status = BotHost.stateText()
+                                            pyRunning = BotHost.isRunning()
+                                            svcAlive = BotService.alive
+                                            reconcileStartStop(stateUp(status), pyRunning || svcAlive)
+                                        }
+                                    }
                                 }
-                            }
-                        },
-                        modifier = Modifier.weight(1f),
-                        enabled = !running && botCount > 0,
-                    )
-                    PanelSecondaryButton(
-                        text = "停止",
-                        onClick = {
-                            // 先写停顿标记再停服务：反过来的话看门狗会在中间那一小段把 App 拉回来
-                            BotService.stopByUser(ctx)
-                            BotHost.stopAll()
-                            msgOk = true
-                            msg = "已让它停"
-                        },
-                        modifier = Modifier.weight(1f),
-                        enabled = running,
-                    )
+                            },
+                            modifier = Modifier.weight(1f),
+                            enabled = !starting,
+                        )
+                    }
                 }
             }
         }
