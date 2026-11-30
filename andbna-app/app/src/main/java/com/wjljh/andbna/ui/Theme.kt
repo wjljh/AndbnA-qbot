@@ -1,5 +1,6 @@
 package com.wjljh.andbna.ui
 
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
@@ -16,6 +17,7 @@ import top.yukonga.miuix.kmp.theme.LocalContentColor
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.theme.ThemeController
 import top.yukonga.miuix.kmp.theme.ThemePaletteStyle
+import top.yukonga.miuix.kmp.utils.MiuixIndication
 
 /**
  * 主题：两套设计语言共存，页面只写一份。
@@ -117,9 +119,18 @@ fun AndbnATheme(content: @Composable () -> Unit) {
             onErrorContainer = Color(0xFF6B1C17),
         )
 
+        // 行/入口卡的按下反馈来自 LocalIndication。库默认 MiuixIndication 的 pressAlpha 只有
+        // 亮色 20/255（≈7.8%）、暗色 36/255，压在卡片底上几乎看不出来（用户实测「点了没反应」）。
+        // 这里只调透明度、不动几何 —— 不影响 navTransitionSource 捕获的 bounds，
+        // 因此不会破坏卡片展开（Expansion）动效。
+        val pressIndication = MiuixIndication(
+            color = m.onBackground,
+            pressAlpha = if (dark) 0.20f else 0.14f,
+        )
         CompositionLocalProvider(
             LocalUiMode provides uiMode,
             LocalContentColor provides m.onBackground,
+            LocalIndication provides pressIndication,
         ) {
             // 两套模式只换参数、不换调用点：content 永远落在同一个组合位置。
             // 若写成 if (material) AppMaterialTheme{content} else MaterialTheme{content}，
