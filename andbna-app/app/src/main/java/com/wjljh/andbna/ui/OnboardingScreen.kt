@@ -309,7 +309,7 @@ fun OnboardingScreen(onFinish: () -> Unit) {
                     ProbeState.FAIL,
                     "没进 ADB 模式：" + r.auth.label,
                     r.text + "；state=" + ShizukuShell.state().name,
-                    r.hint + "。弄好回来再点「申请 Shizuku 授权」，下面 adb 命令直接复制。",
+                    r.hint + "。完成后再点「申请 Shizuku 授权」，下方 adb 命令可直接复制。",
                 )
             }
         }

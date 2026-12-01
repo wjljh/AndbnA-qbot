@@ -30,6 +30,9 @@ object PersonaAssets {
     /** 自定义人格的显示前缀（也是 bot.persona 落盘的值的一部分）。 */
     const val CUSTOM_PREFIX = "自定义："
 
+    /** 人格档位后缀（与 bot_runner._TIER_SUFFIXES 同一套：查内置表的键要先去掉它）。 */
+    val TIER_SUFFIXES = listOf("-完整", "-精华", "-精简")
+
     /** 导入上限 256KB，超了直接拒绝。 */
     const val MAX_BYTES = 256 * 1024
 
@@ -137,17 +140,11 @@ object PersonaAssets {
      * 空组由 filterValues 丢掉，页面只显示还剩的那几组。
      */
     fun group(ctx: Context): Map<String, List<String>> {
-        val all = list(ctx)
         val out = LinkedHashMap<String, MutableList<String>>()
-        out["完整"] = mutableListOf()
-        out["精华"] = mutableListOf()
-        out["精简"] = mutableListOf()
-        all.forEach { n ->
-            when {
-                n.endsWith("-完整") -> out["完整"]!!.add(n)
-                n.endsWith("-精华") -> out["精华"]!!.add(n)
-                else -> out["精简"]!!.add(n)
-            }
+        TIER_SUFFIXES.forEach { out[it.drop(1)] = mutableListOf() }
+        list(ctx).forEach { n ->
+            val tier = TIER_SUFFIXES.firstOrNull { n.endsWith(it) }?.drop(1) ?: "精简"
+            out.getValue(tier).add(n)
         }
         return out.filterValues { it.isNotEmpty() }
     }
@@ -237,7 +234,7 @@ object PersonaAssets {
                     buf.write(chunk, 0, n)
                 }
                 buf.toByteArray()
-            } ?: return ImportResult(message = "打不开这个文件（拿不到读取流）")
+            } ?: return ImportResult(message = "无法打开该文件（读取流不可用）")
         } catch (e: SecurityException) {
             return ImportResult(message = "没有读取权限：" + (e.message ?: "被系统拒绝"))
         } catch (e: Exception) {

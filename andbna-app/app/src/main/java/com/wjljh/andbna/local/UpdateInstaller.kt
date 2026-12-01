@@ -252,7 +252,7 @@ object UpdateInstaller {
             FileProvider.getUriForFile(ctx, ctx.packageName + ".updatefp", apk)
         }.getOrElse { e ->
             Log.w(TAG, "更新：拿不到 FileProvider uri（" + e.message + "）")
-            notify(ctx, "更新失败", "系统安装器打不开安装包：" + (e.message ?: ""))
+            notify(ctx, "更新失败", "系统安装器无法打开安装包：" + (e.message ?: ""))
             return
         }
         val i = Intent(Intent.ACTION_VIEW)
