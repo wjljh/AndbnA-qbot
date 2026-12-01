@@ -107,33 +107,6 @@ object PersonaAssets {
         ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE).getString(KEY, "") ?: ""
 
     /**
-     * 旧版的「选人格」入口：原来只写 files/localbot/persona.txt —— 那是单 bot 时代的共享目录，
-     * 多 bot 之后 Python 读的是 files/localbot/<appid>/persona.txt，**那份谁都不读**，
-     * 所以它写下去也不生效（本轮修的就是这类「改了不生效」）。
-     *
-     * 现在改成：选中值照记，正文给**每个** bot 目录各写一份（人格清单仍由编辑页的保存流程负责）。
-     * 返回值是写入的字数，0 表示读不到这一档。
-     */
-    fun select(ctx: Context, name: String): Int {
-        val text = readText(ctx, name) ?: return 0
-        return try {
-            val base = File(ctx.filesDir, "localbot").apply { mkdirs() }
-            BotStore.load(ctx).map { it.appid }.filter { it.isNotBlank() }.forEach { id ->
-                val dir = File(base, id).apply { mkdirs() }
-                File(dir, "persona.txt").writeText(text + "\n")
-                File(dir, "persona_name.txt").writeText(name + "\n")
-                // 来源标记跟正文同步写：切换人格也是「应用人格」的一种
-                writePersonaMeta(dir, isBuiltinName(ctx, name), name)
-            }
-            ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE)
-                .edit().putString(KEY, name).apply()
-            text.length
-        } catch (e: Exception) {
-            0
-        }
-    }
-
-    /**
      * 分档视图（「内容」页用）。
      *
      * 现在 assets 里只剩「-完整」档 + 猫娘，所以 精华 / 精简 两组通常为空 ——

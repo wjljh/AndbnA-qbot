@@ -236,15 +236,6 @@ object Updater {
 
     fun ignoredCode(ctx: Context): Int = sp(ctx).getInt(KEY_IGNORED, 0)
 
-    /** 「忽略此版本」：只压下这一个版本号，更高的版本照样提示；顺手删掉落盘缓存 */
-    fun ignoreVersion(ctx: Context, versionName: String) {
-        val code = versionCodeOf(versionName)
-        sp(ctx).edit().putInt(KEY_IGNORED, code).apply()
-        val gone = clearCache(ctx)
-        Log.i(TAG, "更新：已忽略版本 " + versionName + "（versionCode " + code + "）" +
-            if (gone) "，缓存已清理" else "")
-    }
-
     /** 版本名 → 构建脚本那套 versionCode（1.0.4 → 1040），用于「忽略该版本」的比较 */
     fun versionCodeOf(versionName: String): Int {
         val p = versionParts(versionName)

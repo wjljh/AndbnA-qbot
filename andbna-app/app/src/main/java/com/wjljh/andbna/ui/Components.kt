@@ -280,66 +280,6 @@ fun Pill(
     )
 }
 
-/**
- * 两段式确认按钮。
- *
- * 为什么不用对话框：模块 WebUI 里 window.confirm 被 WebView 直接拦掉，点删除毫无反应。
- * 这里点第一次只"上膛"（按钮变文案），6 秒内再点才真执行，误触也不会出事。
- *
- * 样式直接复用 Pill：危险操作用错误色（白字），普通操作走中性底。
- * 之前用 Miuix 的 textButtonColorsPrimary，结果「卸载」是主色蓝的，看起来像推荐操作。
- */
-@Composable
-fun ConfirmButton(
-    text: String,
-    confirmText: String = "再点一次",
-    danger: Boolean = true,
-    enabled: Boolean = true,
-    onConfirm: () -> Unit,
-) {
-    var armed by remember { mutableStateOf(false) }
-    LaunchedEffect(armed) {
-        if (armed) {
-            delay(6000)
-            armed = false
-        }
-    }
-    // 上膛前用中性胶囊（SukiSU 的胶囊不用红），上膛后才用主色强调。
-    // 尺寸与圆角交给 kit 的 Button：35dp 高、40dp 圆角，和 PanelSecondaryButton 同一口径。
-    val bg = when {
-        !enabled -> PanelColors.secondaryContainer.copy(alpha = 0.5f)
-        armed -> PanelColors.primary
-        else -> PanelColors.secondaryContainer
-    }
-    val fg = when {
-        !enabled -> PanelColors.disabledOnSecondaryVariant
-        armed -> PanelColors.onPrimary
-        else -> PanelColors.onSurface.copy(alpha = 0.9f)
-    }
-    Button(
-        onClick = {
-            if (!enabled) return@Button
-            if (armed) {
-                armed = false
-                onConfirm()
-            } else {
-                armed = true
-            }
-        },
-        enabled = enabled,
-        cornerRadius = PanelTokens.ButtonCornerRadius,
-        minHeight = PanelTokens.ButtonHeight,
-        colors = ButtonDefaults.buttonColors(color = bg, contentColor = fg),
-    ) {
-        Text(
-            text = if (armed) confirmText else text,
-            fontSize = PanelTokens.ButtonTextSize,
-            fontWeight = FontWeight.Medium,
-            maxLines = 1,
-        )
-    }
-}
-
 /** 普通操作按钮：同样用 secondaryContainer 胶囊（spec 90 §8） */
 @Composable
 fun ActionChip(text: String, enabled: Boolean = true, tone: Color? = null, onClick: () -> Unit) {
@@ -367,37 +307,6 @@ fun ActionChip(text: String, enabled: Boolean = true, tone: Color? = null, onCli
             maxLines = 1,
         )
     }
-}
-
-@Composable
-fun LineField(
-    value: String,
-    onValueChange: (String) -> Unit,
-    label: String,
-    singleLine: Boolean = true,
-    password: Boolean = false,
-    numeric: Boolean = false,
-    minLines: Int = 1,
-    modifier: Modifier = Modifier,
-) {
-    TextField(
-        value = value,
-        onValueChange = onValueChange,
-        label = label,
-        singleLine = singleLine,
-        minLines = minLines,
-        maxLines = if (singleLine) 1 else Int.MAX_VALUE,
-        visualTransformation =
-            if (password) PasswordVisualTransformation() else VisualTransformation.None,
-        keyboardOptions = KeyboardOptions(
-            keyboardType = if (numeric) KeyboardType.Number else KeyboardType.Text
-        ),
-        textStyle = TextStyle(
-            fontSize = 14.sp,
-            fontFamily = if (password) FontFamily.Monospace else FontFamily.Default,
-        ),
-        modifier = modifier.fillMaxWidth(),
-    )
 }
 
 /** 提示条：对齐 WarningCard（Notice = tertiaryContainer，Error = errorContainer + #F72727） */
@@ -500,87 +409,6 @@ fun SpinnerValue(value: String) {
                 lineHeight = 7.sp,
                 color = PanelColors.onSurfaceVariantActions,
             )
-        }
-    }
-}
-
-/** 行尾的单个细箭头 */
-@Composable
-fun ChevronValue() {
-    Text(
-        "\u203a",
-        fontSize = 18.sp,
-        color = PanelColors.onSurfaceVariantActions,
-    )
-}
-
-/**
- * 点开弹输入框的行，对应 SukiSU 的 SuperEditArrow。
- *
- * 库里有 ArrowPreference，但没有"带输入"的版本，所以这里用
- * ArrowPreference + OverlayDialog + TextField 组合出来（不是自绘样式）。
- */
-@Composable
-fun EditArrowPreference(
-    title: String,
-    value: String,
-    summary: String? = null,
-    icon: androidx.compose.ui.graphics.vector.ImageVector? = null,
-    numeric: Boolean = false,
-    enabled: Boolean = true,
-    insideMargin: PaddingValues = prefInside,
-    onCommit: (String) -> Unit,
-) {
-    var open by remember { mutableStateOf(false) }
-    var draft by remember(value) { mutableStateOf(value) }
-
-    ArrowPreference(
-        title = title,
-        summary = summary ?: value,
-        insideMargin = insideMargin,
-        startAction = icon?.let { v ->
-            { RowIcon(v, PanelColors.onSurfaceVariantSummary) }
-        },
-        onClick = { if (enabled) { draft = value; open = true } },
-    )
-
-    if (open) {
-        top.yukonga.miuix.kmp.overlay.OverlayDialog(
-            show = true,
-            title = title,
-            onDismissRequest = { open = false },
-        ) {
-            Column(Modifier.fillMaxWidth()) {
-                TextField(
-                    value = draft,
-                    onValueChange = { draft = it },
-                    label = title,
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(
-                        keyboardType = if (numeric) KeyboardType.Number else KeyboardType.Text
-                    ),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Spacer(Modifier.height(16.dp))
-                // 保存：主色整条按钮
-                TextButton(
-                    text = "保存",
-                    onClick = {
-                        onCommit(draft.trim())
-                        open = false
-                    },
-                    colors = ButtonDefaults.textButtonColorsPrimary(),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Spacer(Modifier.height(8.dp))
-                // 取消：灰底整条按钮（对齐 SukiSU 弹窗底部那种）
-                TextButton(
-                    text = "取消",
-                    onClick = { open = false },
-                    colors = ButtonDefaults.textButtonColors(),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
         }
     }
 }
@@ -720,9 +548,6 @@ private fun HeroWorkingBody(
         popup?.invoke()
     }
 }
-
-@Composable
-fun Gap(h: Dp = 4.dp) = Spacer(Modifier.height(h))
 
 /** 行首图标，统一 22dp（preference 行的 startAction 用它）。 */
 @Composable

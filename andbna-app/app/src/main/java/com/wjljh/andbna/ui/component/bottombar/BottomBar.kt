@@ -81,22 +81,3 @@ fun rememberMainPagerState(
         MainPagerState(pagerState, coroutineScope)
     }
 }
-
-@Composable
-fun BottomBar(
-    blurBackdrop: LayerBackdrop?,
-    backdrop: Backdrop,
-    modifier: Modifier = Modifier,
-) {
-    // 只搬 miuix 支路：BottomBarMaterial 不搬
-    BottomBarMiuix(blurBackdrop, backdrop, modifier)
-}
-
-@Composable
-fun SideRail(
-    blurBackdrop: LayerBackdrop?,
-    modifier: Modifier = Modifier,
-) {
-    // 只搬 miuix 支路：NavigationRailMaterial 不搬
-    NavigationRailMiuix(blurBackdrop, modifier)
-}

@@ -440,14 +440,6 @@ object BotHost {
         }
     }
 
-    /** 这个 bot 现在连着没有；没起来就是「没在跑」（重启对它是空动作）。 */
-    fun isBotRunning(context: Context, appid: String): Boolean = try {
-        ctx = context.applicationContext
-        ensure()?.callAttr("is_running", appid)?.toBoolean() ?: false
-    } catch (e: Throwable) {
-        false
-    }
-
     /** 启动所有启用中的 bot，返回逐条结果（失败时就是失败原因，界面直接显示） */
     fun startAll(context: Context): String = startAllResult(context).second
 

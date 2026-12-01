@@ -303,15 +303,6 @@ object UpdateInstaller {
         return sigs?.firstOrNull()?.toByteArray()
     }
 
-    /** 只给日志用：签名的 sha256 前 8 字节（别把整份证书打到日志里） */
-    fun fingerprint(sig: ByteArray?): String {
-        if (sig == null) return "-"
-        return runCatching {
-            val d = MessageDigest.getInstance("SHA-256").digest(sig)
-            d.take(8).joinToString("") { String.format("%02x", it) }
-        }.getOrDefault("-")
-    }
-
     // ── 通知 ────────────────────────────────────────────────────────────────
 
     fun notify(ctx: Context, title: String, text: String) {

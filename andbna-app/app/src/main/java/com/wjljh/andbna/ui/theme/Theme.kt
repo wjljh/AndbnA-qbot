@@ -78,27 +78,6 @@ object ThemeController {
     }
 }
 
-@Composable
-fun TemplateTheme(
-    appSettings: AppSettings? = null,
-    content: @Composable () -> Unit
-) {
-    val context = LocalContext.current
-    val currentAppSettings = appSettings ?: ThemeController.getAppSettings(context)
-    MiuixTemplateTheme(appSettings = currentAppSettings, content = content)
-}
-
-@Composable
-@ReadOnlyComposable
-fun isInDarkTheme(): Boolean {
-    return when (LocalColorMode.current) {
-        1, 4 -> false  // Force light mode
-        2, 5, 6 -> true   // Force dark mode
-        else -> isSystemInDarkTheme()  // Follow system (0 or default)
-    }
-}
-
-
 val LocalColorMode = staticCompositionLocalOf { 0 }
 
 val LocalEnableBlur = staticCompositionLocalOf { false }

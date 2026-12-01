@@ -405,19 +405,6 @@ private fun parseRuntime(raw: String): Map<String, String> {
     return map
 }
 
-/** 卡上的一行小字：状态 · 人格 · AppID（两种模式共用）。 */
-private fun botSubtitle(bot: LocalBot, status: String): String {
-    val running = status.contains("已上线") || status.contains("连接中") ||
-        status.contains("正在启动")
-    val statusText = when {
-        running -> status
-        bot.enabled -> "已启用，待启动"
-        else -> "未启动"
-    }
-    return statusText + " · 人格：" + bot.persona.ifBlank { "未设置" } +
-        " · AppID " + bot.appid + if (bot.secret.isBlank()) " · 缺 AppSecret" else ""
-}
-
 /**
  * 动作行（两种模式共用）：平时「编辑 | 删除」；点删除后变成「撤销 | 确认」。
  *

@@ -121,47 +121,6 @@ fun PanelSectionCard(
     ) { body() }
 }
 
-/** 读数行：左主文本 17sp、右值 14sp 右对齐，行高 ≥56dp。 */
-@Composable
-fun PanelReadingRow(
-    label: String,
-    value: String,
-    valueColor: Color = Color.Unspecified,
-    mono: Boolean = false,
-    showDivider: Boolean = false,
-    caption: Boolean = false,
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = PanelTokens.RowMinHeight),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(
-            text = label,
-            fontSize = PanelMetrics.BodySize,
-            color = PanelColors.onSurface,
-        )
-        Spacer(Modifier.width(PanelMetrics.ButtonGap))
-        Text(
-            text = value,
-            modifier = Modifier.weight(1f),
-            fontSize = if (caption) PanelMetrics.HintSize else PanelMetrics.ValueSize,
-            fontFamily = if (mono) FontFamily.Monospace else FontFamily.Default,
-            color = if (valueColor == Color.Unspecified) PanelColors.onSurfaceVariantSummary else valueColor,
-            textAlign = TextAlign.End,
-            maxLines = if (caption) 1 else 2,
-            overflow = TextOverflow.Ellipsis,
-        )
-    }
-    if (showDivider) {
-        HorizontalDivider(
-            thickness = PanelMetrics.Divider,
-            color = PanelColors.dividerLine,
-        )
-    }
-}
-
 /** 列表行：主文本 + 次文本，右侧放操作按钮。 */
 @Composable
 fun PanelListRow(
@@ -426,28 +385,6 @@ private fun PanelButtonText(text: String) {
         fontWeight = FontWeight.Medium,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
-    )
-}
-
-/** 软底按钮：kit 的 [TextButton]。 */
-@Composable
-fun PanelSoftButton(
-    text: String,
-    modifier: Modifier = Modifier,
-    enabled: Boolean = true,
-    danger: Boolean = false,
-    onClick: () -> Unit,
-) {
-    TextButton(
-        text = text,
-        onClick = onClick,
-        modifier = modifier,
-        enabled = enabled,
-        colors = if (danger) {
-            ButtonDefaults.textButtonColorsPrimary(PanelTokens.ErrorColor)
-        } else {
-            ButtonDefaults.textButtonColors()
-        },
     )
 }
 

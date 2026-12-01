@@ -34,11 +34,6 @@ object RootHost {
     /** 缓存里的结论：true=已确认有 root，false=确认没有，null=还没探过（不弹授权框） */
     fun known(): Boolean? = rootOk
 
-    /** App 启动时调一次：把授权框提前弹掉，别等用户点模式时才弹 */
-    fun primeRoot() {
-        if (rootOk == null) checkRoot()
-    }
-
     /**
      * su 给 shell 起的进程名（SukiSU 这条线是「包名:shell」）。
      * [ShellJanitor] 启动时注入，收尸时按它扫尾；空串 = 还不知道，就不按名字扫。
@@ -224,20 +219,6 @@ object RootHost {
     /** root 下可以直接把 App 拉起来（Activity 是导出的，root 更是通行） */
     fun relaunch(pkg: String): R =
         sh("am start-foreground-service -n $pkg/com.wjljh.andbna.local.BotService -a com.wjljh.andbna.START_LOCAL --user 0")
-
-    /** 一次性把托管条件配齐：开机脚本 + 白名单 */
-    fun setup(context: Context): R {
-        val pkg = context.packageName
-        val steps = StringBuilder()
-        var allOk = true
-        val boot = installBoot(pkg)
-        allOk = allOk && boot.ok
-        steps.append("开机脚本: ").append(if (boot.ok) "已写入" else "失败 " + boot.out).append('\n')
-        val wl = whitelist(pkg)
-        allOk = allOk && wl.ok
-        steps.append("电池白名单: ").append(if (wl.ok) "已加入" else "失败 " + wl.out)
-        return R(allOk, steps.toString())
-    }
 
     fun teardown(): R {
         val a = removeBoot()
