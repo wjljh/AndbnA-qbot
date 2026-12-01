@@ -11,7 +11,7 @@
 覆盖：
   1) 链接识别：BV / av / b23.tv / douyin.com/video / v.douyin.com；多个链接按出现顺序
      只取前 2 个；没有链接 / 普通英文单词不误伤
-  1b) 链接种类（第 12 节）：网页长链 BV+query / m 站 / av 链 / 番剧 ep / list 页 /
+  1b) 链接种类（第 12 节）：网页长链 BV+query / m 站 / av 链 / 番剧 ep+ss / list 页 /
      b23.tv + bili2233 + bili22 + bili33 + bili100 短链族 / v.douyin.com /
      douyin.com/video / iesdouyin 分享页；反例：evil-bilibili.com、bilibili.com.cn、
      bilibili.com.evil.io、普通网页、纯文本
@@ -25,6 +25,9 @@
   7) cookie：走 WBI 端点（w_rid 签名），且任何日志都不出现 cookie 内容
   8) 注入原文：system 里有「本条消息带视频，可用信息如下：」+ 事实块 + 禁止声称看过的规则句
   9) 没叫本 bot 的消息带着链接 → 零请求（打个桩就能断言）；@ 了本 bot 才会真的去抓
+  10) 番剧（第 13 节）：ep 号 / ss 号识别；只取番名 + 剧集名（view/tag/player 零请求）；
+     接口 -404 / 抛异常 → 降级成「链接 + 番剧名取不到」；短链落到番剧页也认；
+     10 分钟缓存；Referer 按域名族（B 站 / 抖音 / 其它）三档
 """
 import asyncio
 import json
@@ -36,6 +39,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "app", "src", "main", "python"))
 
 import bot_runner as br  # noqa: E402
+
+REAL_OPEN = br._video_open      # reset() 之后 br._video_open 被打桩，这里留住真的那个
 
 APPID = "botA"
 GID = "group_openid_vid"
@@ -203,6 +208,57 @@ def bili_routes(bvid=BV, cid="111", sub=True, tag_rows=None, subtitle="第一句
 
 def hits(sub):
     return [c for c in NET["calls"] if sub in c]
+
+
+class FakeResp(object):
+    """只给真 _video_open 用的最小响应：拿 header 不拿正文。"""
+
+    def __init__(self, url):
+        self.url = url
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def geturl(self):
+        return self.url
+
+    def read(self):
+        return b"{}"
+
+
+def referer_of(url):
+    """跑一遍**真的** _video_open（只把 urllib 出口换掉）→ 实际发出去的 Referer。"""
+    import urllib.request
+    cap = {}
+    real = urllib.request.urlopen
+
+    def fake_urlopen(req, timeout=None):
+        cap.update(dict(req.header_items()))
+        return FakeResp(url)
+
+    urllib.request.urlopen = fake_urlopen
+    try:
+        REAL_OPEN(url)
+    finally:
+        urllib.request.urlopen = real
+    return cap.get("Referer", "")
+
+
+def pgc_ep(ep="321808", season="某科学的超电磁炮T", index="3", name="第 3 话 标题"):
+    route("/pgc/view/web/season?ep_id=" + ep, {"code": 0, "result": {
+        "title": season, "season_title": season,
+        "episodes": [{"ep_id": int(ep), "id": int(ep), "title": index,
+                      "long_title": name, "bvid": BV}]}})
+
+
+def pgc_ss(ss="28747", season="银魂"):
+    route("/pgc/view/web/season?season_id=" + ss, {"code": 0, "result": {
+        "title": season, "season_title": season,
+        "episodes": [{"ep_id": 1, "title": "1", "long_title": "甲"},
+                     {"ep_id": 2, "title": "2", "long_title": "乙"}]}})
 
 
 def main():
@@ -414,9 +470,8 @@ def main():
     it = one("https://www.bilibili.com/video/av170001?spm_id_from=333.999")
     check("12c av 号长链", it.get("aid") == "170001", it)
     it = one("https://www.bilibili.com/bangumi/play/ep321808")
-    check("12d 番剧 ep 链认成 B 站链接",
-          it.get("kind") == "bili"
-          and it.get("short") == "https://www.bilibili.com/bangumi/play/ep321808", it)
+    check("12d 番剧 ep 链认成 B 站番剧（带集号）",
+          it.get("kind") == "bili" and it.get("ep") == "321808", it)
     it = one("https://www.bilibili.com/list/watchlater?bvid=" + BV + "&oid=111")
     check("12e list 页从 query 抠 BV", it.get("bvid") == BV, it)
     for host in ("b23.tv", "bili2233.cn", "bili22.cn", "bili33.cn", "bili100.cn"):
@@ -454,6 +509,85 @@ def main():
     check("12s 全角标点紧跟不吞字", it.get("short") == "https://bili2233.cn/xNoEjMw", it)
     it = one("看这个 https://b23.tv/AbC123,后面还有")
     check("12t 英文逗号不进路径", it.get("short") == "https://b23.tv/AbC123", it)
+
+    # ── 13. 番剧：只认番名（不抓正片 / 字幕）+ Referer 域名族 ────
+    reset()
+    write_llm(video_watch=True)
+    it = one("https://www.bilibili.com/bangumi/play/ep321808?from=search")
+    check("13a ep 链 → 集号（query 不搅局）", it.get("ep") == "321808", it)
+    it = one("https://m.bilibili.com/bangumi/play/ss28747")
+    check("13b m 站 ss 链 → 季号", it.get("ss") == "28747", it)
+    check("13c 同一个 ep 链两次只算一个",
+          len(L("https://www.bilibili.com/bangumi/play/ep321808 和 "
+                "https://www.bilibili.com/bangumi/play/ep321808?spm=1")) == 1)
+
+    pgc_ep()
+    blk = br._video_bili(APPID, BOT, {"kind": "bili", "ep": "321808"})
+    check("13d 番剧块：番名 + 第 N 话 + 剧集名 + 链接",
+          "【番剧】某科学的超电磁炮T" in blk and "第 3 话" in blk
+          and "第 3 话 标题" in blk
+          and "https://www.bilibili.com/bangumi/play/ep321808" in blk, blk)
+    check("13e 番剧块带「自己搜」提示", "需要设定 / 剧情自己搜" in blk, blk)
+    check("13f 番剧不抓正片：view / tags / player 零请求",
+          not hits("/x/web-interface/view") and not hits("/x/tag/archive/tags")
+          and not hits("/x/player/"), NET["calls"])
+    before = len(hits("/pgc/view/web/season"))
+    blk2 = br._video_bili(APPID, BOT, {"kind": "bili", "ep": "321808"})
+    check("13g 同一个 ep 30 分钟内命中缓存（不再请求 season）",
+          len(hits("/pgc/view/web/season")) == before and blk2 == blk
+          and has("命中缓存"), NET["calls"])
+
+    reset()
+    pgc_ss()
+    blk = br._video_bili(APPID, BOT, {"kind": "bili", "ss": "28747"})
+    check("13h ss 链：季名 + 共 N 话 + ss 链接",
+          "【番剧】银魂" in blk and "共 2 话" in blk
+          and "https://www.bilibili.com/bangumi/play/ss28747" in blk, blk)
+
+    reset()
+    route("/pgc/view/web/season?ep_id=321808", {"code": -404, "message": "啥都木有"})
+    blk = br._video_bili(APPID, BOT, {"kind": "bili", "ep": "321808"})
+    check("13i 接口 -404 → 降级成「番剧名取不到」+ 链接，不抛异常",
+          "【番剧】番剧名取不到" in blk and "链接 https://www.bilibili.com/bangumi/play/ep321808" in blk
+          and "需要设定 / 剧情自己搜" in blk, blk)
+
+    reset()
+    route("/pgc/view/web/season?ep_id=321808", IOError("boom"))
+    blk = br._video_bili(APPID, BOT, {"kind": "bili", "ep": "321808"})
+    check("13j 接口抛异常 → 同样降级（异常不进对话）",
+          "番剧名取不到" in blk and "需要设定 / 剧情自己搜" in blk and errors(), blk)
+
+    reset()
+    pgc_ep()
+    route("b23.tv/Bangumi1", b"", final="https://www.bilibili.com/bangumi/play/ep321808")
+    blk = br._video_bili(APPID, BOT, {"kind": "bili", "short": "https://b23.tv/Bangumi1"})
+    check("13k 短链落到番剧页也认番名（原短链保留在链接里）",
+          "【番剧】某科学的超电磁炮T" in blk and "链接 https://b23.tv/Bangumi1" in blk, blk)
+
+    reset()
+    pgc_ep()
+    blk = br._video_block(APPID, BOT, "番剧 https://www.bilibili.com/bangumi/play/ep321808")
+    check("13l 整块注入：番名进 system，且没抓 view",
+          "本条消息带视频" in blk and "某科学的超电磁炮T" in blk
+          and not hits("/x/web-interface/view"), blk[:80])
+
+    reset()
+    check("13m Referer 域名族：B 站族含 bili2233/b23",
+          br._video_referer("https://www.bilibili.com/video/" + BV) == br._VIDEO_REFERER
+          and br._video_referer("https://bili2233.cn/xNoEjMw") == br._VIDEO_REFERER
+          and br._video_referer("https://b23.tv/AbC123") == br._VIDEO_REFERER,
+          br._video_referer("https://bili2233.cn/xNoEjMw"))
+    check("13n Referer 域名族：抖音族 / 其它不带",
+          br._video_referer("https://v.douyin.com/iRxYFxxx/") == br._VIDEO_DY_REFERER
+          and br._video_referer("https://cdn.example/x.json") == ""
+          and br._video_referer("https://evil-bilibili.com/video/x") == "")
+    got = {"bili": referer_of("https://bili2233.cn/xNoEjMw"),
+           "b23": referer_of("https://b23.tv/AbC123"),
+           "dy": referer_of("https://v.douyin.com/iRxYFxxx/"),
+           "ext": referer_of("https://cdn.example/x.json")}
+    check("13o 真发出去的 Referer 三档分明",
+          got["bili"] == br._VIDEO_REFERER and got["b23"] == br._VIDEO_REFERER
+          and got["dy"] == br._VIDEO_DY_REFERER and got["ext"] == "", got)
 
     print("")
     bad = [n for n, ok, _d in RESULTS if not ok]

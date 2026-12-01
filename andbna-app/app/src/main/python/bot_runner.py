@@ -4051,14 +4051,19 @@ _VIDEO_SUM_PROMPT = (
 _VIDEO_NO_SUB = "这个视频没有可用字幕，只能看标题与标签"
 _VIDEO_FAIL = "这条视频的信息取不到（%s），只能凭标题猜"
 _VIDEO_DY_NOSUB = "抖音没有字幕，只能看分享文案"
+# 番剧：只给番名 / 剧集名，正片内容与字幕一概不抓（用户明确要求「认番名就够了」）
+_VIDEO_BANGUMI_HINT = "【提示】番剧正片内容读不到，需要设定 / 剧情自己搜"
+_VIDEO_BANGUMI_FAIL = "番剧名取不到"
 
 _VIDEO_BASE = "https://api.bilibili.com"
 _VIDEO_VIEW_API = _VIDEO_BASE + "/x/web-interface/view?%s"
+_VIDEO_PGC_API = _VIDEO_BASE + "/pgc/view/web/season?%s"      # 番剧：ep_id= / season_id= 同一个端点
 _VIDEO_TAGS_API = _VIDEO_BASE + "/x/tag/archive/tags?%s"
 _VIDEO_PLAYER_API = _VIDEO_BASE + "/x/player/v2?%s"
 _VIDEO_PLAYER_WBI = _VIDEO_BASE + "/x/player/wbi/v2?%s"
 _VIDEO_NAV_API = _VIDEO_BASE + "/x/web-interface/nav"
 _VIDEO_REFERER = "https://www.bilibili.com/"
+_VIDEO_DY_REFERER = "https://www.douyin.com/"
 
 # WBI 的 mixin key 重排表（B 站前端写死的那 64 个下标）
 _WBI_MIXIN = (46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49,
@@ -4084,6 +4089,9 @@ _URL_RE = re.compile(
     r"(?:/[^\s\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef"
     r"\"'<>()\[\]{}|]*)?" )
 _DY_PATH_VID = re.compile(r"/(?:share/)?video/(\d{6,25})")
+# 番剧播放页：/bangumi/play/ep<集号> 与 /bangumi/play/ss<季号>（页面不做重定向，只能认路径）
+_EP_RE = re.compile(r"/bangumi/play/ep(\d{1,9})")
+_SS_RE = re.compile(r"/bangumi/play/ss(\d{1,9})")
 _DY_AUTHOR_RE = re.compile(r"【\s*(.{1,40}?)\s*的作品】")
 _DY_TOPIC_RE = re.compile(r"#\s*([^\s#]{1,30})")
 _VIDEO_TRIM = " \u3000\t,，.。:：;；!！?？、|/-_~～…"
@@ -4209,6 +4217,35 @@ def _video_family(host):
     return ""
 
 
+def _video_referer(url):
+    """URL → Referer（按域名族，不按子串）：B 站族 → bilibili.com，抖音族 → douyin.com，其它 → 不带。
+
+    子串判断的坑：bili2233.cn 不含 "bilibili"/"b23.tv"，就会被当成抖音发 douyin 的 Referer；
+    蹭名域 evil-bilibili.com 反过来会被当成 B 站。域名族（_video_family）两头都堵住。
+    """
+    fam = _video_family(_video_host(url))
+    if fam == "bili":
+        return _VIDEO_REFERER
+    if fam == "douyin":
+        return _VIDEO_DY_REFERER
+    return ""
+
+
+def _bili_pgc_of(url):
+    """番剧播放页 → ("ep", 集号) / ("ss", 季号)；不是番剧页 → None。
+
+    番剧页不做 302（实测 ep/ss 页都直接 200 返回 HTML），所以只能从路径里认。
+    """
+    s = _video_url(url)
+    m = _EP_RE.search(s)
+    if m:
+        return ("ep", m.group(1))
+    m = _SS_RE.search(s)
+    if m:
+        return ("ss", m.group(1))
+    return None
+
+
 def _video_short_of(url):
     """长链 → 规范形：去掉 query / #片段 / 末尾斜杠。
 
@@ -4225,8 +4262,9 @@ def _video_of_url(url):
     """一条 URL → 视频条目；不是视频链接 → None。
 
     能直接从 URL 里抠到编号（BV / av / 抖音 video 数字）就用编号；
-    抠不到（b23.tv / bili2233.cn 短链、番剧 ep 页、list 页）就当短链，
-    交给 _bili_bvid_of 跟跳转拿落地 URL。
+    抠不到（b23.tv / bili2233.cn 短链、list 页）就当短链，交给 _video_bili
+    跟跳转拿落地 URL；番剧 ep / ss 页单独认成 {"ep": …} / {"ss": …}，
+    走 season 接口只取番名（正片内容不抓）。
     """
     fam = _video_family(_video_host(url))
     if not fam:
@@ -4239,6 +4277,9 @@ def _video_of_url(url):
         m = _AV_RE.search(base)
         if m:
             return {"kind": "bili", "aid": m.group(1)}
+        pgc = _bili_pgc_of(base)
+        if pgc:
+            return {"kind": "bili", pgc[0]: pgc[1]}
     else:
         m = _DY_PATH_VID.search(base)
         if m:
@@ -4266,7 +4307,8 @@ def _video_links(text):
     found.sort(key=lambda r: r[0])
     out, seen = [], set()
     for _pos, it in found:
-        k = it.get("bvid") or it.get("aid") or it.get("short") or it.get("vid")
+        k = (it.get("bvid") or it.get("aid") or it.get("ep") or it.get("ss")
+             or it.get("short") or it.get("vid"))
         if not k or k in seen:
             continue
         seen.add(k)
@@ -4312,7 +4354,9 @@ def _video_open(url, headers=None, timeout=8.0):
         # 让模型拿到「取不到」那句话（回复延迟比信息完整更重要）
         raise IOError("视频抓取超出 %.0f 秒预算" % _VIDEO_BUDGET)
     h = {"User-Agent": _VIDEO_UA, "Accept": "*/*"}
-    h["Referer"] = _VIDEO_REFERER if ("bilibili" in s or "b23.tv" in s) else "https://www.douyin.com/"
+    ref = _video_referer(s)          # 域名族判定：蹭名域不冒充、短链域名不漏
+    if ref:
+        h["Referer"] = ref
     h.update(headers or {})
     req = urllib.request.Request(s, headers=h)
     with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -4418,19 +4462,14 @@ def _video_cache_put(key, block):
                 _video_cache.pop(k, None)
 
 
-def _bili_bvid_of(short_url, appid=""):
-    """b23.tv 短链 → BV 号（跟随重定向后从最终 URL 里抠）；失败 ""。"""
+def _bili_landing(short_url, appid=""):
+    """短链 → 落地 URL（跟随重定向后的最终地址）；失败 ""。"""
     try:
         final, _body = _video_open(short_url)
     except Exception as e:
         log("视频：短链解析失败（%s）%r" % (_video_short(short_url), e), appid, cat="错误")
         return ""
-    m = _BV_RE.search(str(final or ""))
-    if not m:
-        log("视频：短链跳转后没有 BV 号（%s → %s）"
-            % (_video_short(short_url), _video_short(final)), appid, cat="判定")
-        return ""
-    return m.group(0)
+    return str(final or "")
 
 
 def _bili_view(sel, appid=""):
@@ -4450,6 +4489,80 @@ def _bili_view(sel, appid=""):
             "tname": str(data.get("tname") or "").strip()[:20],
             "desc": " ".join(str(data.get("desc") or "").split())[:_VIDEO_DESC],
             "cid": str(cid or "")}
+
+
+def _bili_bangumi(it, appid=""):
+    """番剧 ep / ss → {season, part, count}；接口失败 → {}（绝不抛异常）。
+
+    一个端点通吃两个号：?ep_id=<集号> 与 ?season_id=<季号> 都返回 result.*。
+    取名字的字段是 result.title（= 季名，实测与 result.season_title 一致，
+    前者缺了才回退）；剧集名在 result.episodes[] 里按 ep_id 找 {title, long_title}：
+    title 是集号（"3"）、long_title 才是这一集的名字。
+    """
+    try:
+        epid = str(it.get("ep") or "")
+        ssid = str(it.get("ss") or "")
+        if epid:
+            q = "ep_id=" + epid
+        elif ssid:
+            q = "season_id=" + ssid
+        else:
+            return {}
+        payload = _video_json(_VIDEO_PGC_API % q, appid)
+        data = _video_data(payload)          # 番剧端点的信封是 result（不是 data），两个都认
+        if not data and isinstance(payload.get("result"), dict):
+            data = payload["result"]
+        if not data:
+            return {}
+        season = " ".join(str(data.get("title") or data.get("season_title") or "").split())
+        eps = data.get("episodes") if isinstance(data.get("episodes"), list) else []
+        info = {"season": season[:_VIDEO_TITLE], "part": "", "count": len(eps)}
+        if not epid:
+            return info                      # 只有季号：报季名 + 集数，不猜是哪一集
+        for e in eps:
+            if not isinstance(e, dict):
+                continue
+            if str(e.get("ep_id") or e.get("id") or "") != epid:
+                continue
+            idx = " ".join(str(e.get("title") or "").split())
+            name = " ".join(str(e.get("long_title") or "").split())
+            part = ("第 %s 话" % idx) if idx.isdigit() else idx
+            info["part"] = (part + " " + name).strip(" ·")[:60]
+            break
+        return info
+    except Exception as e:                   # 接口结构变了也只是少一段上下文
+        log("视频：番剧接口解析异常（忽略）%r" % (e,), appid, cat="错误")
+        return {}
+
+
+def _video_bangumi(appid, it):
+    """番剧 ep / ss → 只有番名 + 剧集名的事实块（**不抓正片、不碰字幕**）。
+
+    用户明确要求：番剧认出番名就够了，模型自己会去搜设定 / 剧情。
+    接口取不到就降级成「链接 + 番剧名取不到」，绝不抛异常、不让整块上下文消失。
+    """
+    sel = ("ep=" + str(it["ep"])) if it.get("ep") else ("ss=" + str(it.get("ss") or ""))
+    link = _video_short(it.get("short") or "") or (
+        "https://www.bilibili.com/bangumi/play/%s%s" % (
+            "ep" if it.get("ep") else "ss", it.get("ep") or it.get("ss") or ""))
+    hit = _video_cache_get(sel)
+    if hit is not None:
+        log("视频：命中缓存（%s，%d 分钟内抓过）" % (sel, _VIDEO_TTL // 60), appid, cat="判定")
+        return hit
+    info = _bili_bangumi(it, appid)
+    if not info.get("season"):
+        log("视频：番剧名取不到（%s）→ 只给链接" % sel, appid, cat="判定")
+        return "【番剧】%s · 链接 %s" % (_VIDEO_BANGUMI_FAIL, link) + chr(10) + _VIDEO_BANGUMI_HINT
+    head = "【番剧】" + info["season"]
+    if info.get("part"):
+        head += " · " + info["part"]
+    elif info.get("count"):
+        head += " · 共 %d 话" % info["count"]
+    head += " · 链接 " + link
+    block = head + chr(10) + _VIDEO_BANGUMI_HINT
+    _video_cache_put(sel, block)
+    log("视频：番剧 %s → %s（不抓正片）" % (sel, info["season"]), appid, cat="判定", lv="detail")
+    return block
 
 
 def _bili_tags(sel, appid=""):
@@ -4573,15 +4686,24 @@ def _video_bili(appid, _botdir, it):
 
     cookie 是 filesDir 那一份（整机一份登录态），所以不按 botdir 取。
     """
+    if it.get("ep") or it.get("ss"):      # 番剧页：只取番名，正片不抓
+        return _video_bangumi(appid, it)
     sel = ""
     if it.get("bvid"):
         sel = "bvid=" + it["bvid"]
     elif it.get("aid"):
         sel = "aid=" + str(it["aid"])
     elif it.get("short"):
-        bvid = _bili_bvid_of(it["short"], appid)
-        if bvid:
-            sel = "bvid=" + bvid
+        final = _bili_landing(it["short"], appid)
+        m = _BV_RE.search(final)
+        if m:
+            sel = "bvid=" + m.group(0)
+        elif _bili_pgc_of(final):           # 短链落到番剧页（b23.tv 分享番剧很常见）
+            kind, num = _bili_pgc_of(final)
+            return _video_bangumi(appid, {kind: num, "short": it["short"]})
+        else:
+            log("视频：短链跳转后没有 BV 号（%s → %s）"
+                % (_video_short(it["short"]), _video_short(final)), appid, cat="判定")
     if not sel:
         return "【视频】B站 · %s · 短链解析不出 BV 号，只能凭标题猜" % _video_short(
             it.get("short") or "")
