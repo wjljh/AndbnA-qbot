@@ -23,9 +23,17 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p docs
-          gh api "repos/${{ github.repository }}/releases/latest" \
-            --jq '{tag_name: .tag_name, name: .name, body: .body, assets: [.assets[] | {name: .name, size: .size, browser_download_url: .browser_download_url}], published_at: .published_at}' \
-            > docs/latest.json
+          # 附件可能在 release 发布之后才上传（网页手动传的场景），
+          # 这里最多等 90 秒直到 assets 非空，避免生成 {"assets":[]} 让应用内更新失效。
+          for i in $(seq 1 18); do
+            gh api "repos/${{ github.repository }}/releases/latest" \
+              --jq '{tag_name: .tag_name, name: .name, body: .body, assets: [.assets[] | {name: .name, size: .size, browser_download_url: .browser_download_url}], published_at: .published_at}' \
+              > docs/latest.json
+            n=$(gh api "repos/${{ github.repository }}/releases/latest" --jq '.assets | length')
+            echo "第 $i 次：assets=$n"
+            [ "$n" != "0" ] && break
+            sleep 5
+          done
           head -c 400 docs/latest.json; echo
       - name: 提交变更
         run: |
