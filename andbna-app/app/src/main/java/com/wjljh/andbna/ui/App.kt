@@ -1,7 +1,6 @@
 package com.wjljh.andbna.ui
 
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.displayCutout
@@ -11,20 +10,7 @@ import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.systemBars
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LargeTopAppBar
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBarDefaults
-import androidx.compose.material3.rememberTopAppBarState
-import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.MutableState
@@ -44,10 +30,8 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.wjljh.andbna.BuildConfig
 import com.wjljh.andbna.data.OnboardStore
 import com.wjljh.andbna.data.PrefsWatch
@@ -59,7 +43,6 @@ import com.wjljh.andbna.ui.component.AppToastHost
 import com.wjljh.andbna.ui.component.LocalPageBackdrop
 import com.wjljh.andbna.ui.component.PanelTokens
 import com.wjljh.andbna.ui.component.SecondaryTopBar
-import com.wjljh.andbna.ui.component.bottombar.BottomBarDestination
 import com.wjljh.andbna.ui.component.bottombar.BottomBarMiuix
 import com.wjljh.andbna.ui.component.bottombar.rememberMainPagerState
 import com.wjljh.andbna.ui.screen.colorpalette.ColorPaletteScreen
@@ -402,7 +385,6 @@ private fun PanelAppContent(anchors: ToastAnchors) {
 }
 
 /** 没有自带 Scaffold 的二级页套一层小标题栏（转场由 NavDisplay 给），外壳按模式二选一。 */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SecondaryPage(
     title: String,
@@ -410,40 +392,13 @@ private fun SecondaryPage(
     onBack: () -> Unit,
     content: @Composable () -> Unit,
 ) {
-    if (LocalUiMode.current == UiMode.Material) {
-        Scaffold(
-            containerColor = MaterialTheme.colorScheme.background,
-            topBar = {
-                androidx.compose.material3.TopAppBar(
-                    title = {
-                        Column {
-                            Text(text = title, style = MaterialTheme.typography.titleMedium)
-                            Text(
-                                text = subtitle,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    },
-                    navigationIcon = {
-                        IconButton(onClick = onBack) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
-                        }
-                    },
-                )
-            },
-        ) { pad ->
-            Box(Modifier.fillMaxSize().padding(pad)) { content() }
-        }
-    } else {
-        Scaffold(
-            containerColor = MiuixTheme.colorScheme.surface,
-            topBar = {
-                SecondaryTopBar(title = title, subtitle = subtitle, onBack = onBack)
-            },
-        ) { pad ->
-            Box(Modifier.fillMaxSize().padding(pad)) { content() }
-        }
+    Scaffold(
+        containerColor = MiuixTheme.colorScheme.surface,
+        topBar = {
+            SecondaryTopBar(title = title, subtitle = subtitle, onBack = onBack)
+        },
+    ) { pad ->
+        Box(Modifier.fillMaxSize().padding(pad)) { content() }
     }
 }
 
@@ -451,7 +406,6 @@ private fun SecondaryPage(
  * 四个 tab 的壳（NavDisplay 的根 entry）：
  * 顶栏 + pager + 悬浮胶囊底栏；底栏实测高度 + 12dp 作为每页 LazyColumn 的底部 contentPadding。
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun MainTabs(
     metrics: Metrics,
@@ -497,8 +451,6 @@ private fun MainTabs(
     // 顶栏的折叠状态：TopAppBar 与内容各自挂在 scaffold 的两侧，nestedScroll 只能手动接
     // （SukiSU 也是这么接的：scrollBehavior 建在页面级，TopAppBar 收它，列表 .nestedScroll 它）
     val appBarScroll = MiuixScrollBehavior()
-    // material 那一支的折叠行为：LargeTopAppBar 展开 ↔ 收起（exitUntilCollapsed）
-    val materialScroll = TopAppBarDefaults.exitUntilCollapsedScrollBehavior(rememberTopAppBarState())
 
     // 液体玻璃要「取到身后的内容」，所以内容树画进这个 backdrop 层
     // 页面底色走 PanelColors：浅色下它比卡片暗一档（卡片边界才立得住），深色仍是主题 surface
@@ -533,8 +485,6 @@ private fun MainTabs(
     // 悬浮底栏：量一次它的真实占位（含导航条 inset），再 +12dp 安全距，
     // 作为「底部 content padding」交给每个页面的 LazyColumn（PanelScreen）。
     var barHeightPx by remember { mutableIntStateOf(0) }
-    // material 那一支的底栏高度（NavigationBar 自己量，同样含导航条 inset）
-    var navBarHeightPx by remember { mutableIntStateOf(0) }
     val density = LocalDensity.current
     val bottomInset = (if (barHeightPx > 0) with(density) { barHeightPx.toDp() }
     else DesignSize.Bar + PanelTokens.BottomBarSafetyGap) + PanelTokens.BottomBarSafetyGap
@@ -542,32 +492,18 @@ private fun MainTabs(
     val barVisible = LocalBottomBarVisible.current.value
     val miuixPageInset = if (barVisible) bottomInset else PanelTokens.BottomBarSafetyGap
 
-    val materialMode = LocalUiMode.current == UiMode.Material
-
     // 提示条的锚点：底栏可见时抬到它上面 12dp，收起来（记忆页多选）就贴底
-    val dockPx = when {
-        !barVisible -> 0
-        materialMode -> navBarHeightPx
-        else -> barHeightPx
-    }
+    val dockPx = if (barVisible) barHeightPx else 0
     LaunchedEffect(dockPx) { anchors.dockHeightPx.intValue = dockPx }
 
-    // 页面内容只有一份：两套外壳共用这同一个 pager（页面文件里没有任何模式分支）。
-    // pageInset = 本模式外壳给「底栏占位」算出来的额外底部留白，由外壳分别传入：
-    //   miuix  → 悬浮胶囊实测高度 + 12dp（胶囊浮在内容上，要自己让开）
-    //   material → Scaffold innerPadding.bottom（底栏已占位）+ 12dp（所以这里只要 12dp 这一截增量；
-    //              实际 reserve = innerPadding.bottom + 12dp，见下方 Scaffold 分支）
+    // 页面内容只有一份：外壳只有 miuix 这一套，pager 由它直接持有。
+    // pageInset = 悬浮胶囊实测高度 + 12dp（胶囊浮在内容上，要自己让开）。
     val pages: @Composable (Dp) -> Unit = { pageInset ->
-        // 内容层按模式接不同顶栏：miuix 要液体玻璃的 backdrop 层 + kit 的折叠连接；
-        // material 直接挂在 M3 exitUntilCollapsed 的连接上，不需要 backdrop（也没有玻璃要取）。
-        val contentModifier = if (materialMode) {
-            Modifier.fillMaxSize().nestedScroll(materialScroll.nestedScrollConnection)
-        } else {
-            val bd = glassBackdrop
-            Modifier.fillMaxSize()
-                .then(if (bd != null) Modifier.layerBackdrop(bd) else Modifier)
-                .nestedScroll(appBarScroll.nestedScrollConnection)
-        }
+        // 内容层要液体玻璃的 backdrop 层 + kit 的折叠连接。
+        val bd = glassBackdrop
+        val contentModifier = Modifier.fillMaxSize()
+            .then(if (bd != null) Modifier.layerBackdrop(bd) else Modifier)
+            .nestedScroll(appBarScroll.nestedScrollConnection)
         Box(contentModifier) {
             androidx.compose.foundation.pager.HorizontalPager(
                 state = pagerState,
@@ -634,147 +570,77 @@ private fun MainTabs(
         }
     }
 
-    if (materialMode) {
-        // material3 外壳：Scaffold + LargeTopAppBar + NavigationBar 底栏
-        Scaffold(
-            containerColor = MaterialTheme.colorScheme.background,
-            topBar = {
-                LargeTopAppBar(
-                    title = {
-                        Column {
-                            Text(text = tabTitle, style = MaterialTheme.typography.headlineSmall)
-                            Text(
-                                text = subtitle,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    },
-                    scrollBehavior = materialScroll,
+    Scaffold(
+        containerColor = surfaceColor,
+        // 横向 insets 自己收窄，纵向留给 TopAppBar 和悬浮底栏各自处理
+        contentWindowInsets = WindowInsets.systemBars.union(WindowInsets.displayCutout)
+            .only(WindowInsetsSides.Horizontal),
+        topBar = {
+            // 玻璃顶栏：内容滚到顶栏底下时压一条 OS4 渐进模糊带（miuix-glass 的 GlassTopAppBar）。
+            // 参数与下面的普通 TopAppBar 一一对应（标题 / 大标题 / 字号 / 折叠行为 / 动作按钮），
+            // 只把「底色」换成玻璃。backdrop 为 null（关了模糊 / 设备不支持 / 底栏玻璃没开也没建）
+            // 时整块退回原来的 TopAppBar，不留空白条、不改设计。
+            val bd = glassBackdrop
+            if (bd != null) {
+                GlassTopAppBar(
+                    title = tabTitle,
+                    largeTitle = tabTitle,
+                    subtitle = "",
+                    backdrop = bd,
+                    progressiveBlur = true,
+                    scrollBehavior = appBarScroll,
                     actions = {
                         IconButton(onClick = {
                             scope.launch { pagerState.animateScrollToPage(3) }
                         }) {
-                            Icon(Icons.Filled.MoreVert, contentDescription = "更多")
+                            Icon(MiuixIcons.More, contentDescription = "更多")
                         }
                     },
                 )
-            },
-            bottomBar = {
-                // 多选态（记忆页）把底栏收走：NavigationBar 不组合，Scaffold 的 innerPadding 只剩 0
-                if (barVisible) {
-                    NavigationBar(
-                        containerColor = MaterialTheme.colorScheme.surfaceContainer,
-                        modifier = Modifier.onSizeChanged { navBarHeightPx = it.height },
-                    ) {
-                        BottomBarDestination.entries.forEachIndexed { index, destination ->
-                            NavigationBarItem(
-                                selected = pagerState.currentPage == index,
-                                onClick = { scope.launch { pagerState.animateScrollToPage(index) } },
-                                icon = { Icon(destination.icon, contentDescription = null) },
-                                label = { Text(stringResource(destination.label)) },
-                            )
+            } else {
+                TopAppBar(
+                    title = tabTitle,
+                    // 顶栏与页面同一底色：页面底换了色，顶栏还用主题 surface 就会在标题下留一道接缝
+                    color = surfaceColor,
+                    // 用户要求：顶栏任何状态下都显示当前页名，不再出现 AndbnA
+                    largeTitle = tabTitle,
+                    // 用户要求：去掉标题下的小字说明（root 托管 · N 个 bot 这类），状态页自己有 hero 展示
+                    subtitle = "",
+                    scrollBehavior = appBarScroll,
+                    actions = {
+                        IconButton(onClick = {
+                            scope.launch { pagerState.animateScrollToPage(3) }
+                        }) {
+                            Icon(MiuixIcons.More, contentDescription = "更多")
                         }
-                    }
-                }
-            },
-        ) { pad ->
-            // 底栏是 Scaffold 的 bottomBar，占位已经算进 innerPadding；
-            // 这里把 innerPadding 的 bottom（+12dp 安全距）当作页面的 contentPadding 传下去，
-            // 而不是「外面 padding(pad) 一遍 + 页面里再猜一个数」—— 滚到底时最后一行一定完整露出。
-            val layoutDir = LocalLayoutDirection.current
-            val inset = pad.calculateBottomPadding() + PanelTokens.BottomBarSafetyGap
-            Box(
-                Modifier
-                    .fillMaxSize()
-                    .padding(
-                        start = pad.calculateLeftPadding(layoutDir),
-                        top = pad.calculateTopPadding(),
-                        end = pad.calculateRightPadding(layoutDir),
-                        bottom = 0.dp,
-                    ),
-            ) {
-                // 玻璃下拉（PanelDropdown）要采样的页面录制层：与液态顶栏/底栏共用同一张 backdrop，
-                // 面板由 Scaffold 的 MiuixPopupHost 渲染（在录制层之外），采到的是整页内容。
-                // 拿不到（关了模糊 / 设备不支持）就是 null，组件自己退回不透明底，不崩也不漏白。
-                CompositionLocalProvider(LocalPageBackdrop provides glassBackdrop) { pages(inset) }
+                    },
+                )
             }
-        }
-    } else {
-        Scaffold(
-            containerColor = surfaceColor,
-            // 横向 insets 自己收窄，纵向留给 TopAppBar 和悬浮底栏各自处理
-            contentWindowInsets = WindowInsets.systemBars.union(WindowInsets.displayCutout)
-                .only(WindowInsetsSides.Horizontal),
-            topBar = {
-                // 玻璃顶栏：内容滚到顶栏底下时压一条 OS4 渐进模糊带（miuix-glass 的 GlassTopAppBar）。
-                // 参数与下面的普通 TopAppBar 一一对应（标题 / 大标题 / 字号 / 折叠行为 / 动作按钮），
-                // 只把「底色」换成玻璃。backdrop 为 null（关了模糊 / 设备不支持 / 底栏玻璃没开也没建）
-                // 时整块退回原来的 TopAppBar，不留空白条、不改设计。
-                val bd = glassBackdrop
-                if (bd != null) {
-                    GlassTopAppBar(
-                        title = tabTitle,
-                        largeTitle = tabTitle,
-                        subtitle = "",
-                        backdrop = bd,
-                        progressiveBlur = true,
-                        scrollBehavior = appBarScroll,
-                        actions = {
-                            IconButton(onClick = {
-                                scope.launch { pagerState.animateScrollToPage(3) }
-                            }) {
-                                Icon(MiuixIcons.More, contentDescription = "更多")
-                            }
-                        },
-                    )
-                } else {
-                    TopAppBar(
-                        title = tabTitle,
-                        // 顶栏与页面同一底色：页面底换了色，顶栏还用主题 surface 就会在标题下留一道接缝
-                        color = surfaceColor,
-                        // 用户要求：顶栏任何状态下都显示当前页名，不再出现 AndbnA
-                        largeTitle = tabTitle,
-                        // 用户要求：去掉标题下的小字说明（root 托管 · N 个 bot 这类），状态页自己有 hero 展示
-                        subtitle = "",
-                        scrollBehavior = appBarScroll,
-                        actions = {
-                            IconButton(onClick = {
-                                scope.launch { pagerState.animateScrollToPage(3) }
-                            }) {
-                                Icon(MiuixIcons.More, contentDescription = "更多")
-                            }
-                        },
-                    )
-                }
-            },
-        ) { pad ->
-            Box(
-                Modifier
-                    .fillMaxSize()
-                    .padding(pad),
-            ) {
-                // 内容层：覆盖「整个内容区」——包括底栏那一条。
-                // 底栏被页面收走时（记忆页多选）留白只剩 12dp 安全距，不再空出胶囊那一截。
-                CompositionLocalProvider(LocalPageBackdrop provides glassBackdrop) { pages(miuixPageInset) }
+        },
+    ) { pad ->
+        Box(
+            Modifier
+                .fillMaxSize()
+                .padding(pad),
+        ) {
+            // 内容层：覆盖「整个内容区」——包括底栏那一条。
+            // 底栏被页面收走时（记忆页多选）留白只剩 12dp 安全距，不再空出胶囊那一截。
+            CompositionLocalProvider(LocalPageBackdrop provides glassBackdrop) { pages(miuixPageInset) }
 
-                // 底部玻璃胶囊（miuix-glass 的 GlassNavigationBar，由 BottomBarMiuix 驱动）。
-                // 外面这层 Box 只负责量它的真实占位高度，底栏自己不带背景，四周不会出现黑条。
-                if (barVisible) {
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .fillMaxWidth()
-                            .onSizeChanged { if (it.height != barHeightPx) barHeightPx = it.height },
-                    ) {
-                        BottomBarMiuix(
-                            blurBackdrop = null,
-                            backdrop = backdrop,
-                            modifier = Modifier.align(Alignment.BottomCenter),
-                        )
-                    }
+            // 底部玻璃胶囊（miuix-glass 的 GlassNavigationBar，由 BottomBarMiuix 驱动）。
+            // 外面这层 Box 只负责量它的真实占位高度，底栏自己不带背景，四周不会出现黑条。
+            if (barVisible) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .onSizeChanged { if (it.height != barHeightPx) barHeightPx = it.height },
+                ) {
+                    BottomBarMiuix(
+                        blurBackdrop = null,
+                        backdrop = backdrop,
+                        modifier = Modifier.align(Alignment.BottomCenter),
+                    )
                 }
             }
         }

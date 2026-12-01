@@ -1,6 +1,5 @@
 package com.wjljh.andbna.ui
 
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.ui.graphics.Color
@@ -10,13 +9,9 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 /**
  * 语义色的唯一出口：页面与基础组件只写 [PanelColors.xxx]，不写具体主题的色板。
  *
- * 这样页面文件里没有任何 UiMode 分支——两套主题的差异只发生在这一层：
- * miuix 模式取 MiuixTheme.colorScheme，material 模式取 MaterialTheme.colorScheme。
+ * 只有一套设计语言（miuix）：这里把所有语义名映射到 MiuixTheme.colorScheme。
  */
 object PanelColors {
-
-    private val isMaterial: Boolean
-        @Composable @ReadOnlyComposable get() = LocalUiMode.current == UiMode.Material
 
     /**
      * 浅色判据：看**真实卡片底色**的亮度，不看系统设置。
@@ -25,8 +20,7 @@ object PanelColors {
      */
     private val isLightScheme: Boolean
         @Composable @ReadOnlyComposable get() =
-            (if (isMaterial) MaterialTheme.colorScheme.surfaceContainer
-            else MiuixTheme.colorScheme.surfaceContainer).luminance() >= 0.5f
+            MiuixTheme.colorScheme.surfaceContainer.luminance() >= 0.5f
 
     // 浅色专用色值：深色一律不读这几个常量，深色色值因此一个都没动。
     /** 页面底色：比白卡暗一档，卡片才不会「糊」在页面上。 */
@@ -40,100 +34,72 @@ object PanelColors {
 
     /** 页面底色（Scaffold / 顶栏下的大面）。深色原样返回主题值。 */
     val pageBackground: Color
-        @Composable @ReadOnlyComposable get() = when {
-            isLightScheme -> LightPage
-            isMaterial -> MaterialTheme.colorScheme.background
-            else -> MiuixTheme.colorScheme.surface
-        }
+        @Composable @ReadOnlyComposable get() =
+            if (isLightScheme) LightPage else MiuixTheme.colorScheme.surface
 
     /** 卡片 1dp 描边色。深色返回透明 = 不描边，观感与改动前完全一致。 */
     val cardBorder: Color
         @Composable @ReadOnlyComposable get() = if (isLightScheme) LightCardBorder else Color.Transparent
 
     val onSurface: Color
-        @Composable @ReadOnlyComposable get() =
-            if (isMaterial) MaterialTheme.colorScheme.onSurface else MiuixTheme.colorScheme.onSurface
+        @Composable @ReadOnlyComposable get() = MiuixTheme.colorScheme.onSurface
 
     val onSurfaceContainer: Color
-        @Composable @ReadOnlyComposable get() =
-            if (isMaterial) MaterialTheme.colorScheme.onSurfaceVariant else MiuixTheme.colorScheme.onSurfaceContainer
+        @Composable @ReadOnlyComposable get() = MiuixTheme.colorScheme.onSurfaceContainer
 
     val onSurfaceVariantSummary: Color
-        @Composable @ReadOnlyComposable get() = when {
-            isLightScheme -> LightSecondaryText
-            isMaterial -> MaterialTheme.colorScheme.onSurfaceVariant
-            else -> MiuixTheme.colorScheme.onSurfaceVariantSummary
-        }
+        @Composable @ReadOnlyComposable get() =
+            if (isLightScheme) LightSecondaryText else MiuixTheme.colorScheme.onSurfaceVariantSummary
 
     val onSurfaceVariantActions: Color
-        @Composable @ReadOnlyComposable get() =
-            if (isMaterial) MaterialTheme.colorScheme.onSurfaceVariant else MiuixTheme.colorScheme.onSurfaceVariantActions
+        @Composable @ReadOnlyComposable get() = MiuixTheme.colorScheme.onSurfaceVariantActions
 
     val disabledOnSecondaryVariant: Color
-        @Composable @ReadOnlyComposable get() =
-            if (isMaterial) MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
-            else MiuixTheme.colorScheme.disabledOnSecondaryVariant
+        @Composable @ReadOnlyComposable get() = MiuixTheme.colorScheme.disabledOnSecondaryVariant
 
     val onBackground: Color
-        @Composable @ReadOnlyComposable get() =
-            if (isMaterial) MaterialTheme.colorScheme.onBackground else MiuixTheme.colorScheme.onBackground
+        @Composable @ReadOnlyComposable get() = MiuixTheme.colorScheme.onBackground
 
     val surface: Color
-        @Composable @ReadOnlyComposable get() =
-            if (isMaterial) MaterialTheme.colorScheme.surface else MiuixTheme.colorScheme.surface
+        @Composable @ReadOnlyComposable get() = MiuixTheme.colorScheme.surface
 
     val surfaceContainer: Color
-        @Composable @ReadOnlyComposable get() =
-            if (isMaterial) MaterialTheme.colorScheme.surfaceContainer else MiuixTheme.colorScheme.surfaceContainer
+        @Composable @ReadOnlyComposable get() = MiuixTheme.colorScheme.surfaceContainer
 
     val surfaceContainerHigh: Color
-        @Composable @ReadOnlyComposable get() =
-            if (isMaterial) MaterialTheme.colorScheme.surfaceContainerHigh else MiuixTheme.colorScheme.surfaceContainerHigh
+        @Composable @ReadOnlyComposable get() = MiuixTheme.colorScheme.surfaceContainerHigh
 
     val dividerLine: Color
-        @Composable @ReadOnlyComposable get() = when {
-            isLightScheme -> LightDivider
-            isMaterial -> MaterialTheme.colorScheme.outlineVariant
-            else -> MiuixTheme.colorScheme.dividerLine
-        }
+        @Composable @ReadOnlyComposable get() =
+            if (isLightScheme) LightDivider else MiuixTheme.colorScheme.dividerLine
 
     val outline: Color
-        @Composable @ReadOnlyComposable get() =
-            if (isMaterial) MaterialTheme.colorScheme.outline else MiuixTheme.colorScheme.outline
+        @Composable @ReadOnlyComposable get() = MiuixTheme.colorScheme.outline
 
     val primary: Color
-        @Composable @ReadOnlyComposable get() =
-            if (isMaterial) MaterialTheme.colorScheme.primary else MiuixTheme.colorScheme.primary
+        @Composable @ReadOnlyComposable get() = MiuixTheme.colorScheme.primary
 
     val onPrimary: Color
-        @Composable @ReadOnlyComposable get() =
-            if (isMaterial) MaterialTheme.colorScheme.onPrimary else MiuixTheme.colorScheme.onPrimary
+        @Composable @ReadOnlyComposable get() = MiuixTheme.colorScheme.onPrimary
 
     val secondaryContainer: Color
-        @Composable @ReadOnlyComposable get() =
-            if (isMaterial) MaterialTheme.colorScheme.secondaryContainer else MiuixTheme.colorScheme.secondaryContainer
+        @Composable @ReadOnlyComposable get() = MiuixTheme.colorScheme.secondaryContainer
 
     val tertiaryContainer: Color
-        @Composable @ReadOnlyComposable get() =
-            if (isMaterial) MaterialTheme.colorScheme.tertiaryContainer else MiuixTheme.colorScheme.tertiaryContainer
+        @Composable @ReadOnlyComposable get() = MiuixTheme.colorScheme.tertiaryContainer
 
     val onTertiaryContainer: Color
-        @Composable @ReadOnlyComposable get() =
-            if (isMaterial) MaterialTheme.colorScheme.onTertiaryContainer else MiuixTheme.colorScheme.onTertiaryContainer
+        @Composable @ReadOnlyComposable get() = MiuixTheme.colorScheme.onTertiaryContainer
 
     val error: Color
-        @Composable @ReadOnlyComposable get() =
-            if (isMaterial) MaterialTheme.colorScheme.error else MiuixTheme.colorScheme.error
+        @Composable @ReadOnlyComposable get() = MiuixTheme.colorScheme.error
 
     val errorContainer: Color
-        @Composable @ReadOnlyComposable get() =
-            if (isMaterial) MaterialTheme.colorScheme.errorContainer else MiuixTheme.colorScheme.errorContainer
+        @Composable @ReadOnlyComposable get() = MiuixTheme.colorScheme.errorContainer
 
     val onErrorContainer: Color
-        @Composable @ReadOnlyComposable get() =
-            if (isMaterial) MaterialTheme.colorScheme.onErrorContainer else MiuixTheme.colorScheme.onErrorContainer
+        @Composable @ReadOnlyComposable get() = MiuixTheme.colorScheme.onErrorContainer
 
     val onError: Color
-        @Composable @ReadOnlyComposable get() =
-            if (isMaterial) MaterialTheme.colorScheme.onError else MiuixTheme.colorScheme.onError
+        @Composable @ReadOnlyComposable get() = MiuixTheme.colorScheme.onError
 }

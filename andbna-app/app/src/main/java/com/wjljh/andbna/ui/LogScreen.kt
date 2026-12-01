@@ -41,11 +41,6 @@ import com.wjljh.andbna.local.BotStore.logLevel
 import com.wjljh.andbna.ui.component.AppToast
 import com.wjljh.andbna.ui.component.PanelDropdown
 import com.wjljh.andbna.ui.component.PanelTokens
-import com.wjljh.andbna.ui.component.material.SegmentedArrowItem
-import com.wjljh.andbna.ui.component.material.SegmentedContentItem
-import com.wjljh.andbna.ui.component.material.SegmentedDropdownItem
-import com.wjljh.andbna.ui.component.material.SegmentedGroup
-import com.wjljh.andbna.ui.component.material.segmentedGroupInsets
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -56,7 +51,6 @@ import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.preference.ArrowPreference
-import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 /**
  * 日志类别（Python 侧统一成 `[时间] [bot] 类别 · 内容`）。
@@ -114,7 +108,6 @@ fun LogScreen(metrics: Metrics, onBack: () -> Unit) {
     // 落盘值现读一次，界面上跟着它走（下拉的选中项）
     var level by remember { mutableStateOf(ctx.logLevel) }
     var category by remember { mutableIntStateOf(0) }
-    val material = LocalUiMode.current == UiMode.Material
 
     LaunchedEffect(tick) {
         text = withContext(Dispatchers.IO) { BotHost.logTail(400) }
@@ -202,30 +195,17 @@ fun LogScreen(metrics: Metrics, onBack: () -> Unit) {
             PageColumn(metrics) {
                 if (msg.isNotBlank()) Note(msg)
 
-                if (material) {
-                    LogBodyMaterial(
-                        levelIndex = levelIndex,
-                        categoryIndex = category,
-                        shown = shown,
-                        onPickLevel = { pickLevel(it) },
-                        onPickCategory = { pickCategory(it) },
-                        onSave = { saveLog() },
-                        onShare = { shareLog() },
-                        onRefresh = { refresh() },
-                    )
-                } else {
-                    LogBodyMiuix(
-                        metrics = metrics,
-                        levelIndex = levelIndex,
-                        categoryIndex = category,
-                        shown = shown,
-                        onPickLevel = { pickLevel(it) },
-                        onPickCategory = { pickCategory(it) },
-                        onSave = { saveLog() },
-                        onShare = { shareLog() },
-                        onRefresh = { refresh() },
-                    )
-                }
+                LogBodyMiuix(
+                    metrics = metrics,
+                    levelIndex = levelIndex,
+                    categoryIndex = category,
+                    shown = shown,
+                    onPickLevel = { pickLevel(it) },
+                    onPickCategory = { pickCategory(it) },
+                    onSave = { saveLog() },
+                    onShare = { shareLog() },
+                    onRefresh = { refresh() },
+                )
 
                 // 底部整宽按钮，和 SukiSU 弹窗里的「取消」一个形态
                 TextButton(
@@ -304,71 +284,6 @@ private fun LogBodyMiuix(
 
     SectionCard(metrics, title = "内容") {
         LogText(shown)
-    }
-}
-
-/** material 那一套 body：同一份行换成 Segmented*Item。 */
-@Composable
-private fun LogBodyMaterial(
-    levelIndex: Int,
-    categoryIndex: Int,
-    shown: String,
-    onPickLevel: (Int) -> Unit,
-    onPickCategory: (Int) -> Unit,
-    onSave: () -> Unit,
-    onShare: () -> Unit,
-    onRefresh: () -> Unit,
-) {
-    SegmentedGroup(modifier = Modifier.segmentedGroupInsets()) {
-        item {
-            SegmentedDropdownItem(
-                title = "详细程度",
-                summary = "简洁只留结论，详细带判定和出错细节",
-                icon = Icons.Filled.Speed,
-                items = LOG_LEVEL_LABELS,
-                selectedIndex = levelIndex,
-                onSelectedIndexChange = onPickLevel,
-            )
-        }
-        item {
-            SegmentedDropdownItem(
-                title = "类别筛选",
-                summary = "只留一类，认不出的算「系统」",
-                icon = Icons.Filled.FilterList,
-                items = LOG_CATEGORIES,
-                selectedIndex = categoryIndex,
-                onSelectedIndexChange = onPickCategory,
-            )
-        }
-    }
-    SegmentedGroup(modifier = Modifier.segmentedGroupInsets()) {
-        item {
-            SegmentedArrowItem(
-                title = "保存日志",
-                summary = "存到指定位置",
-                icon = Icons.Filled.CheckCircle,
-                onClick = onSave,
-            )
-        }
-        item {
-            SegmentedArrowItem(
-                title = "分享日志",
-                summary = "转发给别的 App",
-                icon = Icons.Filled.Share,
-                onClick = onShare,
-            )
-        }
-        item {
-            SegmentedArrowItem(
-                title = "刷新",
-                summary = "重新读最新日志",
-                icon = Icons.Filled.Refresh,
-                onClick = onRefresh,
-            )
-        }
-    }
-    SegmentedGroup(modifier = Modifier.segmentedGroupInsets()) {
-        item { SegmentedContentItem { LogText(shown) } }
     }
 }
 

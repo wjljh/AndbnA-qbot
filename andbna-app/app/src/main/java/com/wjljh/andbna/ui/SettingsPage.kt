@@ -65,21 +65,11 @@ import com.wjljh.andbna.local.RunMode
 import com.wjljh.andbna.local.RunNotification
 import com.wjljh.andbna.local.SecureStore
 import com.wjljh.andbna.ui.component.AppToast
-import com.wjljh.andbna.ui.component.PanelAnimatedNotice
 import com.wjljh.andbna.ui.component.PanelConfirmDialog
 import com.wjljh.andbna.ui.component.PanelDropdown
-import com.wjljh.andbna.ui.component.PanelNotice
 import com.wjljh.andbna.ui.component.PanelSectionTitle
 import com.wjljh.andbna.ui.component.PanelTokens
 import com.wjljh.andbna.ui.component.StickerCoolDialog
-import com.wjljh.andbna.ui.component.material.SegmentedArrowItem
-import com.wjljh.andbna.ui.component.material.SegmentedContentItem
-import com.wjljh.andbna.ui.component.material.SegmentedDropdownItem
-import com.wjljh.andbna.ui.component.material.SegmentedGroup
-import com.wjljh.andbna.ui.component.material.SegmentedMetrics
-import com.wjljh.andbna.ui.component.material.segmentedGroupInsets
-import com.wjljh.andbna.ui.component.material.SegmentedSwitchItem
-import com.wjljh.andbna.ui.component.material.SegmentedValueItem
 import com.wjljh.andbna.ui.component.miuix.EditText
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -98,17 +88,12 @@ import top.yukonga.miuix.kmp.layout.DialogMotion
 import top.yukonga.miuix.kmp.window.WindowDialog
 
 /**
- * 设置页 —— 两种界面模式各写一套结构，都照 SukiSU 源码来：
+ * 设置页 —— 结构照 SukiSU SettingsMiuix.kt：
  *
- *  · miuix（SukiSU SettingsMiuix.kt）：LazyColumn（页边距 horizontal 12dp）+ 每组一张
+ *  · LazyColumn（页边距 horizontal 12dp）+ 每组一张
  *    Card(Modifier.fillMaxWidth().padding(top = 12.dp))，卡内**没有**自定义 padding，
  *    行一律是 kit 原生 preference：ArrowPreference / SwitchPreference / PanelDropdown
  *    （数值项用 kit 的 TextField 行 EditText，与 preference 同一套 16dp 内边距与图标列）。
- *  · material（SukiSU SettingsMaterial.kt + ui/component/material/SegmentedList.kt）：
- *    每组一个 SegmentedGroup（组内每行独立圆角块 + 2dp 空隙），
- *    组间距 padding(start = 16, end = 16, bottom = 13dp)，行是 Segmented*Item；
- *    数值项（闲聊概率/每日上限/模型三件套）是 SegmentedValueItem：
- *    标签 + 右对齐的行内可编辑值，不带描边、不带浮动 label。
  *
  * 业务读写仍走 SettingsPrefs 与 BotStore，一行没改。
  */
@@ -194,19 +179,11 @@ fun SettingsPage(
     LaunchedEffect(biliRev) { vm.refreshBili() }
 
     Box(Modifier.fillMaxSize()) {
-        if (LocalUiMode.current == UiMode.Material) {
-            MaterialSettingsBody(
-                vm, actions, bottomInset, curMode,
-                onOpenBackup = { showBackup = true },
-                onOpenArchive = { showArchive = true },
-            )
-        } else {
-            MiuixSettingsBody(
-                vm, actions, bottomInset, curMode,
-                onOpenBackup = { showBackup = true },
-                onOpenArchive = { showArchive = true },
-            )
-        }
+        MiuixSettingsBody(
+            vm, actions, bottomInset, curMode,
+            onOpenBackup = { showBackup = true },
+            onOpenArchive = { showArchive = true },
+        )
     }
 
     BackupPanel(show = showBackup, onDismiss = { showBackup = false })
@@ -1056,38 +1033,6 @@ private fun JudgeConfigCardMiuix(vm: SettingsVm) {
     }
 }
 
-/** 子卡（material）：同一份文案与同一套收起逻辑，行换成 Segmented*Item。 */
-@Composable
-private fun JudgeConfigCardMaterial(vm: SettingsVm) {
-    SettingsGroupTitle(JUDGE_CARD_TITLE)
-    SegmentedGroup(modifier = settingsGroupPadding()) {
-        if (vm.judge == 1) {
-            item { SegmentedContentItem { JudgeCardText(JUDGE_CARD_RANDOM) } }
-        } else {
-            item {
-                SegmentedDropdownItem(
-                    title = "主动程度",
-                    summary = "没 @ 本 bot 时多主动才插话",
-                    icon = Icons.Filled.Tune,
-                    items = vm.judgeLevelLabels,
-                    selectedIndex = vm.judgeLevelIndex,
-                    onSelectedIndexChange = { vm.pickJudgeLevel(it) },
-                )
-            }
-            item {
-                SegmentedSwitchItem(
-                    title = "名字命中就当被叫",
-                    summary = "打开后正文里的人名或称呼也算叫它",
-                    icon = Icons.Filled.Person,
-                    checked = vm.nameHit,
-                    onCheckedChange = { vm.switchNameHit(it) },
-                )
-            }
-            item { SegmentedContentItem { JudgeCardText(JUDGE_CARD_NOTE) } }
-        }
-    }
-}
-
 /**
  * miuix 的一组：一张卡，卡内不加任何自定义 padding（间距由 preference 自己的 insideMargin 给）。
  *
@@ -1124,340 +1069,6 @@ private fun SettingsRowIcon(icon: ImageVector, offsetY: Dp = 0.dp) {
         modifier = Modifier.padding(end = 6.dp).offset(y = offsetY),
     )
 }
-
-// ── material 结构（SukiSU SettingsMaterial.kt + SegmentedList.kt）────────
-
-@Composable
-private fun MaterialSettingsBody(
-    vm: SettingsVm,
-    actions: SettingsActions,
-    bottomInset: Dp,
-    curMode: RunMode,
-    onOpenBackup: () -> Unit,
-    onOpenArchive: () -> Unit,
-) {
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(top = 8.dp, bottom = bottomInset),
-    ) {
-        // ① 外观：只剩「主题设置」（外观/语种两行已按需求删掉，不提供切换）
-        item(key = "look") {
-            SegmentedGroup(modifier = settingsGroupPadding()) {
-                item {
-                    SegmentedArrowItem(
-                        title = "主题设置",
-                        icon = Icons.Filled.Tune,
-                        onClick = actions.onOpenTheme,
-                    )
-                }
-            }
-        }
-
-        // ② 模型配置：入口行（当前模型名挂在 summary），点进独立的二级页
-        item(key = "llm") {
-            SegmentedGroup(modifier = settingsGroupPadding()) {
-                item {
-                    SegmentedArrowItem(
-                        title = "模型配置",
-                        summary = vm.llmSummary,
-                        icon = Icons.Filled.Key,
-                        onClick = actions.onOpenModelConfig,
-                    )
-                }
-            }
-        }
-
-        // Bot 互聊（1.0.8）：material 下是同样五行，行内是同一批弹出列表（Segmented*Item）
-        item(key = "botchat") {
-            SettingsGroupTitle("Bot 互聊")
-            SegmentedGroup(modifier = settingsGroupPadding()) {
-                item {
-                    SegmentedSwitchItem(
-                        title = "多 bot 由总模型决定谁回",
-                        summary = "一句话只让一个 bot 回，总模型挑挑选",
-                        icon = Icons.Filled.Forum,
-                        checked = vm.gate,
-                        onCheckedChange = { vm.switchGate(it) },
-                    )
-                }
-                item {
-                    SegmentedDropdownItem(
-                        title = "每个 bot 连续发言上限",
-                        summary = "连续发言到上限后停止话题",
-                        icon = Icons.Filled.Notes,
-                        items = vm.turnLabels,
-                        selectedIndex = vm.turnIndex,
-                        onSelectedIndexChange = { vm.pickTurns(it) },
-                    )
-                }
-                item {
-                    SegmentedDropdownItem(
-                        title = "到上限后静默",
-                        summary = "静默期间不接话，到点自动回来",
-                        icon = Icons.Filled.Notifications,
-                        items = vm.silenceLabels,
-                        selectedIndex = vm.silenceIndex,
-                        onSelectedIndexChange = { vm.pickSilence(it) },
-                    )
-                }
-                item {
-                    SegmentedDropdownItem(
-                        title = "真人每小时上限",
-                        summary = "真人说得比这多，bot 就只围观",
-                        icon = Icons.Filled.Person,
-                        items = vm.humanLabels,
-                        selectedIndex = vm.humanIndex,
-                        onSelectedIndexChange = { vm.pickHumanLimit(it) },
-                    )
-                }
-                item {
-                    SegmentedDropdownItem(
-                        title = "回复延迟",
-                        summary = "让 bot 更具真人感",
-                        icon = Icons.Filled.Speed,
-                        items = vm.delayLabels,
-                        selectedIndex = vm.delayIndex,
-                        onSelectedIndexChange = { i ->
-                            if (i >= 4) actions.onCustomDelay() else vm.pickDelay(i)
-                        },
-                    )
-                }
-            }
-        }
-
-        // ③ 回复节奏（顺序与 miuix 一致：回复判定 → 回复判定-模型判断配置 → 群里自动接话）
-        item(key = "reply") {
-            SettingsGroupTitle("回复节奏")
-            SegmentedGroup(modifier = settingsGroupPadding()) {
-                item {
-                    SegmentedDropdownItem(
-                        title = "回复判定",
-                        summary = "非 @ 消息是否插话",
-                        icon = Icons.Filled.Notes,
-                        items = vm.judgeOptions,
-                        selectedIndex = vm.judge,
-                        onSelectedIndexChange = { vm.pickJudge(it) },
-                    )
-                }
-                item {
-                    SegmentedValueItem(
-                        title = "闲聊概率",
-                        value = vm.chatProb,
-                        onValueChange = {
-                            vm.chatProb = it
-                            SettingsPrefs.put(vm.ctx, "chat_prob", it)
-                        },
-                        icon = Icons.Filled.Forum,
-                        enabled = vm.judge == 1,
-                        numeric = true,
-                    )
-                }
-                item {
-                    SegmentedDropdownItem(
-                        title = "每日上限",
-                        summary = "每天最多回多少条，可根据不同 bot 配置",
-                        icon = Icons.Filled.Speed,
-                        items = vm.dailyLimitItems,
-                        selectedIndex = vm.dailyLimitIndex,
-                        onSelectedIndexChange = { vm.pickDailyLimit(it) },
-                    )
-                }
-                if (vm.dailyLimitCustomShown) {
-                    item {
-                        SegmentedValueItem(
-                            title = "自定义上限（条/天）",
-                            value = if (vm.dailyLimit > 0) vm.dailyLimit.toString() else "",
-                            onValueChange = { v ->
-                                vm.putDailyLimit(v.filter { c -> c.isDigit() }.take(4).toIntOrNull() ?: 0)
-                            },
-                            icon = Icons.Filled.Notes,
-                            summary = "留空 = 无上限",
-                            numeric = true,
-                        )
-                    }
-                }
-            }
-            JudgeConfigCardMaterial(vm)
-            // 表情 / 图片库的全局节奏：与 miuix 同一批文案，行换成 Segmented*Item
-            SettingsGroupTitle(STICKER_CARD_TITLE)
-            SegmentedGroup(modifier = settingsGroupPadding()) {
-                item {
-                    SegmentedDropdownItem(
-                        title = "自己发图的频率",
-                        summary = "隔几条回一张，模型可自己判断",
-                        icon = Icons.Rounded.Image,
-                        items = vm.stickerEveryLabels,
-                        selectedIndex = vm.stickerEveryIndex,
-                        onSelectedIndexChange = { vm.pickStickerEvery(it) },
-                    )
-                }
-                item {
-                    SegmentedDropdownItem(
-                        title = "同一张图的冷却",
-                        summary = "同一张图多久内不重复发",
-                        icon = Icons.Filled.Speed,
-                        items = vm.stickerCoolLabels,
-                        selectedIndex = vm.stickerCoolIndex,
-                        onSelectedIndexChange = { i ->
-                            if (i == vm.stickerCoolCustomIndex) actions.onCustomCool() else vm.pickStickerCool(i)
-                        },
-                    )
-                }
-                item {
-                    SegmentedSwitchItem(
-                        title = VIDEO_CARD_TITLE,
-                        summary = VIDEO_CARD_SUMMARY,
-                        icon = Icons.Filled.PlayArrow,
-                        checked = vm.videoWatch,
-                        onCheckedChange = { vm.switchVideoWatch(it) },
-                    )
-                }
-                item {
-                    SegmentedArrowItem(
-                        title = "B 站登录",
-                        summary = BILI_SUMMARY,
-                        icon = Icons.Filled.Key,
-                        value = biliStateText(vm.biliLogged, vm.biliName),
-                        onClick = actions.onOpenBili,
-                    )
-                }
-            }
-            SegmentedGroup(modifier = settingsGroupPadding()) {
-                item {
-                    SegmentedSwitchItem(
-                        title = "非主人不称呼主人",
-                        summary = "对方不是主人时，「主人」换成你配的称呼",
-                        icon = Icons.Filled.Person,
-                        checked = vm.masterGuard,
-                        onCheckedChange = { vm.switchMasterGuard(it) },
-                    )
-                }
-                item {
-                    SegmentedSwitchItem(
-                        title = "群里自动接话",
-                        summary = "关着群里只有 @ 才回",
-                        icon = Icons.Filled.Forum,
-                        checked = vm.autochat,
-                        onCheckedChange = { vm.switchAutochat(it) },
-                    )
-                }
-            }
-        }
-
-        // ④ 启动
-        item(key = "boot") {
-            SegmentedGroup(modifier = settingsGroupPadding()) {
-                item {
-                    SegmentedSwitchItem(
-                        title = "开机自动启动",
-                        summary = if (vm.autoStart) "开启" else "关闭",
-                        icon = Icons.Filled.PlayArrow,
-                        checked = vm.autoStart,
-                        onCheckedChange = { vm.switchAutoStart(it) },
-                    )
-                }
-                item {
-                    SegmentedSwitchItem(
-                        title = "运行中的通知栏提醒",
-                        summary = "通知栏挂一条，点击可回 App",
-                        icon = Icons.Filled.Notifications,
-                        checked = vm.runNotif,
-                        onCheckedChange = { vm.switchRunNotif(it) },
-                    )
-                }
-                // 自动拉回只在 ADB / root 下出现（普通模式没有任何拉回手段）
-                if (curMode != RunMode.NORMAL) {
-                    item {
-                        SegmentedSwitchItem(
-                            title = "自动拉回",
-                            summary = if (vm.autoPull) "开启 · 被杀后自动拉回" else "关闭 · 被杀后不拉",
-                            icon = Icons.Filled.Refresh,
-                            checked = vm.autoPull,
-                            onCheckedChange = { vm.switchAutoPull(it) },
-                        )
-                    }
-                }
-            }
-        }
-
-        // ⑤ 二级页入口
-        item(key = "pages") {
-            SegmentedGroup(modifier = settingsGroupPadding()) {
-                item {
-                    SegmentedArrowItem(
-                        title = "人格 / 文案",
-                        summary = "换角色预设，直接改文本文件",
-                        icon = Icons.Filled.Person,
-                        onClick = actions.onOpenTexts,
-                    )
-                }
-                item {
-                    SegmentedArrowItem(
-                        title = "日志",
-                        summary = "看日志，导出成文件",
-                        icon = Icons.Filled.Notes,
-                        onClick = actions.onOpenLog,
-                    )
-                }
-                item {
-                    SegmentedArrowItem(
-                        title = "备份与恢复",
-                        summary = "导出导入配置，换机用",
-                        icon = Icons.Rounded.Backup,
-                        onClick = onOpenBackup,
-                    )
-                }
-            }
-        }
-
-        // ⑥ 关于（原来的「版本」只读行改成二级页入口）
-        item(key = "about") {
-            SegmentedGroup(modifier = settingsGroupPadding()) {
-                item {
-                    SegmentedArrowItem(
-                        title = "关于",
-                        summary = "版本和开源致谢",
-                        icon = Icons.Filled.Info,
-                        onClick = actions.onOpenAbout,
-                    )
-                }
-            }
-        }
-
-        // ⑦ 重看使用引导（只在 debug 包出现，见 OnboardStore.available）
-        if (OnboardStore.available) {
-            item(key = "onboard") {
-                SegmentedGroup(modifier = settingsGroupPadding()) {
-                    item {
-                        SegmentedArrowItem(
-                            title = "重看使用引导",
-                            summary = "可重看引导",
-                            icon = Icons.Filled.Refresh,
-                            onClick = actions.onReplayOnboarding,
-                        )
-                    }
-                }
-            }
-        }
-
-        // ⑧ 消息存档：整页最底下一行（占用 + 条数挂 summary，导出/清空在面板里）
-        item(key = "archive") {
-            SegmentedGroup(modifier = settingsGroupPadding()) {
-                item {
-                    SegmentedArrowItem(
-                        title = "消息存档",
-                        summary = vm.archiveSummary,
-                        icon = Icons.Filled.Forum,
-                        onClick = onOpenArchive,
-                    )
-                }
-            }
-        }
-    }
-}
-
-/** 组间距照 SukiSU SettingsMaterial.kt：start 16 / end 16 / bottom 13dp。 */
-private fun settingsGroupPadding(): Modifier = Modifier.segmentedGroupInsets()
 
 private fun fmtSize(bytes: Long): String = when {
     bytes <= 0L -> "0 MB"

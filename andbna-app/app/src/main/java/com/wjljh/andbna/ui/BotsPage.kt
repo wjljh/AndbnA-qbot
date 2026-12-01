@@ -1,6 +1,5 @@
 package com.wjljh.andbna.ui
 
-import android.content.Context
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -12,11 +11,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Person
-import androidx.compose.material.icons.filled.Smartphone
-import androidx.compose.material.icons.filled.Sync
-import androidx.compose.material3.Switch as M3Switch
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -37,27 +31,17 @@ import com.wjljh.andbna.local.BotHost
 import com.wjljh.andbna.local.BotService
 import com.wjljh.andbna.local.BotStore
 import com.wjljh.andbna.local.LocalBot
-import com.wjljh.andbna.local.PullBack
 import com.wjljh.andbna.ui.component.AppToast
-import com.wjljh.andbna.ui.component.PanelAnimatedNotice
 import com.wjljh.andbna.ui.component.PanelDangerSolidButton
 import com.wjljh.andbna.ui.component.PanelGroupCard
 import top.yukonga.miuix.kmp.nav.transition.navTransitionSource
 import com.wjljh.andbna.ui.component.PanelIconPillButton
-import com.wjljh.andbna.ui.component.PanelNotice
 import com.wjljh.andbna.ui.component.PanelPillRow
 import com.wjljh.andbna.ui.component.PanelPrimaryButton
 import com.wjljh.andbna.ui.component.PanelScreen
 import com.wjljh.andbna.ui.component.PanelSecondaryButton
 import com.wjljh.andbna.ui.component.PanelTokens
 import com.wjljh.andbna.ui.component.cardOutline
-import com.wjljh.andbna.ui.component.material.SegmentedArrowItem
-import com.wjljh.andbna.ui.component.material.SegmentedContentItem
-import com.wjljh.andbna.ui.component.material.SegmentedDropdownItem
-import com.wjljh.andbna.ui.component.material.SegmentedGroup
-import com.wjljh.andbna.ui.component.material.SegmentedRowItem
-import com.wjljh.andbna.ui.component.material.SegmentedSwitchItem
-import com.wjljh.andbna.ui.component.material.segmentedGroupInsets
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -78,11 +62,8 @@ import top.yukonga.miuix.kmp.utils.PressFeedbackType
 /**
  * Bot 管理（第 3 页）。
  *
- * miuix：卡片语言照 SukiSU ModuleMiuix.kt:783-1075（每 bot 一张 16dp 圆角卡、标题 17sp(550)、
+ * 卡片语言照 SukiSU ModuleMiuix.kt:783-1075（每 bot 一张 16dp 圆角卡、标题 17sp(550)、
  * 右上角 Switch、0.5dp 细线、底部 35dp 胶囊动作行，按压 Tilt 无水波）。
- * material：换成 SegmentedGroup —— 每 bot 一组，组内四行各自独立成块（2dp 空隙、不画线）：
- * 行1 bot 名 + 行尾 material3 Switch、行2 人格下拉、行3 继承开关、行4 动作胶囊，
- * 组间距 start/end 16 / bottom 13dp。
  *
  * 业务逻辑（BotStore / BotHost / BotService）一行没改。
  */
@@ -109,7 +90,6 @@ fun BotsPage(
     val runtime by remember { derivedStateOf { parseRuntime(snapshotRaw.value) } }
     // 两步确认：同一时刻只允许一张卡处于待确认态（点别的卡的「删除」会切过去）
     var confirmingId by remember { mutableStateOf("") }
-    val material = LocalUiMode.current == UiMode.Material
 
     // snapshot() 是跨 Chaquopy 调用：在 Default 线程取原文，内容真变了才写 state
     suspend fun pullSnapshot() {
@@ -153,46 +133,30 @@ fun BotsPage(
                 }
             } else if (bots.isEmpty()) {
                 item(key = "empty") {
-                    if (material) {
-                        SegmentedGroup(
-                            modifier = Modifier.segmentedGroupInsets()
-                                .navTransitionSource(route = Route.BotAdd),
-                        ) {
-                            item {
-                                SegmentedArrowItem(
-                                    title = "还没有 bot",
-                                    summary = "填 AppID 和 AppSecret 就能加",
-                                    icon = Icons.Filled.Person,
-                                    onClick = { onOpenBotAdd() },
-                                )
-                            }
-                        }
-                    } else {
-                        PanelGroupCard(modifier = Modifier.navTransitionSource(route = Route.BotAdd)) {
-                            Text(
-                                text = "还没有 bot",
-                                fontSize = PanelTokens.EntityTitleSize,
-                                fontWeight = FontWeight(550),
-                                color = PanelColors.onSurface,
+                    PanelGroupCard(modifier = Modifier.navTransitionSource(route = Route.BotAdd)) {
+                        Text(
+                            text = "还没有 bot",
+                            fontSize = PanelTokens.EntityTitleSize,
+                            fontWeight = FontWeight(550),
+                            color = PanelColors.onSurface,
+                        )
+                        Text(
+                            text = "填 AppID 和 AppSecret 就能加",
+                            fontSize = PanelTokens.EntitySubtitleSize,
+                            color = PanelColors.onSurfaceVariantSummary,
+                            modifier = Modifier.padding(top = PanelTokens.InfoValueGap),
+                        )
+                        HorizontalDivider(
+                            modifier = Modifier.padding(vertical = PanelTokens.ButtonGap),
+                            thickness = PanelTokens.Divider,
+                            color = PanelColors.dividerLine,
+                        )
+                        PanelPillRow {
+                            PanelPrimaryButton(
+                                text = "添加一个",
+                                onClick = { onOpenBotAdd() },
+                                modifier = Modifier.weight(1f),
                             )
-                            Text(
-                                text = "填 AppID 和 AppSecret 就能加",
-                                fontSize = PanelTokens.EntitySubtitleSize,
-                                color = PanelColors.onSurfaceVariantSummary,
-                                modifier = Modifier.padding(top = PanelTokens.InfoValueGap),
-                            )
-                            HorizontalDivider(
-                                modifier = Modifier.padding(vertical = PanelTokens.ButtonGap),
-                                thickness = PanelTokens.Divider,
-                                color = PanelColors.dividerLine,
-                            )
-                            PanelPillRow {
-                                PanelPrimaryButton(
-                                    text = "添加一个",
-                                    onClick = { onOpenBotAdd() },
-                                    modifier = Modifier.weight(1f),
-                                )
-                            }
                         }
                     }
                 }
@@ -235,101 +199,50 @@ fun BotsPage(
 
                     // Expansion 的源锚点：卡片自己报 bounds，点击后二级页从这张卡展开
                     val source = Modifier.navTransitionSource(route = Route.BotEdit(b.appid))
-                    if (material) {
-                        BotSegmentedGroup(
-                            modifier = source,
-                            bot = b,
-                            status = runtime[b.appid].orEmpty(),
-                            onToggle = onToggle,
-                            onEdit = onEdit,
-                            confirming = confirmingId == b.appid,
-                            onDelete = onDelete,
-                            onCancelDelete = onCancelDelete,
-                            onConfirmDelete = onConfirmDelete,
-                        )
-                    } else {
-                        BotCard(
-                            modifier = source,
-                            bot = b,
-                            status = runtime[b.appid].orEmpty(),
-                            onToggle = onToggle,
-                            onEdit = onEdit,
-                            confirming = confirmingId == b.appid,
-                            onDelete = onDelete,
-                            onCancelDelete = onCancelDelete,
-                            onConfirmDelete = onConfirmDelete,
-                        )
-                    }
+                    BotCard(
+                        modifier = source,
+                        bot = b,
+                        status = runtime[b.appid].orEmpty(),
+                        onToggle = onToggle,
+                        onEdit = onEdit,
+                        confirming = confirmingId == b.appid,
+                        onDelete = onDelete,
+                        onCancelDelete = onCancelDelete,
+                        onConfirmDelete = onConfirmDelete,
+                    )
                 }
             }
 
             if (bots.isNotEmpty()) {
                 item(key = "bulk") {
-                    if (material) {
-                        SegmentedGroup(modifier = Modifier.segmentedGroupInsets()) {
-                            item {
-                                SegmentedContentItem {
-                                    PanelPillRow {
-                                        PanelSecondaryButton(
-                                            text = "启动全部",
-                                            modifier = Modifier.weight(1f),
-                                            onClick = {
-                                                // 用户想跑：清「停止全部」的停顿标记，自动拉回重新上岗
-                                                BotService.clearUserStopped(ctx)
-                                                scope.launch {
-                                                    AppToast.show(
-                                                        withContext(Dispatchers.Default) { BotHost.startAll(ctx) }
-                                                            .ifBlank { "没有启用的 bot" }
-                                                    )
-                                                    pullSnapshot()
-                                                }
-                                            },
+                    PanelGroupCard {
+                        PanelPillRow {
+                            PanelSecondaryButton(
+                                text = "启动全部",
+                                modifier = Modifier.weight(1f),
+                                onClick = {
+                                    // 用户想跑：清「停止全部」的停顿标记，自动拉回重新上岗
+                                    BotService.clearUserStopped(ctx)
+                                    scope.launch {
+                                        AppToast.show(
+                                            withContext(Dispatchers.Default) { BotHost.startAll(ctx) }
+                                                .ifBlank { "没有启用的 bot" }
                                         )
-                                        PanelSecondaryButton(
-                                            text = "停止全部",
-                                            modifier = Modifier.weight(1f),
-                                            onClick = {
-                                                // 先写停顿标记再停服务，看门狗不会把刚停掉的 App 又拉起来
-                                                BotService.stopByUser(ctx)
-                                                BotHost.stopAll()
-                                                scope.launch { pullSnapshot() }
-                                                AppToast.show("已停止")
-                                            },
-                                        )
+                                        pullSnapshot()
                                     }
-                                }
-                            }
-                        }
-                    } else {
-                        PanelGroupCard {
-                            PanelPillRow {
-                                PanelSecondaryButton(
-                                    text = "启动全部",
-                                    modifier = Modifier.weight(1f),
-                                    onClick = {
-                                        // 用户想跑：清「停止全部」的停顿标记，自动拉回重新上岗
-                                        BotService.clearUserStopped(ctx)
-                                        scope.launch {
-                                            AppToast.show(
-                                                withContext(Dispatchers.Default) { BotHost.startAll(ctx) }
-                                                    .ifBlank { "没有启用的 bot" }
-                                            )
-                                            pullSnapshot()
-                                        }
-                                    },
-                                )
-                                PanelSecondaryButton(
-                                    text = "停止全部",
-                                    modifier = Modifier.weight(1f),
-                                    onClick = {
-                                        // 先写停顿标记再停服务，看门狗不会把刚停掉的 App 又拉起来
-                                        BotService.stopByUser(ctx)
-                                        BotHost.stopAll()
-                                        scope.launch { pullSnapshot() }
-                                        AppToast.show("已停止")
-                                    },
-                                )
-                            }
+                                },
+                            )
+                            PanelSecondaryButton(
+                                text = "停止全部",
+                                modifier = Modifier.weight(1f),
+                                onClick = {
+                                    // 先写停顿标记再停服务，看门狗不会把刚停掉的 App 又拉起来
+                                    BotService.stopByUser(ctx)
+                                    BotHost.stopAll()
+                                    scope.launch { pullSnapshot() }
+                                    AppToast.show("已停止")
+                                },
+                            )
                         }
                     }
                 }
@@ -366,49 +279,6 @@ fun BotsPage(
 
 
     // 删除走卡上两步确认（删除 → 撤销 | 确认），不再弹确认对话框
-}
-
-/**
- * material 下单个 bot 的一组（SukiSU 的 SegmentedListItem 结构）：
- * 标题行（行尾 material3 Switch）+ 动作行；组内每行由 SegmentedGroup 各自套一个圆角 Surface。
- * 人格 / 继承模型这类配置只在编辑页收，卡上不再展开 —— 整卡不可点。
- */
-@Composable
-private fun BotSegmentedGroup(
-    modifier: Modifier = Modifier,
-    bot: LocalBot,
-    status: String,
-    onToggle: (Boolean) -> Unit,
-    onEdit: () -> Unit,
-    confirming: Boolean,
-    onDelete: () -> Unit,
-    onCancelDelete: () -> Unit,
-    onConfirmDelete: () -> Unit,
-) {
-    val subtitle = botSubtitle(bot, status)
-    SegmentedGroup(modifier = modifier.segmentedGroupInsets()) {
-        item {
-            SegmentedRowItem(
-                title = bot.title,
-                subtitle = subtitle,
-                icon = Icons.Filled.Smartphone,
-                trailing = {
-                    M3Switch(checked = bot.enabled, onCheckedChange = onToggle)
-                },
-            )
-        }
-        item {
-            SegmentedContentItem {
-                BotActionRow(
-                    confirming = confirming,
-                    onEdit = onEdit,
-                    onDelete = onDelete,
-                    onCancelDelete = onCancelDelete,
-                    onConfirmDelete = onConfirmDelete,
-                )
-            }
-        }
-    }
 }
 
 /**

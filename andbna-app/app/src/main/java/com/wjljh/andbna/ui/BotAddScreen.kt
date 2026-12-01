@@ -4,18 +4,10 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Scaffold as M3Scaffold
-import androidx.compose.material3.Text as M3Text
-import androidx.compose.material3.TopAppBar as M3TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -25,9 +17,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.wjljh.andbna.local.BotHost
 import com.wjljh.andbna.local.BotStore
 import com.wjljh.andbna.local.BotStore.llmApi
@@ -69,7 +59,6 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
  *
  * 之前「+」弹的是 OverlayDialog（AppID / 名字 / AppSecret 三个裸输入框），现在改成这一页。
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun BotAddScreen(metrics: Metrics, onBack: () -> Unit, onCreated: (String) -> Unit = {}) {
     val ctx = LocalContext.current
@@ -253,46 +242,25 @@ fun BotAddScreen(metrics: Metrics, onBack: () -> Unit, onCreated: (String) -> Un
         }
     }
 
-    if (LocalUiMode.current == UiMode.Material) {
-        M3Scaffold(
-            containerColor = MaterialTheme.colorScheme.background,
-            topBar = {
-                M3TopAppBar(
-                    title = { M3Text(text = title, style = MaterialTheme.typography.titleLarge) },
-                    navigationIcon = {
-                        IconButton(onClick = onBack) {
-                            androidx.compose.material3.Icon(
-                                Icons.AutoMirrored.Filled.ArrowBack,
-                                contentDescription = "返回",
-                            )
-                        }
-                    },
-                )
-            },
-        ) { pad ->
-            Box(Modifier.fillMaxSize().padding(pad)) { body() }
-        }
-    } else {
-        Scaffold(
-            containerColor = MiuixTheme.colorScheme.surface,
-            topBar = {
-                TopAppBar(
-                    title = title,
-                    largeTitle = title,
-                    subtitle = "AppID 跟已有的 bot 一样，就是改那个",
-                    navigationIcon = {
-                        IconButton(onClick = onBack) {
-                            Icon(
-                                imageVector = MiuixIcons.Back,
-                                contentDescription = "返回",
-                                tint = MiuixTheme.colorScheme.onBackground,
-                            )
-                        }
-                    },
-                )
-            },
-        ) { pad ->
-            Box(Modifier.fillMaxSize().padding(pad)) { body() }
-        }
+    Scaffold(
+        containerColor = MiuixTheme.colorScheme.surface,
+        topBar = {
+            TopAppBar(
+                title = title,
+                largeTitle = title,
+                subtitle = "AppID 跟已有的 bot 一样，就是改那个",
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(
+                            imageVector = MiuixIcons.Back,
+                            contentDescription = "返回",
+                            tint = MiuixTheme.colorScheme.onBackground,
+                        )
+                    }
+                },
+            )
+        },
+    ) { pad ->
+        Box(Modifier.fillMaxSize().padding(pad)) { body() }
     }
 }

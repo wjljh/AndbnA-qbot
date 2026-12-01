@@ -4,28 +4,17 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Scaffold as M3Scaffold
-import androidx.compose.material3.Text as M3Text
-import androidx.compose.material3.TopAppBar as M3TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -33,21 +22,15 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.wjljh.andbna.ModelCatalog
 import com.wjljh.andbna.local.BotHost
 import com.wjljh.andbna.local.GroupAdmin
 import com.wjljh.andbna.local.BotRestarts
@@ -77,15 +60,12 @@ import com.wjljh.andbna.ui.component.rememberPersonaImporter
 import com.wjljh.andbna.ui.component.PanelArrowRow
 import com.wjljh.andbna.ui.component.PanelGroupCard
 import com.wjljh.andbna.ui.component.PanelIconPillButton
-import com.wjljh.andbna.ui.component.PanelIcons
 import com.wjljh.andbna.ui.component.PanelListRow
 import com.wjljh.andbna.ui.component.PanelMetrics
 import com.wjljh.andbna.ui.component.PanelPillRow
 import com.wjljh.andbna.ui.component.PanelPrimaryButton
 import com.wjljh.andbna.ui.component.PanelSecondaryButton
-import com.wjljh.andbna.ui.component.SecretEyeButton
 import com.wjljh.andbna.ui.component.PanelTokens
-import com.wjljh.andbna.ui.component.modeClickable
 import com.wjljh.andbna.ui.util.PredictiveBackGate
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -98,7 +78,6 @@ import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.Switch
 import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.basic.TextField
 import top.yukonga.miuix.kmp.basic.TopAppBar
 import top.yukonga.miuix.kmp.layout.DialogMotion
@@ -143,7 +122,6 @@ private sealed interface BotSub : NavKey {
  * 输入框一律用 kit 的 miuix [TextField]（自带圆角底 + 边框 + 聚焦高亮），
  * 框上方再给一条 13sp 标签，占位符走 label 参数 —— 一眼能看出哪里能输入。
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
     val ctx = LocalContext.current
@@ -909,47 +887,26 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
     ) {
         // 本页：根 entry，自己不带侧滑（与 App 层 Route.Main 同规矩）
         entry<BotSub.Edit>(swipeDismiss = NavSwipeDirection.None) {
-            if (LocalUiMode.current == UiMode.Material) {
-                M3Scaffold(
-                    containerColor = MaterialTheme.colorScheme.background,
-                    topBar = {
-                        M3TopAppBar(
-                            title = { M3Text(text = title, style = MaterialTheme.typography.titleLarge) },
-                            navigationIcon = {
-                                IconButton(onClick = onBack) {
-                                    androidx.compose.material3.Icon(
-                                        Icons.AutoMirrored.Filled.ArrowBack,
-                                        contentDescription = "返回",
-                                    )
-                                }
-                            },
-                        )
-                    },
-                ) { pad ->
-                    Box(Modifier.fillMaxSize().padding(pad)) { body() }
-                }
-            } else {
-                Scaffold(
-                    containerColor = MiuixTheme.colorScheme.surface,
-                    topBar = {
-                        TopAppBar(
-                            title = title,
-                            largeTitle = title,
-                            subtitle = "AppID " + appid,
-                            navigationIcon = {
-                                IconButton(onClick = onBack) {
-                                    Icon(
-                                        imageVector = MiuixIcons.Back,
-                                        contentDescription = "返回",
-                                        tint = MiuixTheme.colorScheme.onBackground,
-                                    )
-                                }
-                            },
-                        )
-                    },
-                ) { pad ->
-                    Box(Modifier.fillMaxSize().padding(pad)) { body() }
-                }
+            Scaffold(
+                containerColor = MiuixTheme.colorScheme.surface,
+                topBar = {
+                    TopAppBar(
+                        title = title,
+                        largeTitle = title,
+                        subtitle = "AppID " + appid,
+                        navigationIcon = {
+                            IconButton(onClick = onBack) {
+                                Icon(
+                                    imageVector = MiuixIcons.Back,
+                                    contentDescription = "返回",
+                                    tint = MiuixTheme.colorScheme.onBackground,
+                                )
+                            }
+                        },
+                    )
+                },
+            ) { pad ->
+                Box(Modifier.fillMaxSize().padding(pad)) { body() }
             }
         }
 

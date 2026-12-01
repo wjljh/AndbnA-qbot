@@ -3,7 +3,6 @@ package com.wjljh.andbna.ui.screen.settings
 import androidx.compose.runtime.Immutable
 import com.materialkolor.PaletteStyle
 import com.materialkolor.dynamiccolor.ColorSpec
-import com.wjljh.andbna.ui.UiMode
 
 /**
  * 照搬 kit ui/screen/settings/SettingsUiState.kt，只留主题页读得到的字段。
@@ -12,7 +11,6 @@ import com.wjljh.andbna.ui.UiMode
  */
 @Immutable
 data class SettingsUiState(
-    val uiMode: String = UiMode.DEFAULT_VALUE,
     val themeMode: Int = 0,
     val miuixMonet: Boolean = false,
     val keyColor: Int = 0,

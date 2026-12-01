@@ -1,7 +1,6 @@
 package com.wjljh.andbna.data
 
 interface SettingsRepository {
-    var uiMode: String
     var checkUpdate: Boolean
     var themeMode: Int
     var miuixMonet: Boolean

@@ -4,17 +4,12 @@ import android.content.Context
 import androidx.core.content.edit
 import com.materialkolor.PaletteStyle
 import com.materialkolor.dynamiccolor.ColorSpec
-import com.wjljh.andbna.ui.UiMode
 
 class SettingsRepositoryImpl : SettingsRepository {
 
     private val prefs by lazy {
         appContext.getSharedPreferences("settings", Context.MODE_PRIVATE)
     }
-
-    override var uiMode: String
-        get() = prefs.getString("ui_mode", UiMode.DEFAULT_VALUE) ?: UiMode.DEFAULT_VALUE
-        set(value) = prefs.edit { putString("ui_mode", value) }
 
     override var checkUpdate: Boolean
         get() = prefs.getBoolean("check_update", true)

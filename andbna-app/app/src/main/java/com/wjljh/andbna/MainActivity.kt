@@ -11,7 +11,6 @@ import com.wjljh.andbna.local.PullBack
 import com.wjljh.andbna.local.UpdateInstaller
 import com.wjljh.andbna.ui.AndbnATheme
 import com.wjljh.andbna.ui.PanelApp
-import com.wjljh.andbna.ui.UiModeStore
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -21,7 +20,6 @@ class MainActivity : ComponentActivity() {
         // （poke = supervise + 马上 tick；重启后不用等 20s 的第一个周期）
         PullBack.poke(this)
         // 界面模式（miuix / material）的持久化初值：设置页切换后写回，冷启动在这里读
-        UiModeStore.init(this)
         // 主题页（kit 的 ColorPaletteScreen）落盘在 "settings" 里：这里灌 Context 并挂变更监听，
         // 主题页一改值根层就重组，不用重启
         initAppContext(this)

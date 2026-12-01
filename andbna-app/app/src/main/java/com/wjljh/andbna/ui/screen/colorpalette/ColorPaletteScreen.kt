@@ -8,8 +8,6 @@ import androidx.lifecycle.compose.dropUnlessResumed
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.materialkolor.PaletteStyle
 import com.materialkolor.dynamiccolor.ColorSpec
-import com.wjljh.andbna.ui.LocalUiMode
-import com.wjljh.andbna.ui.UiMode
 import com.wjljh.andbna.ui.theme.ColorMode
 import com.wjljh.andbna.ui.viewmodel.SettingsViewModel
 
@@ -51,10 +49,7 @@ fun ColorPaletteScreen() {
         onSetPageScale = viewModel::setPageScale,
     )
 
-    when (LocalUiMode.current) {
-        // Material 版（kit 的 ColorPaletteScreenMaterial.kt）按用户要求暂不搬：material 分支落到同一支
-        UiMode.Miuix, UiMode.Material -> ColorPaletteScreenMiuix(state, actions)
-    }
+    ColorPaletteScreenMiuix(state, actions)
 }
 
 /**

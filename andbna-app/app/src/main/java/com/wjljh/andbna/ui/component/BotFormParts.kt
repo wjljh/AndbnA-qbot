@@ -11,9 +11,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Text as M3Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -33,9 +30,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.wjljh.andbna.ModelCatalog
 import com.wjljh.andbna.local.PersonaAssets
-import com.wjljh.andbna.ui.LocalUiMode
 import com.wjljh.andbna.ui.PanelColors
-import com.wjljh.andbna.ui.UiMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -86,7 +81,6 @@ fun BotFormSection(title: String, content: @Composable ColumnScope.() -> Unit) {
  * [secret] 打开时：KeyboardType.Password（输入法走系统安全键盘，不进联想 / 词库）、
  * 默认掩码、行尾一颗眼睛按钮（[SecretEyeButton]）才明文看一眼。
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun BotFormField(
     label: String,
@@ -123,18 +117,6 @@ fun BotFormField(
         )
         if (ellipsis) {
             PanelEllipsisField(value = value, onValueChange = onValueChange, hint = hint, secret = secret)
-        } else if (LocalUiMode.current == UiMode.Material) {
-            OutlinedTextField(
-                value = value,
-                onValueChange = onValueChange,
-                label = { M3Text(hint) },
-                singleLine = singleLine,
-                minLines = minLines,
-                keyboardOptions = keyboard,
-                visualTransformation = mask,
-                trailingIcon = eye,
-                modifier = Modifier.fillMaxWidth(),
-            )
         } else {
             TextField(
                 value = value,

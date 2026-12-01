@@ -29,9 +29,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -50,13 +48,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import com.wjljh.andbna.ui.LocalUiMode
 import com.wjljh.andbna.ui.PanelColors
-import com.wjljh.andbna.ui.UiMode
-import androidx.compose.material3.Card as MaterialCard
-import androidx.compose.material3.Checkbox as MaterialCheckbox
-import androidx.compose.material3.Icon as MaterialIcon
-import androidx.compose.material3.IconButton as MaterialIconButton
 import top.yukonga.miuix.kmp.basic.Card as MiuixCard
 import top.yukonga.miuix.kmp.basic.Checkbox
 import top.yukonga.miuix.kmp.basic.Icon
@@ -69,25 +61,23 @@ import top.yukonga.miuix.kmp.utils.pressable
 /**
  * 四个页面共用的骨架组件 —— **UI 抽象层**。
  *
- * 页面只写一份：每个组件内部按 [LocalUiMode] 二选一挑「外壳」，
- * 而排版（图标尺寸、字号、间距、分隔线位置）只有一份代码。
+ * 页面只写一份：外壳一律走 kit 的 miuix 组件，排版（图标尺寸、字号、间距、分隔线位置）只有一份代码。
  *
- *  · [PanelGroupCard]  —— miuix Card（Tilt 按压）/ material3 Card（surfaceContainer + ripple）
+ *  · [PanelGroupCard]  —— miuix Card（按下只压 indication，不加 Tilt）
  *  · [PanelInfoRow]    —— 结构照 SukiSU HomeMiuix.kt:480-516 InfoText（图标 24dp + 17sp 标题 / 14sp 值）
  *  · [PanelEntityRow]  —— SuperUserMiuix.kt:550-624 GroupItem（40dp 圆角 12dp 图标 + 17sp(550) 标题）
  *  · [PanelPillRow]    —— 胶囊动作行（35dp / 40dp 圆角 / 间隔 8dp）
  *
- * 颜色一律走 [PanelColors]（模式无关的语义名），所以页面里不会出现 UiMode 分支。
+ * 颜色一律走 [PanelColors]（语义名），页面里不出现具体色值。
  */
 
 /**
  * 组卡：没有卡标题，内容自己排版。
  *
- * miuix：kit 的 Card，insideMargin 0 + 内 padding 16dp，可点时按 kit 默认来：
- *        按下压一层主题给的 MiuixIndication（无水波、不歪）。
- * material：material3 Card，surfaceContainer 底、圆角 16dp、默认 ripple。
+ * kit 的 Card，insideMargin 0 + 内 padding 16dp，可点时按 kit 默认来：
+ * 按下压一层主题给的 MiuixIndication（无水波、不歪）。
  *
- * 传了 [onClick] 这张卡就带按压反馈（kit/material 各自的原生那一种）。
+ * 传了 [onClick] 这张卡就带按压反馈（kit 的原生那一种）。
  * 唯一例外是主页 hero 卡：那里显式用 Tilt（PressFeedbackType.Tilt），是用户定过的。
  */
 @Composable
@@ -100,45 +90,16 @@ fun PanelGroupCard(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     if (title != null) PanelSectionTitle(title)
-    if (LocalUiMode.current == UiMode.Material) {
-        val shape = RoundedCornerShape(PanelTokens.CardRadius)
-        val colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainer,
-        )
-        val elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
-        if (onClick != null) {
-            // 可点卡：material3 的 clickable Card（自带 ripple），不用 enabled=false 那种降透明度写法
-            MaterialCard(
-                modifier = modifier.fillMaxWidth().cardOutline(PanelTokens.CardRadius),
-                onClick = onClick,
-                shape = shape,
-                colors = colors,
-                elevation = elevation,
-            ) {
-                Column(modifier = Modifier.padding(PanelTokens.CardInside), content = content)
-            }
-        } else {
-            MaterialCard(
-                modifier = modifier.fillMaxWidth().cardOutline(PanelTokens.CardRadius),
-                shape = shape,
-                colors = colors,
-                elevation = elevation,
-            ) {
-                Column(modifier = Modifier.padding(PanelTokens.CardInside), content = content)
-            }
-        }
-    } else {
-        MiuixCard(
-            modifier = modifier.fillMaxWidth().cardOutline(PanelTokens.CardRadius),
-            cornerRadius = PanelTokens.CardRadius,
-            insideMargin = PaddingValues(0.dp),
-            // 与 kit 0.9.5 的 Card 默认一致：按下只压一层 indication，不加 Tilt（Tilt 留给 hero 卡）
-            pressFeedbackType = PressFeedbackType.None,
-            showIndication = onClick != null,
-            onClick = onClick,
-        ) {
-            Column(modifier = Modifier.padding(PanelTokens.CardInside), content = content)
-        }
+    MiuixCard(
+        modifier = modifier.fillMaxWidth().cardOutline(PanelTokens.CardRadius),
+        cornerRadius = PanelTokens.CardRadius,
+        insideMargin = PaddingValues(0.dp),
+        // 与 kit 0.9.5 的 Card 默认一致：按下只压一层 indication，不加 Tilt（Tilt 留给 hero 卡）
+        pressFeedbackType = PressFeedbackType.None,
+        showIndication = onClick != null,
+        onClick = onClick,
+    ) {
+        Column(modifier = Modifier.padding(PanelTokens.CardInside), content = content)
     }
 }
 
@@ -278,21 +239,16 @@ fun PanelEntityRow(
 }
 
 /**
- * 多选用的选择圈（列表行左上的那个）：miuix 外壳用 kit 的 [Checkbox]，
- * material 外壳用 material3 的 Checkbox —— 两边都是现成组件，不自绘。
+ * 多选用的选择圈（列表行左上的那个）：用 kit 的 [Checkbox]，不自绘。
  * 行本身负责点击，所以这里 onCheckedChange = null（否则一次点击吃两次）。
  */
 @Composable
 fun PanelCheckCircle(checked: Boolean, modifier: Modifier = Modifier) {
-    if (LocalUiMode.current == UiMode.Material) {
-        MaterialCheckbox(checked = checked, onCheckedChange = null, modifier = modifier)
-    } else {
-        Checkbox(
-            state = if (checked) ToggleableState.On else ToggleableState.Off,
-            onClick = null,
-            modifier = modifier,
-        )
-    }
+    Checkbox(
+        state = if (checked) ToggleableState.On else ToggleableState.Off,
+        onClick = null,
+        modifier = modifier,
+    )
 }
 
 /**
@@ -500,7 +456,7 @@ fun Modifier.tiltClickable(
  * （照 SukiSU 顶栏右上角那两个 action 按钮）。所以这里不再套 [PanelGroupCard]：
  * 它就是一条 action 行，自己带 PageHorizontal 横向内边距与其他卡片对齐。
  *
- * 删除图标走 kit 的 [IconButton] + [MiuixIcons.Delete]（material 外壳用 material3 的同名组件），
+ * 删除图标走 kit 的 [IconButton] + [MiuixIcons.Delete]，
  * 不自绘；原来那行「全选 / 取消 / 删除所选」按这个布局重排，取消与删除各只出现一次。
  */
 @Composable
@@ -532,14 +488,8 @@ fun PanelSelectBar(
             maxLines = 1,
         )
         PanelTertiaryButton(text = "全选", onClick = onSelectAll)
-        if (LocalUiMode.current == UiMode.Material) {
-            MaterialIconButton(onClick = { if (count > 0) onDelete() }) {
-                MaterialIcon(PanelIcons.Delete, contentDescription = "删除所选")
-            }
-        } else {
-            IconButton(onClick = { if (count > 0) onDelete() }) {
-                Icon(imageVector = PanelIcons.Delete, contentDescription = "删除所选")
-            }
+        IconButton(onClick = { if (count > 0) onDelete() }) {
+            Icon(imageVector = PanelIcons.Delete, contentDescription = "删除所选")
         }
     }
 }

@@ -40,11 +40,9 @@ class SettingsViewModel(
             val pageScale = repo.pageScale
             val colorStyle = repo.colorStyle
             val colorSpec = repo.colorSpec
-            val uiMode = repo.uiMode
 
             _uiState.update {
                 it.copy(
-                    uiMode = uiMode,
                     themeMode = themeMode,
                     miuixMonet = miuixMonet,
                     keyColor = keyColor,
@@ -61,12 +59,8 @@ class SettingsViewModel(
     }
 
     fun setThemeMode(mode: Int) {
-        val currentUiMode = repo.uiMode
-        val effectiveMode = if (currentUiMode == "miuix" && _uiState.value.miuixMonet) {
-            mode + 3
-        } else {
-            mode
-        }
+        // 「莫奈取色」开着时，档位落盘要带上 monet 偏移（与 ThemeController.getAppSettings 同一口径）
+        val effectiveMode = if (_uiState.value.miuixMonet) mode + 3 else mode
         repo.themeMode = effectiveMode
         _uiState.update { it.copy(themeMode = effectiveMode) }
     }

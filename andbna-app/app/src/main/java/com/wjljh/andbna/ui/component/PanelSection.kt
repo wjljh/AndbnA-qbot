@@ -2,7 +2,6 @@ package com.wjljh.andbna.ui.component
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,16 +20,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material3.Button as M3Button
-import androidx.compose.material3.ButtonDefaults as M3ButtonDefaults
-import androidx.compose.material3.CardColors as M3CardColors
-import androidx.compose.material3.CardDefaults as M3CardDefaults
-import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.Icon as M3Icon
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Text as M3Text
-import androidx.compose.material3.TextButton as M3TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -43,7 +32,6 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -55,9 +43,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.wjljh.andbna.ui.LocalUiMode
 import com.wjljh.andbna.ui.PanelColors
-import com.wjljh.andbna.ui.UiMode
 import top.yukonga.miuix.kmp.basic.Button
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Card
@@ -71,7 +57,7 @@ import top.yukonga.miuix.kmp.utils.PressFeedbackType
 
 /**
  * 记忆页 / 设置页共用的卡片、行与按钮 —— 同样是 **UI 抽象层**：
- * 排版只有一份，外壳与色板按 [LocalUiMode] 在组件内部二选一。
+ * 排版只有一份，外壳与色板一律走 miuix（[PanelColors] 是唯一的语义色出口）。
  *
  * 颜色一律走 [PanelColors]；尺寸与字号一律走 [PanelMetrics] / [PanelTokens]。
  */
@@ -127,24 +113,11 @@ fun PanelSectionCard(
             content = content,
         )
     }
-    if (LocalUiMode.current == UiMode.Material) {
-        androidx.compose.material3.Card(
-            modifier = modifier.fillMaxWidth().cardOutline(PanelTokens.CardRadius),
-            shape = RoundedCornerShape(PanelTokens.CardRadius),
-            colors = M3CardDefaults.cardColors(
-                containerColor = MaterialTheme.colorScheme.surfaceContainer,
-            ),
-            elevation = M3CardDefaults.cardElevation(defaultElevation = 0.dp),
-        ) {
-            Column(modifier = Modifier.padding(PanelTokens.CardInside)) { body() }
-        }
-    } else {
-        Card(
-            modifier = modifier.fillMaxWidth().cardOutline(PanelTokens.CardRadius),
-            cornerRadius = PanelTokens.CardRadius,
-            insideMargin = PanelTokens.CardInside,
-        ) { body() }
-    }
+    Card(
+        modifier = modifier.fillMaxWidth().cardOutline(PanelTokens.CardRadius),
+        cornerRadius = PanelTokens.CardRadius,
+        insideMargin = PanelTokens.CardInside,
+    ) { body() }
 }
 
 /** 读数行：左主文本 17sp、右值 14sp 右对齐，行高 ≥56dp。 */
@@ -285,8 +258,7 @@ fun PanelArrowRow(
 /**
  * 主操作（第一档）：软胶囊，高 35dp、圆角 40dp、文字 15sp Medium。
  *
- * miuix：secondaryContainer 底 + onSurface 90% 文字（SukiSU 的软胶囊，不是高饱和主色）；
- * material：FilledTonalButton（同一个 secondaryContainer 语义）。
+ * secondaryContainer 底 + onSurface 90% 文字（SukiSU 的软胶囊，不是高饱和主色）。
  * 只有危险操作才用 error 系。
  */
 @Composable
@@ -297,47 +269,21 @@ fun PanelPrimaryButton(
     danger: Boolean = false,
     onClick: () -> Unit,
 ) {
-    if (LocalUiMode.current == UiMode.Material) {
-        if (danger) {
-            M3Button(
-                onClick = onClick,
-                modifier = modifier,
-                enabled = enabled,
-                shape = RoundedCornerShape(PanelTokens.ButtonCornerRadius),
-                colors = M3ButtonDefaults.buttonColors(
-                    containerColor = MaterialTheme.colorScheme.errorContainer,
-                    contentColor = MaterialTheme.colorScheme.onErrorContainer,
-                ),
-            ) {
-                M3ButtonLabel(text)
-            }
-        } else {
-            FilledTonalButton(
-                onClick = onClick,
-                modifier = modifier,
-                enabled = enabled,
-                shape = RoundedCornerShape(PanelTokens.ButtonCornerRadius),
-            ) {
-                M3ButtonLabel(text)
-            }
-        }
-    } else {
-        Button(
-            onClick = onClick,
-            modifier = modifier,
-            enabled = enabled,
-            cornerRadius = PanelTokens.ButtonCornerRadius,
-            minHeight = PanelTokens.ButtonHeight,
-            // kit 默认 insideMargin 的上下留白会把 35dp 撑到 45dp，这里自己钉住真实高度
-            insideMargin = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
-            colors = ButtonDefaults.buttonColors(
-                color = if (danger) PanelColors.errorContainer else PanelColors.secondaryContainer,
-                contentColor = if (danger) PanelColors.onErrorContainer
-                else PanelColors.onSurface.copy(alpha = PanelTokens.ButtonContentAlpha),
-            ),
-        ) {
-            PanelButtonText(text)
-        }
+    Button(
+        onClick = onClick,
+        modifier = modifier,
+        enabled = enabled,
+        cornerRadius = PanelTokens.ButtonCornerRadius,
+        minHeight = PanelTokens.ButtonHeight,
+        // kit 默认 insideMargin 的上下留白会把 35dp 撑到 45dp，这里自己钉住真实高度
+        insideMargin = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
+        colors = ButtonDefaults.buttonColors(
+            color = if (danger) PanelColors.errorContainer else PanelColors.secondaryContainer,
+            contentColor = if (danger) PanelColors.onErrorContainer
+            else PanelColors.onSurface.copy(alpha = PanelTokens.ButtonContentAlpha),
+        ),
+    ) {
+        PanelButtonText(text)
     }
 }
 
@@ -352,35 +298,19 @@ fun PanelDangerSolidButton(
     enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
-    if (LocalUiMode.current == UiMode.Material) {
-        M3Button(
-            onClick = onClick,
-            modifier = modifier,
-            enabled = enabled,
-            shape = RoundedCornerShape(PanelTokens.ButtonCornerRadius),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
-            colors = M3ButtonDefaults.buttonColors(
-                containerColor = MaterialTheme.colorScheme.error,
-                contentColor = MaterialTheme.colorScheme.onError,
-            ),
-        ) {
-            M3ButtonLabel(text)
-        }
-    } else {
-        Button(
-            onClick = onClick,
-            modifier = modifier,
-            enabled = enabled,
-            cornerRadius = PanelTokens.ButtonCornerRadius,
-            minHeight = PanelTokens.ButtonHeight,
-            insideMargin = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
-            colors = ButtonDefaults.buttonColors(
-                color = PanelColors.error,
-                contentColor = PanelColors.onError,
-            ),
-        ) {
-            PanelButtonText(text)
-        }
+    Button(
+        onClick = onClick,
+        modifier = modifier,
+        enabled = enabled,
+        cornerRadius = PanelTokens.ButtonCornerRadius,
+        minHeight = PanelTokens.ButtonHeight,
+        insideMargin = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
+        colors = ButtonDefaults.buttonColors(
+            color = PanelColors.error,
+            contentColor = PanelColors.onError,
+        ),
+    ) {
+        PanelButtonText(text)
     }
 }
 
@@ -396,44 +326,25 @@ fun PanelSecondaryButton(
     danger: Boolean = false,
     onClick: () -> Unit,
 ) {
-    if (LocalUiMode.current == UiMode.Material) {
-        M3Button(
-            onClick = onClick,
-            modifier = modifier,
-            enabled = enabled,
-            shape = RoundedCornerShape(PanelTokens.ButtonCornerRadius),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
-            colors = if (danger) M3ButtonDefaults.buttonColors(
-                containerColor = MaterialTheme.colorScheme.errorContainer,
-                contentColor = MaterialTheme.colorScheme.onErrorContainer,
-            ) else M3ButtonDefaults.buttonColors(
-                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                contentColor = MaterialTheme.colorScheme.onSurface,
-            ),
-        ) {
-            M3ButtonLabel(text)
-        }
-    } else {
-        Button(
-            onClick = onClick,
-            modifier = modifier,
-            enabled = enabled,
-            cornerRadius = PanelTokens.ButtonCornerRadius,
-            minHeight = PanelTokens.ButtonHeight,
-            // kit 默认 insideMargin 的上下留白会把 35dp 撑到 45dp，这里自己钉住真实高度
-            insideMargin = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
-            // 软底：onSurface 8% 的 scrim —— 放在任何卡片底色上都读得出来，
-            // 不用写死某个容器色（写死会在 surfaceContainer 卡上糊成一片）
-            colors = if (danger) ButtonDefaults.buttonColors(
-                color = PanelColors.errorContainer,
-                contentColor = PanelColors.onErrorContainer,
-            ) else ButtonDefaults.buttonColors(
-                color = PanelColors.onSurface.copy(alpha = 0.08f),
-                contentColor = PanelColors.onSurface.copy(alpha = PanelTokens.ButtonContentAlpha),
-            ),
-        ) {
-            PanelButtonText(text)
-        }
+    Button(
+        onClick = onClick,
+        modifier = modifier,
+        enabled = enabled,
+        cornerRadius = PanelTokens.ButtonCornerRadius,
+        minHeight = PanelTokens.ButtonHeight,
+        // kit 默认 insideMargin 的上下留白会把 35dp 撑到 45dp，这里自己钉住真实高度
+        insideMargin = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
+        // 软底：onSurface 8% 的 scrim —— 放在任何卡片底色上都读得出来，
+        // 不用写死某个容器色（写死会在 surfaceContainer 卡上糊成一片）
+        colors = if (danger) ButtonDefaults.buttonColors(
+            color = PanelColors.errorContainer,
+            contentColor = PanelColors.onErrorContainer,
+        ) else ButtonDefaults.buttonColors(
+            color = PanelColors.onSurface.copy(alpha = 0.08f),
+            contentColor = PanelColors.onSurface.copy(alpha = PanelTokens.ButtonContentAlpha),
+        ),
+    ) {
+        PanelButtonText(text)
     }
 }
 
@@ -445,33 +356,22 @@ fun PanelTertiaryButton(
     enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
-    if (LocalUiMode.current == UiMode.Material) {
-        M3TextButton(
-            onClick = onClick,
-            modifier = modifier,
-            enabled = enabled,
-            shape = RoundedCornerShape(PanelTokens.ButtonCornerRadius),
-        ) {
-            M3ButtonLabel(text)
-        }
-    } else {
-        Button(
-            onClick = onClick,
-            modifier = modifier,
-            enabled = enabled,
-            cornerRadius = PanelTokens.ButtonCornerRadius,
-            minHeight = PanelTokens.ButtonHeight,
-            // kit 默认 insideMargin 的上下留白会把 35dp 撑到 45dp，这里自己钉住真实高度
-            insideMargin = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
-            colors = ButtonDefaults.buttonColors(
-                color = Color.Transparent,
-                contentColor = PanelColors.onSurfaceVariantSummary,
-                disabledColor = Color.Transparent,
-                disabledContentColor = PanelColors.onSurfaceVariantSummary.copy(alpha = 0.5f),
-            ),
-        ) {
-            PanelButtonText(text)
-        }
+    Button(
+        onClick = onClick,
+        modifier = modifier,
+        enabled = enabled,
+        cornerRadius = PanelTokens.ButtonCornerRadius,
+        minHeight = PanelTokens.ButtonHeight,
+        // kit 默认 insideMargin 的上下留白会把 35dp 撑到 45dp，这里自己钉住真实高度
+        insideMargin = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
+        colors = ButtonDefaults.buttonColors(
+            color = Color.Transparent,
+            contentColor = PanelColors.onSurfaceVariantSummary,
+            disabledColor = Color.Transparent,
+            disabledContentColor = PanelColors.onSurfaceVariantSummary.copy(alpha = 0.5f),
+        ),
+    ) {
+        PanelButtonText(text)
     }
 }
 
@@ -479,8 +379,7 @@ fun PanelTertiaryButton(
  * 「图标 + 文字」胶囊（SukiSU ModuleMiuix.kt:1033-1070 的卸载/删除胶囊）：
  * 高 35dp、圆角 40dp、图标 20dp + 4dp + 15sp 文字，尺寸与三档按钮完全一致，可以同排 8dp 间隔。
  *
- * miuix：kit 的 Button + insideMargin 只留左右 12dp（上下 0 才不会把 35dp 撑成 45dp）；
- * material：M3Button + contentPadding 同口径。
+ * kit 的 Button + insideMargin 只留左右 12dp（上下 0 才不会把 35dp 撑成 45dp）。
  */
 @Composable
 fun PanelIconPillButton(
@@ -491,61 +390,33 @@ fun PanelIconPillButton(
     danger: Boolean = false,
     onClick: () -> Unit,
 ) {
-    if (LocalUiMode.current == UiMode.Material) {
-        M3Button(
-            onClick = onClick,
-            modifier = modifier,
-            enabled = enabled,
-            shape = RoundedCornerShape(PanelTokens.ButtonCornerRadius),
-            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-            // 参照 SukiSU「卸载」胶囊：中性软底 + 常规文字色，危险感交给两步确认里的红色「确认」
-            colors = M3ButtonDefaults.buttonColors(
-                containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                contentColor = MaterialTheme.colorScheme.onSurface,
-            ),
-        ) {
-            M3Icon(
-                imageVector = icon,
-                contentDescription = null,
-                modifier = Modifier.size(PanelTokens.ButtonIconSize),
-            )
-            Spacer(Modifier.width(PanelTokens.ButtonIconGap))
-            M3Text(
-                text = text,
-                fontSize = PanelTokens.ButtonTextSize,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-            )
-        }
-    } else {
-        // 同上：中性软底 + 常规文字色（danger 保留参数位，不再染红）
-        val content = PanelColors.onSurface.copy(alpha = PanelTokens.ButtonContentAlpha)
-        Button(
-            onClick = onClick,
-            modifier = modifier,
-            enabled = enabled,
-            cornerRadius = PanelTokens.ButtonCornerRadius,
-            minHeight = PanelTokens.ButtonHeight,
-            insideMargin = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-            colors = ButtonDefaults.buttonColors(
-                color = PanelColors.secondaryContainer,
-                contentColor = content,
-            ),
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = content,
-                modifier = Modifier.size(PanelTokens.ButtonIconSize),
-            )
-            Spacer(Modifier.width(PanelTokens.ButtonIconGap))
-            Text(
-                text = text,
-                fontSize = PanelTokens.ButtonTextSize,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-            )
-        }
+    // 同上：中性软底 + 常规文字色（danger 保留参数位，不再染红）
+    val content = PanelColors.onSurface.copy(alpha = PanelTokens.ButtonContentAlpha)
+    Button(
+        onClick = onClick,
+        modifier = modifier,
+        enabled = enabled,
+        cornerRadius = PanelTokens.ButtonCornerRadius,
+        minHeight = PanelTokens.ButtonHeight,
+        insideMargin = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+        colors = ButtonDefaults.buttonColors(
+            color = PanelColors.secondaryContainer,
+            contentColor = content,
+        ),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = content,
+            modifier = Modifier.size(PanelTokens.ButtonIconSize),
+        )
+        Spacer(Modifier.width(PanelTokens.ButtonIconGap))
+        Text(
+            text = text,
+            fontSize = PanelTokens.ButtonTextSize,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+        )
     }
 }
 
@@ -561,18 +432,7 @@ private fun PanelButtonText(text: String) {
     )
 }
 
-@Composable
-private fun M3ButtonLabel(text: String) {
-    M3Text(
-        text = text,
-        fontSize = PanelTokens.ButtonTextSize,
-        fontWeight = FontWeight.Medium,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
-    )
-}
-
-/** 软底按钮：kit 的 [TextButton] / material3 的 TextButton。 */
+/** 软底按钮：kit 的 [TextButton]。 */
 @Composable
 fun PanelSoftButton(
     text: String,
@@ -581,30 +441,17 @@ fun PanelSoftButton(
     danger: Boolean = false,
     onClick: () -> Unit,
 ) {
-    if (LocalUiMode.current == UiMode.Material) {
-        M3TextButton(
-            onClick = onClick,
-            modifier = modifier,
-            enabled = enabled,
-            colors = if (danger) M3ButtonDefaults.textButtonColors(
-                contentColor = MaterialTheme.colorScheme.error,
-            ) else M3ButtonDefaults.textButtonColors(),
-        ) {
-            M3Text(text = text, fontSize = PanelTokens.ButtonTextSize, fontWeight = FontWeight.Medium)
-        }
-    } else {
-        TextButton(
-            text = text,
-            onClick = onClick,
-            modifier = modifier,
-            enabled = enabled,
-            colors = if (danger) {
-                ButtonDefaults.textButtonColorsPrimary(PanelTokens.ErrorColor)
-            } else {
-                ButtonDefaults.textButtonColors()
-            },
-        )
-    }
+    TextButton(
+        text = text,
+        onClick = onClick,
+        modifier = modifier,
+        enabled = enabled,
+        colors = if (danger) {
+            ButtonDefaults.textButtonColorsPrimary(PanelTokens.ErrorColor)
+        } else {
+            ButtonDefaults.textButtonColors()
+        },
+    )
 }
 
 /** 提示条：成功用 surfaceContainerHigh，失败用 errorContainer。 */
@@ -669,43 +516,22 @@ fun PanelModePill(
 ) {
     if (text.isBlank()) return
     val color = tint.copy(alpha = PanelTokens.ModePillTintAlpha)
-    if (LocalUiMode.current == UiMode.Material) {
-        androidx.compose.material3.Card(
-            modifier = modifier,
-            shape = RoundedCornerShape(PanelTokens.ModePillRadius),
-            colors = M3CardDefaults.cardColors(containerColor = color),
-            elevation = M3CardDefaults.cardElevation(defaultElevation = 0.dp),
-        ) {
-            M3Text(
-                text = text,
-                modifier = Modifier.padding(
-                    horizontal = PanelTokens.ModePillPaddingH,
-                    vertical = PanelTokens.ModePillPaddingV,
-                ),
-                fontSize = PanelTokens.ModePillTextSize,
-                fontWeight = FontWeight.Medium,
-                color = tint,
-                maxLines = 1,
-            )
-        }
-    } else {
-        Card(
-            modifier = modifier,
-            cornerRadius = PanelTokens.ModePillRadius,
-            insideMargin = PaddingValues(
-                horizontal = PanelTokens.ModePillPaddingH,
-                vertical = PanelTokens.ModePillPaddingV,
-            ),
-            colors = CardDefaults.defaultColors(color = color),
-        ) {
-            Text(
-                text = text,
-                fontSize = PanelTokens.ModePillTextSize,
-                fontWeight = FontWeight.Medium,
-                color = tint,
-                maxLines = 1,
-            )
-        }
+    Card(
+        modifier = modifier,
+        cornerRadius = PanelTokens.ModePillRadius,
+        insideMargin = PaddingValues(
+            horizontal = PanelTokens.ModePillPaddingH,
+            vertical = PanelTokens.ModePillPaddingV,
+        ),
+        colors = CardDefaults.defaultColors(color = color),
+    ) {
+        Text(
+            text = text,
+            fontSize = PanelTokens.ModePillTextSize,
+            fontWeight = FontWeight.Medium,
+            color = tint,
+            maxLines = 1,
+        )
     }
 }
 
@@ -758,38 +584,15 @@ fun PanelStatCard(
             }
         }
     }
-    if (LocalUiMode.current == UiMode.Material) {
-        val colors = M3CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainer,
-        )
-        val elevation = M3CardDefaults.cardElevation(defaultElevation = 0.dp)
-        if (onClick != null) {
-            androidx.compose.material3.Card(
-                onClick = onClick,
-                modifier = modifier.cardOutline(PanelTokens.CardRadius),
-                shape = RoundedCornerShape(PanelTokens.CardRadius),
-                colors = colors,
-                elevation = elevation,
-            ) { body() }
-        } else {
-            androidx.compose.material3.Card(
-                modifier = modifier.cardOutline(PanelTokens.CardRadius),
-                shape = RoundedCornerShape(PanelTokens.CardRadius),
-                colors = colors,
-                elevation = elevation,
-            ) { body() }
-        }
-    } else {
-        Card(
-            modifier = modifier.cardOutline(PanelTokens.CardRadius),
-            cornerRadius = PanelTokens.CardRadius,
-            insideMargin = PaddingValues(0.dp),
-            // 与 PanelGroupCard 同一套：可点才开 indication，且不加 Tilt
-            pressFeedbackType = PressFeedbackType.None,
-            showIndication = onClick != null,
-            onClick = onClick,
-        ) { body() }
-    }
+    Card(
+        modifier = modifier.cardOutline(PanelTokens.CardRadius),
+        cornerRadius = PanelTokens.CardRadius,
+        insideMargin = PaddingValues(0.dp),
+        // 与 PanelGroupCard 同一套：可点才开 indication，且不加 Tilt
+        pressFeedbackType = PressFeedbackType.None,
+        showIndication = onClick != null,
+        onClick = onClick,
+    ) { body() }
 }
 
 /** 软底胶囊标签（人格 / 称呼 / 筛选）：kit 的 [TextButton]，不自己拼背景。 */
@@ -800,28 +603,16 @@ fun PanelChip(
     selected: Boolean = false,
     onClick: () -> Unit,
 ) {
-    if (LocalUiMode.current == UiMode.Material) {
-        M3TextButton(
-            onClick = onClick,
-            modifier = modifier,
-            colors = if (selected) M3ButtonDefaults.textButtonColors(
-                contentColor = MaterialTheme.colorScheme.primary,
-            ) else M3ButtonDefaults.textButtonColors(),
-        ) {
-            M3Text(text = text, fontSize = PanelTokens.ButtonTextSize)
-        }
-    } else {
-        TextButton(
-            text = text,
-            onClick = onClick,
-            modifier = modifier,
-            colors = if (selected) ButtonDefaults.textButtonColorsPrimary()
-            else ButtonDefaults.textButtonColors(),
-        )
-    }
+    TextButton(
+        text = text,
+        onClick = onClick,
+        modifier = modifier,
+        colors = if (selected) ButtonDefaults.textButtonColorsPrimary()
+        else ButtonDefaults.textButtonColors(),
+    )
 }
 
-/** 输入框：miuix [TextField] / material3 OutlinedTextField，圆角/底色/字号都归主题，页面里不写裸 sp。 */
+/** 输入框：kit 的 [TextField]，圆角/底色/字号都归主题，页面里不写裸 sp。 */
 @Composable
 fun PanelTextField(
     value: String,
@@ -853,35 +644,22 @@ fun PanelTextField(
     )
     val eye: (@Composable () -> Unit)? =
         if (password) ({ SecretEyeButton(revealed) { revealed = !revealed } }) else null
-    if (LocalUiMode.current == UiMode.Material) {
-        OutlinedTextField(
-            value = value,
-            onValueChange = onValueChange,
-            label = { M3Text(label) },
-            modifier = modifier.fillMaxWidth(),
-            singleLine = singleLine,
-            visualTransformation = transformation,
-            keyboardOptions = options,
-            trailingIcon = eye,
-        )
-    } else {
-        TextField(
-            value = value,
-            onValueChange = onValueChange,
-            label = label,
-            singleLine = singleLine,
-            minLines = minLines,
-            maxLines = if (singleLine) 1 else Int.MAX_VALUE,
-            visualTransformation = transformation,
-            keyboardOptions = options,
-            trailingIcon = eye,
-            textStyle = TextStyle(
-                fontSize = PanelTokens.ButtonTextSize,
-                fontFamily = if (password) FontFamily.Monospace else FontFamily.Default,
-            ),
-            modifier = modifier.fillMaxWidth(),
-        )
-    }
+    TextField(
+        value = value,
+        onValueChange = onValueChange,
+        label = label,
+        singleLine = singleLine,
+        minLines = minLines,
+        maxLines = if (singleLine) 1 else Int.MAX_VALUE,
+        visualTransformation = transformation,
+        keyboardOptions = options,
+        trailingIcon = eye,
+        textStyle = TextStyle(
+            fontSize = PanelTokens.ButtonTextSize,
+            fontFamily = if (password) FontFamily.Monospace else FontFamily.Default,
+        ),
+        modifier = modifier.fillMaxWidth(),
+    )
 }
 
 /**

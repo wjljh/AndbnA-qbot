@@ -13,7 +13,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import com.wjljh.andbna.data.PrefsWatch
 import com.wjljh.andbna.ui.theme.AppMaterialTheme
-import com.wjljh.andbna.ui.theme.rememberAppMaterialScheme
 import top.yukonga.miuix.kmp.theme.ColorSchemeMode
 import top.yukonga.miuix.kmp.theme.LocalContentColor
 import top.yukonga.miuix.kmp.theme.MiuixTheme
@@ -23,18 +22,16 @@ import top.yukonga.miuix.kmp.theme.ThemePaletteStyle
 import top.yukonga.miuix.kmp.utils.MiuixIndication
 
 /**
- * 主题：两套设计语言共存，页面只写一份。
+ * 主题：只有一套设计语言（miuix），但内层仍然挂一个 material3 [AppMaterialTheme] 当**兜底**。
  *
- * · 外层永远挂一个 [MiuixTheme]：kit 的偏好行 / 图标 / 卡片都在内部读它，
- *   material 模式下也必须存在，否则那些组件会拿不到色板。为了不让两套色彩打架，
- *   material 模式下这个 MiuixTheme 的种子色**取 material3 动态主色**，
- *   于是 kit 组件也跟着 Material You 走。
- * · 内层始终是一个 [AppMaterialTheme]（= material3 MaterialTheme），只有色板参数二选一：
- *   material → Material You 动态色板；miuix → 由 Miuix 色板推导的桥接色板
- *   （给页面里零散的 material3 Text/Icon 兜底）。调用点保持唯一，切模式才不会重建子树。
- * · 模式来自 [UiModeStore]，是 Compose State：设置页下拉一改，整棵树立即重组。
+ * 为什么留着 material3 那层：页面里还有零散的 material3 Text / Icon / IconButton
+ * （Components.kt、MarkdownText.kt、TasksScreen.kt 等）在 miuix 路径上直接用，
+ * 它们读的是 MaterialTheme.colorScheme。没有这层包裹就会退回 material3 默认浅色基板，
+ * 深色模式下文字与图标直接错色。
  *
- * 尺寸令牌不在这里，统一放 PanelTokens / PanelMetrics。
+ * · 外层永远是 [MiuixTheme]：kit 的偏好行 / 图标 / 卡片都在内部读它。
+ * · 内层 [AppMaterialTheme] 的色板由 Miuix 色板推导（本文件里的 bridge），两套色彩不会打架。
+ * · 尺寸令牌不在这里，统一放 PanelTokens / PanelMetrics。
  */
 object Tokens {
     val Pink = Color(0xFFFF8FB1)
@@ -66,7 +63,6 @@ fun isPlatformDynamicColorSupported(ctx: Context): Boolean {
 @Composable
 fun AndbnATheme(content: @Composable () -> Unit) {
     val ctx = LocalContext.current
-    val uiMode = UiModeStore.current
     val systemDark = isSystemInDarkTheme()
     // 主题页（搬来的 kit ColorPaletteScreen）改值后 revision 会变，这里读一次即可跟着重组
     PrefsWatch.observed()
@@ -75,8 +71,6 @@ fun AndbnATheme(content: @Composable () -> Unit) {
     // ui/theme/Theme.kt 的 ThemeController.getAppSettings 就是读这一套的现成实现
     val settings = com.wjljh.andbna.ui.theme.ThemeController.getAppSettings(ctx)
     val dark = settings.colorMode.isDark || (settings.colorMode.isSystem && systemDark)
-
-    val materialScheme = rememberAppMaterialScheme(dark)
 
     // miuix 那一支的偏好：色板 / 深浅 / 调色风格，都由「主题设置」页写入
     val keyColor = if (settings.keyColor == 0) null else Color(settings.keyColor)
@@ -92,16 +86,8 @@ fun AndbnATheme(content: @Composable () -> Unit) {
     // 库默认 Spec2021，与旧行为一致，所以只有真选了 SPEC_2025 才改观感。
     val colorSpec = if (settings.colorSpec2025) ThemeColorSpec.Spec2025 else ThemeColorSpec.Spec2021
 
-    val controller = remember(uiMode, dark, keyColor, style, monet, colorSpec, materialScheme.primary) {
-        if (uiMode == UiMode.Material) {
-            // 种子色 = 系统动态主色 ⇒ kit 组件与 material3 同一调色板
-            ThemeController(
-                if (dark) ColorSchemeMode.MonetDark else ColorSchemeMode.MonetLight,
-                keyColor = materialScheme.primary,
-                isDark = dark,
-                paletteStyle = ThemePaletteStyle.TonalSpot,
-            )
-        } else if (monet) {
+    val controller = remember(dark, keyColor, style, monet, colorSpec) {
+        if (monet) {
             // keyColor == null（主题色选「默认」）⇒ 库调 platformDynamicColors() 直接吃壁纸种子；
             // 用户手选了主题色 ⇒ 用那个种子，仍然走莫奈模式（库内部按 Cmf 风格展开）。
             ThemeController(
@@ -124,7 +110,7 @@ fun AndbnATheme(content: @Composable () -> Unit) {
 
     MiuixTheme(controller = controller) {
         val m = MiuixTheme.colorScheme
-        // miuix 模式下给页面里零散的 material3 Text/Icon 兜底的桥接色板：
+        // 给页面里零散的 material3 Text/Icon 兜底的桥接色板：
         // background 用 Miuix 的 surface（页面底色）、surface 用 surfaceContainer（卡片底色）。
         val bridge = if (dark) darkColorScheme(
             primary = Tokens.Pink,
@@ -165,25 +151,14 @@ fun AndbnATheme(content: @Composable () -> Unit) {
             pressAlpha = if (dark) 0.20f else 0.14f,
         )
         CompositionLocalProvider(
-            LocalUiMode provides uiMode,
             LocalContentColor provides m.onBackground,
             LocalIndication provides pressIndication,
         ) {
-            // 两套模式只换参数、不换调用点：content 永远落在同一个组合位置。
-            // 若写成 if (material) AppMaterialTheme{content} else MaterialTheme{content}，
-            // 切模式时 content 会被当成另一处的子树整体重建 —— PanelAppContent 里的
-            // rememberSaveable(pagerState) 随之丢失，表现就是「切完主题自动跳回第一个 tab」。
-            AppMaterialTheme(
-                colorScheme = if (uiMode == UiMode.Material) materialScheme else bridge,
-            ) {
+            AppMaterialTheme(colorScheme = bridge) {
                 // MaterialTheme 自己会把 LocalIndication 换成 material 的 ripple（在 MiuixTheme 之后），
-                // 所以 miuix 模式的按压层必须在它**里面**再盖一次才会生效 —— 否则上面那个
+                // 所以 miuix 的按压层必须在它**里面**再盖一次才会生效 —— 否则上面那个
                 // pressIndication 会被 MaterialTheme 覆盖，改多少 pressAlpha 都看不出变化。
-                if (uiMode == UiMode.Miuix) {
-                    CompositionLocalProvider(LocalIndication provides pressIndication) { content() }
-                } else {
-                    content()
-                }
+                CompositionLocalProvider(LocalIndication provides pressIndication) { content() }
             }
         }
     }

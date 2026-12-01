@@ -6,23 +6,15 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Forum
 import androidx.compose.material.icons.filled.Notes
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Tune
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Scaffold as M3Scaffold
-import androidx.compose.material3.Switch as M3Switch
-import androidx.compose.material3.Text as M3Text
-import androidx.compose.material3.TopAppBar as M3TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -33,7 +25,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.wjljh.andbna.local.GroupAdmin
@@ -86,7 +77,7 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
  *
  * 样式与「群配置」页同一套：列表用 [PanelArrowRow]，规则页用 [SectionCard] +
  * kit 原生 preference（[PanelDropdown] / [Switch]）；输入框走 [PanelTextField]
- * （miuix / material 两套样式由它自己分支），页面外壳按 [LocalUiMode] 给两套 body。
+ * （外壳与开关行都由它自己排版）。
  */
 /** 「群管理」这一层自己的两条路由：群列表 ↔ 单个群的规则页。 */
 private sealed interface AdminSub : NavKey {
@@ -534,7 +525,6 @@ private fun AdminRuleScreen(
  * 页面外壳：miuix / material 两套 body（顶栏与底色各归自己的设计语言），
  * 中间的内容区共用同一份 [content]。
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun AdminShell(
     metrics: Metrics,
@@ -543,60 +533,32 @@ private fun AdminShell(
     onBack: () -> Unit,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    if (LocalUiMode.current == UiMode.Material) {
-        M3Scaffold(
-            containerColor = MaterialTheme.colorScheme.background,
-            topBar = {
-                M3TopAppBar(
-                    title = { M3Text(text = title, style = MaterialTheme.typography.titleLarge) },
-                    navigationIcon = {
-                        IconButton(onClick = onBack) {
-                            androidx.compose.material3.Icon(
-                                Icons.AutoMirrored.Filled.ArrowBack,
-                                contentDescription = "返回",
-                            )
-                        }
-                    },
-                )
-            },
-        ) { pad ->
-            Column(
-                Modifier
-                    .fillMaxSize()
-                    .padding(pad)
-                    .verticalScroll(rememberScrollState()),
-            ) {
-                PageColumn(metrics) { content() }
-            }
-        }
-    } else {
-        Scaffold(
-            containerColor = MiuixTheme.colorScheme.surface,
-            topBar = {
-                TopAppBar(
-                    title = title,
-                    largeTitle = title,
-                    subtitle = subtitle,
-                    navigationIcon = {
-                        IconButton(onClick = onBack) {
-                            Icon(
-                                imageVector = MiuixIcons.Back,
-                                contentDescription = "返回",
-                                tint = MiuixTheme.colorScheme.onBackground,
-                            )
-                        }
-                    },
-                )
-            },
-        ) { pad ->
-            Column(
-                Modifier
-                    .fillMaxSize()
-                    .padding(pad)
-                    .verticalScroll(rememberScrollState()),
-            ) {
-                PageColumn(metrics) { content() }
-            }
+    Scaffold(
+        containerColor = MiuixTheme.colorScheme.surface,
+        topBar = {
+            TopAppBar(
+                title = title,
+                largeTitle = title,
+                subtitle = subtitle,
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(
+                            imageVector = MiuixIcons.Back,
+                            contentDescription = "返回",
+                            tint = MiuixTheme.colorScheme.onBackground,
+                        )
+                    }
+                },
+            )
+        },
+    ) { pad ->
+        Column(
+            Modifier
+                .fillMaxSize()
+                .padding(pad)
+                .verticalScroll(rememberScrollState()),
+        ) {
+            PageColumn(metrics) { content() }
         }
     }
 }
@@ -610,41 +572,21 @@ private fun AdminSwitchRow(
     onCheckedChange: (Boolean) -> Unit,
     icon: androidx.compose.ui.graphics.vector.ImageVector,
 ) {
-    if (LocalUiMode.current == UiMode.Material) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                M3Text(
-                    text = title,
-                    fontSize = PanelTokens.InfoTitleSize,
-                    fontWeight = FontWeight(550),
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
-                M3Text(
-                    text = summary,
-                    fontSize = PanelTokens.InfoValueSize,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(top = PanelTokens.InfoValueGap),
-                )
-            }
-            M3Switch(checked = checked, onCheckedChange = onCheckedChange)
-        }
-    } else {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = PanelColors.onSurfaceVariantSummary,
-                modifier = Modifier.width(24.dp),
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = PanelColors.onSurfaceVariantSummary,
+            modifier = Modifier.width(24.dp),
+        )
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            BotFormSwitchRow(
+                title = title,
+                summary = summary,
+                checked = checked,
+                onCheckedChange = onCheckedChange,
             )
-            Spacer(Modifier.width(12.dp))
-            Column(Modifier.weight(1f)) {
-                BotFormSwitchRow(
-                    title = title,
-                    summary = summary,
-                    checked = checked,
-                    onCheckedChange = onCheckedChange,
-                )
-            }
         }
     }
 }

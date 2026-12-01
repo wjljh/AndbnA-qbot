@@ -18,14 +18,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.rounded.Image
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Scaffold as M3Scaffold
-import androidx.compose.material3.Text as M3Text
-import androidx.compose.material3.TopAppBar as M3TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -68,7 +61,6 @@ import com.wjljh.andbna.ui.component.PanelSecondaryButton
 import com.wjljh.andbna.ui.component.PanelTokens
 import com.wjljh.andbna.ui.component.SecondaryTopBar
 import com.wjljh.andbna.ui.component.StickerCoolDialog
-import com.wjljh.andbna.ui.component.material.SegmentedDropdownItem
 import com.wjljh.andbna.ui.component.modeClickable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -94,7 +86,6 @@ import top.yukonga.miuix.kmp.window.WindowDialog
  * 缩略图只解码 .thumb/<id>.jpg（[StickerStore.decodeThumb] 负责按需生成），页面里用一份
  * id → ImageBitmap 的内存缓存垫着：滚动时既不重解原图，也不重解缩略图。
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun StickerLibraryScreen(metrics: Metrics, appid: String, botName: String, onBack: () -> Unit) {
     val ctx = LocalContext.current
@@ -342,32 +333,11 @@ fun StickerLibraryScreen(metrics: Metrics, appid: String, botName: String, onBac
         }
     }
 
-    if (LocalUiMode.current == UiMode.Material) {
-        M3Scaffold(
-            containerColor = MaterialTheme.colorScheme.background,
-            topBar = {
-                M3TopAppBar(
-                    title = { M3Text(text = "表情 / 图片库", style = MaterialTheme.typography.titleLarge) },
-                    navigationIcon = {
-                        IconButton(onClick = onBack) {
-                            androidx.compose.material3.Icon(
-                                Icons.AutoMirrored.Filled.ArrowBack,
-                                contentDescription = "返回",
-                            )
-                        }
-                    },
-                )
-            },
-        ) { pad ->
-            Box(Modifier.fillMaxSize().padding(pad)) { body() }
-        }
-    } else {
-        Scaffold(
-            containerColor = MiuixTheme.colorScheme.surface,
-            topBar = { SecondaryTopBar(title = "表情 / 图片库", subtitle = botName, onBack = onBack) },
-        ) { pad ->
-            Box(Modifier.fillMaxSize().padding(pad)) { body() }
-        }
+    Scaffold(
+        containerColor = MiuixTheme.colorScheme.surface,
+        topBar = { SecondaryTopBar(title = "表情 / 图片库", subtitle = botName, onBack = onBack) },
+    ) { pad ->
+        Box(Modifier.fillMaxSize().padding(pad)) { body() }
     }
 
     // 冷却「自定义…」：填分钟数，只改本 bot 的 cooldown_min（1~10080）
@@ -440,8 +410,7 @@ private fun followCoolLabel(globalCool: Int): String =
     "跟随全局（现在：" + BotStore.stickerCooldownLabel(globalCool) + "）"
 
 /**
- * 一行下拉：两个模式共用同一份内容 —— miuix 走 kit 原生 [PanelDropdown]，
- * material 走 [SegmentedDropdownItem]（点开 DropdownMenu）。不要换成一行按钮。
+ * 一行下拉：走 kit 原生 [PanelDropdown]。不要换成一行按钮。
  */
 @Composable
 private fun StickerRhythmRow(
@@ -451,24 +420,14 @@ private fun StickerRhythmRow(
     selectedIndex: Int,
     onSelectedIndexChange: (Int) -> Unit,
 ) {
-    if (LocalUiMode.current == UiMode.Material) {
-        SegmentedDropdownItem(
-            title = title,
-            summary = summary,
-            items = items,
-            selectedIndex = selectedIndex.coerceAtLeast(0),
-            onSelectedIndexChange = onSelectedIndexChange,
-        )
-    } else {
-        PanelDropdown(
-            insideMargin = PanelTokens.PrefInside,
-            title = title,
-            summary = summary,
-            items = items,
-            selectedIndex = selectedIndex.coerceAtLeast(0),
-            onSelectedIndexChange = onSelectedIndexChange,
-        )
-    }
+    PanelDropdown(
+        insideMargin = PanelTokens.PrefInside,
+        title = title,
+        summary = summary,
+        items = items,
+        selectedIndex = selectedIndex.coerceAtLeast(0),
+        onSelectedIndexChange = onSelectedIndexChange,
+    )
 }
 
 /** 网格里的一格：缩略图（方图）+ 描述首行 + 标签；描述空着就盖一条「待补充描述」角标。 */

@@ -6,8 +6,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.platform.LocalContext
-import com.wjljh.andbna.ui.LocalUiMode
-import com.wjljh.andbna.ui.UiMode
 
 enum class ColorMode(val value: Int) {
     SYSTEM(0),
@@ -57,19 +55,18 @@ data class AppSettings(
 object ThemeController {
     fun getAppSettings(context: Context): AppSettings {
         val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
-        val uiMode = prefs.getString("ui_mode", UiMode.DEFAULT_VALUE) ?: UiMode.DEFAULT_VALUE
         var colorModeValue = prefs.getInt("color_mode", ColorMode.SYSTEM.value)
 
-        if (uiMode == "miuix") {
-            val miuixMonet = prefs.getBoolean("miuix_monet", false)
-            val colorMode = ColorMode.fromValue(colorModeValue)
-            colorModeValue = if (!miuixMonet && colorMode.isMonet) {
-                colorMode.toNonMonetMode()
-            } else if (miuixMonet && !colorMode.isMonet) {
-                colorMode.toMonetMode()
-            } else {
-                colorModeValue
-            }
+        // 「莫奈取色」开关（miuix_monet）与 color_mode 的 3/4/5 是同一件事的两种落盘，
+        // 这里统一折算成 color_mode 一份，主题页与外壳都只读 color_mode。
+        val miuixMonet = prefs.getBoolean("miuix_monet", false)
+        val storedMode = ColorMode.fromValue(colorModeValue)
+        colorModeValue = if (!miuixMonet && storedMode.isMonet) {
+            storedMode.toNonMonetMode()
+        } else if (miuixMonet && !storedMode.isMonet) {
+            storedMode.toMonetMode()
+        } else {
+            colorModeValue
         }
 
         val colorMode = ColorMode.fromValue(colorModeValue)
@@ -84,7 +81,6 @@ object ThemeController {
 @Composable
 fun TemplateTheme(
     appSettings: AppSettings? = null,
-    uiMode: UiMode = LocalUiMode.current,
     content: @Composable () -> Unit
 ) {
     val context = LocalContext.current

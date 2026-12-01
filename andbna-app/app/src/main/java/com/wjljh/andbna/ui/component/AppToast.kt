@@ -13,7 +13,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -33,8 +32,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.wjljh.andbna.ui.LocalUiMode
-import com.wjljh.andbna.ui.UiMode
 import kotlinx.coroutines.delay
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
@@ -144,8 +141,7 @@ fun AppToastHost(
 /** 反色配色：深色模式白底黑字 / 浅色模式黑底白字 —— 任何背景上都跳得出来。 */
 private val schemeIsLight: Boolean
     @Composable @ReadOnlyComposable get() =
-        (if (LocalUiMode.current == UiMode.Material) MaterialTheme.colorScheme.surfaceContainer
-        else MiuixTheme.colorScheme.surfaceContainer).luminance() >= 0.5f
+        MiuixTheme.colorScheme.surfaceContainer.luminance() >= 0.5f
 
 @Composable
 private fun ToastBar(msg: AppToast.Message?) {
