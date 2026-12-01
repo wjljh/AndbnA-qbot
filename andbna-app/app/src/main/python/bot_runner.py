@@ -8661,7 +8661,6 @@ def group_admin_conf(botdir, gid):
     全量 gid 找不到时再试前 8 位（与 _group_owner 的同一套兼容写法）。
     群文件里没有 welcome → 用 _default.json 的 bot 级默认（欢迎语是 bot 级配置）。
     """
-    base_welcome = _gm_default_welcome(botdir)
     for name in (str(gid or "").strip(), str(gid or "").strip()[:8]):
         path = _gm_conf_path(botdir, name)
         if not path:
@@ -8674,11 +8673,12 @@ def group_admin_conf(botdir, gid):
             hit = _gm_conf_cache.get(key)
         if hit is not None:
             return hit
-        conf = _gm_conf_of(_load_json(path, None), base_welcome)
+        # bot 级默认只在 miss 时读盘：缓存命中不付这次 open+parse（每条群消息都走这里）
+        conf = _gm_conf_of(_load_json(path, None), _gm_default_welcome(botdir))
         with _gm_lock:
             _gm_conf_cache[key] = conf
         return conf
-    return _gm_conf_of(None, base_welcome)
+    return _gm_conf_of(None, _gm_default_welcome(botdir))
 
 
 # ── 关键词初筛（归一化）─────────────────────────────

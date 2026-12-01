@@ -131,7 +131,7 @@ object GroupAdmin {
             .put("warn_enabled", rule.warnEnabled)
             .put("recall_enabled", rule.recallEnabled)
             .put("welcome", welcomeJson(rule.welcome))
-        return if (writeAtomic(file(ctx, appid, key), o.toString(2))) null
+        return if (AtomicFile.write(file(ctx, appid, key), o.toString(2))) null
         else "写入 " + DIR + "/" + key + ".json 失败"
     }
 
@@ -152,13 +152,13 @@ object GroupAdmin {
     fun saveWelcome(ctx: Context, appid: String, w: Welcome): String? {
         val d = dir(ctx, appid)
         val body = JSONObject().put("welcome", welcomeJson(w))
-        if (!writeAtomic(File(d, DEFAULT_FILE), body.toString(2))) {
+        if (!AtomicFile.write(File(d, DEFAULT_FILE), body.toString(2))) {
             return "写入 " + DIR + "/" + DEFAULT_FILE + " 失败"
         }
         configured(ctx, appid).forEach { gid ->
             val f = file(ctx, appid, gid)
             val o = runCatching { JSONObject(f.readText(Charsets.UTF_8)) }.getOrNull() ?: return@forEach
-            writeAtomic(f, o.put("welcome", welcomeJson(w)).toString(2))
+            AtomicFile.write(f, o.put("welcome", welcomeJson(w)).toString(2))
         }
         return null
     }
@@ -242,19 +242,4 @@ object GroupAdmin {
         .put("at", w.at)
         .put("text", w.text.trim())
 
-    /** 同目录 rename 是原子的：先写 .tmp 再换名，失败了就把旧的留着。 */
-    private fun writeAtomic(f: File, text: String): Boolean = try {
-        val dir = f.parentFile
-        if (dir != null && !dir.exists()) dir.mkdirs()
-        val tmp = File(dir, f.name + ".tmp")
-        tmp.writeText(text, Charsets.UTF_8)
-        if (tmp.renameTo(f)) {
-            true
-        } else {
-            f.delete()
-            tmp.renameTo(f)
-        }
-    } catch (e: Exception) {
-        false
-    }
 }

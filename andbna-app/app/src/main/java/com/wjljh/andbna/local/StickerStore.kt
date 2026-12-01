@@ -136,7 +136,7 @@ object StickerStore {
                     .put("h", it.h)
             )
         }
-        writeAtomic(File(dirOf(ctx, appid), LIBRARY), JSONObject().put("items", arr).toString(2))
+        AtomicFile.write(File(dirOf(ctx, appid), LIBRARY), JSONObject().put("items", arr).toString(2))
     } catch (e: Exception) {
         false
     }
@@ -354,18 +354,4 @@ object StickerStore {
         return if (e == "jpeg") "jpg" else e
     }
 
-    private fun writeAtomic(f: File, text: String): Boolean = try {
-        val dir = f.parentFile
-        if (dir != null && !dir.exists()) dir.mkdirs()
-        val tmp = File(dir, f.name + ".tmp")
-        tmp.writeText(text, Charsets.UTF_8)
-        if (tmp.renameTo(f)) {
-            true
-        } else {
-            f.delete()
-            tmp.renameTo(f)
-        }
-    } catch (e: Exception) {
-        false
-    }
 }

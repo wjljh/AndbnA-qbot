@@ -45,6 +45,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.wjljh.andbna.ui.PanelColors
 import top.yukonga.miuix.kmp.basic.Button
+import top.yukonga.miuix.kmp.basic.ButtonColors
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.CardDefaults
@@ -261,12 +262,13 @@ fun PanelArrowRow(
  * secondaryContainer 底 + onSurface 90% 文字（SukiSU 的软胶囊，不是高饱和主色）。
  * 只有危险操作才用 error 系。
  */
+/** 四档胶囊共用的一层壳：尺寸 / 内边距 / 文字只剩这一处，改 token 不用改四遍。 */
 @Composable
-fun PanelPrimaryButton(
+private fun panelButton(
     text: String,
+    colors: ButtonColors,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
-    danger: Boolean = false,
     onClick: () -> Unit,
 ) {
     Button(
@@ -277,15 +279,30 @@ fun PanelPrimaryButton(
         minHeight = PanelTokens.ButtonHeight,
         // kit 默认 insideMargin 的上下留白会把 35dp 撑到 45dp，这里自己钉住真实高度
         insideMargin = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
-        colors = ButtonDefaults.buttonColors(
-            color = if (danger) PanelColors.errorContainer else PanelColors.secondaryContainer,
-            contentColor = if (danger) PanelColors.onErrorContainer
-            else PanelColors.onSurface.copy(alpha = PanelTokens.ButtonContentAlpha),
-        ),
+        colors = colors,
     ) {
         PanelButtonText(text)
     }
 }
+
+@Composable
+fun PanelPrimaryButton(
+    text: String,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    danger: Boolean = false,
+    onClick: () -> Unit,
+) = panelButton(
+    text = text,
+    colors = ButtonDefaults.buttonColors(
+        color = if (danger) PanelColors.errorContainer else PanelColors.secondaryContainer,
+        contentColor = if (danger) PanelColors.onErrorContainer
+        else PanelColors.onSurface.copy(alpha = PanelTokens.ButtonContentAlpha),
+    ),
+    modifier = modifier,
+    enabled = enabled,
+    onClick = onClick,
+)
 
 /**
  * 危险确认（比 [PanelPrimaryButton] 更显眼）：实心 error 底 + onError 文字，
@@ -297,22 +314,16 @@ fun PanelDangerSolidButton(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
     onClick: () -> Unit,
-) {
-    Button(
-        onClick = onClick,
-        modifier = modifier,
-        enabled = enabled,
-        cornerRadius = PanelTokens.ButtonCornerRadius,
-        minHeight = PanelTokens.ButtonHeight,
-        insideMargin = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
-        colors = ButtonDefaults.buttonColors(
-            color = PanelColors.error,
-            contentColor = PanelColors.onError,
-        ),
-    ) {
-        PanelButtonText(text)
-    }
-}
+) = panelButton(
+    text = text,
+    colors = ButtonDefaults.buttonColors(
+        color = PanelColors.error,
+        contentColor = PanelColors.onError,
+    ),
+    modifier = modifier,
+    enabled = enabled,
+    onClick = onClick,
+)
 
 /**
  * 次操作（第二档）：比主操作更沉一档的软底，尺寸与主操作一致。
@@ -325,28 +336,21 @@ fun PanelSecondaryButton(
     enabled: Boolean = true,
     danger: Boolean = false,
     onClick: () -> Unit,
-) {
-    Button(
-        onClick = onClick,
-        modifier = modifier,
-        enabled = enabled,
-        cornerRadius = PanelTokens.ButtonCornerRadius,
-        minHeight = PanelTokens.ButtonHeight,
-        // kit 默认 insideMargin 的上下留白会把 35dp 撑到 45dp，这里自己钉住真实高度
-        insideMargin = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
-        // 软底：onSurface 8% 的 scrim —— 放在任何卡片底色上都读得出来，
-        // 不用写死某个容器色（写死会在 surfaceContainer 卡上糊成一片）
-        colors = if (danger) ButtonDefaults.buttonColors(
-            color = PanelColors.errorContainer,
-            contentColor = PanelColors.onErrorContainer,
-        ) else ButtonDefaults.buttonColors(
-            color = PanelColors.onSurface.copy(alpha = 0.08f),
-            contentColor = PanelColors.onSurface.copy(alpha = PanelTokens.ButtonContentAlpha),
-        ),
-    ) {
-        PanelButtonText(text)
-    }
-}
+) = panelButton(
+    text = text,
+    // 软底：onSurface 8% 的 scrim —— 放在任何卡片底色上都读得出来，
+    // 不用写死某个容器色（写死会在 surfaceContainer 卡上糊成一片）
+    colors = if (danger) ButtonDefaults.buttonColors(
+        color = PanelColors.errorContainer,
+        contentColor = PanelColors.onErrorContainer,
+    ) else ButtonDefaults.buttonColors(
+        color = PanelColors.onSurface.copy(alpha = 0.08f),
+        contentColor = PanelColors.onSurface.copy(alpha = PanelTokens.ButtonContentAlpha),
+    ),
+    modifier = modifier,
+    enabled = enabled,
+    onClick = onClick,
+)
 
 /** 弱操作（第三档）：透明底 + 次级色文字，尺寸同上，禁用时只降透明度不消失。 */
 @Composable
@@ -355,25 +359,18 @@ fun PanelTertiaryButton(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
     onClick: () -> Unit,
-) {
-    Button(
-        onClick = onClick,
-        modifier = modifier,
-        enabled = enabled,
-        cornerRadius = PanelTokens.ButtonCornerRadius,
-        minHeight = PanelTokens.ButtonHeight,
-        // kit 默认 insideMargin 的上下留白会把 35dp 撑到 45dp，这里自己钉住真实高度
-        insideMargin = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
-        colors = ButtonDefaults.buttonColors(
-            color = Color.Transparent,
-            contentColor = PanelColors.onSurfaceVariantSummary,
-            disabledColor = Color.Transparent,
-            disabledContentColor = PanelColors.onSurfaceVariantSummary.copy(alpha = 0.5f),
-        ),
-    ) {
-        PanelButtonText(text)
-    }
-}
+) = panelButton(
+    text = text,
+    colors = ButtonDefaults.buttonColors(
+        color = Color.Transparent,
+        contentColor = PanelColors.onSurfaceVariantSummary,
+        disabledColor = Color.Transparent,
+        disabledContentColor = PanelColors.onSurfaceVariantSummary.copy(alpha = 0.5f),
+    ),
+    modifier = modifier,
+    enabled = enabled,
+    onClick = onClick,
+)
 
 /**
  * 「图标 + 文字」胶囊（SukiSU ModuleMiuix.kt:1033-1070 的卸载/删除胶囊）：

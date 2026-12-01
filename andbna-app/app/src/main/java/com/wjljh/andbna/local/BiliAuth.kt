@@ -127,17 +127,7 @@ object BiliAuth {
     }
 
     /** 原子写昵称（单行）。 */
-    private fun saveName(ctx: Context, name: String): Boolean = try {
-        val target = userFile(ctx)
-        val tmp = File(target.parentFile, target.name + ".tmp")
-        tmp.writeText(name, Charsets.UTF_8)
-        (tmp.renameTo(target) || run {
-            target.delete()
-            tmp.renameTo(target)
-        })
-    } catch (_: Exception) {
-        false
-    }
+    private fun saveName(ctx: Context, name: String): Boolean = AtomicFile.write(userFile(ctx), name)
 
     /** 读回登录态（键 → 值），只在内存用，不给界面显示。 */
     private fun readCookies(ctx: Context): Map<String, String> {
@@ -201,17 +191,7 @@ object BiliAuth {
         }
         if (!picked.containsKey("SESSDATA")) return false
         val text = picked.entries.joinToString("; ") { it.key + "=" + it.value }
-        return try {
-            val target = cookieFile(ctx)
-            val tmp = File(target.parentFile, target.name + ".tmp")
-            tmp.writeText(text, Charsets.UTF_8)
-            (tmp.renameTo(target) || run {
-                target.delete()
-                tmp.renameTo(target)
-            })
-        } catch (_: Exception) {
-            false
-        }
+        return AtomicFile.write(cookieFile(ctx), text)
     }
 
     /** 二维码位图：zxing 出 BitMatrix，再自己画成 Bitmap（不做缩放，尺寸给 512 够扫）。 */

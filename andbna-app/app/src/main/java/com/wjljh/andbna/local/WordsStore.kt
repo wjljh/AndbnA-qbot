@@ -108,8 +108,8 @@ object WordsStore {
         } catch (e: Exception) {
             return false
         }
-        val ok1 = writeAtomic(phrasesFile(ctx), phrases)
-        val ok2 = writeAtomic(greetingsFile(ctx), greet)
+        val ok1 = AtomicFile.write(phrasesFile(ctx), phrases)
+        val ok2 = AtomicFile.write(greetingsFile(ctx), greet)
         return ok1 && ok2
     }
 
@@ -212,7 +212,7 @@ object WordsStore {
         } catch (e: Exception) {
             return false
         }
-        return writeAtomic(botFile(ctx, appid, PHRASES), o)
+        return AtomicFile.write(botFile(ctx, appid, PHRASES), o)
     }
 
     /** 发到哪（主人私聊 / 所有已知群）：整份文件其它键原样留着。 */
@@ -228,7 +228,7 @@ object WordsStore {
             t.put("owner", owner)
             t.put("groups", groups)
             o.put("targets", t)
-            writeAtomic(f, o.toString(1))
+            AtomicFile.write(f, o.toString(1))
         } catch (e: Exception) {
             false
         }
@@ -244,7 +244,7 @@ object WordsStore {
         }
         return try {
             o.put("enabled", enabled)
-            writeAtomic(f, o.toString(1))
+            AtomicFile.write(f, o.toString(1))
         } catch (e: Exception) {
             false
         }
@@ -275,7 +275,7 @@ object WordsStore {
             }
             cur.put("preset", false)
             cur.put("slots", arr)
-            writeAtomic(f, cur.toString(1))
+            AtomicFile.write(f, cur.toString(1))
         } catch (e: Exception) {
             false
         }
@@ -310,25 +310,10 @@ object WordsStore {
             }
             cur.put("preset", true)
             cur.put("slots", arr)
-            writeAtomic(f, cur.toString(1))
+            AtomicFile.write(f, cur.toString(1))
         } catch (e: Exception) {
             false
         }
     }
 
-    private fun writeAtomic(f: File, text: String): Boolean = try {
-        val dir = f.parentFile
-        if (dir != null && !dir.exists()) dir.mkdirs()
-        val tmp = File(dir, f.name + ".tmp")
-        tmp.writeText(text, Charsets.UTF_8)
-        // 同一目录内 rename 是原子的；目标已存在时 POSIX rename 直接替换
-        if (tmp.renameTo(f)) {
-            true
-        } else {
-            f.delete()
-            tmp.renameTo(f)
-        }
-    } catch (e: Exception) {
-        false
-    }
 }

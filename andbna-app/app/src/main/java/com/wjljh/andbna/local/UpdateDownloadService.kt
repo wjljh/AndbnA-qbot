@@ -104,7 +104,7 @@ class UpdateDownloadService : Service() {
                     }
                 }
                 if (target.exists()) target.delete()
-                if (!tmp.renameTo(target)) throw java.io.IOException("写入失败：改不了文件名")
+                if (!AtomicFile.replace(tmp, target)) throw java.io.IOException("写入失败：改不了文件名")
                 if (total > 0 && target.length() != total) {
                     throw java.io.IOException("大小不符：" + target.length() + " ≠ " + total)
                 }

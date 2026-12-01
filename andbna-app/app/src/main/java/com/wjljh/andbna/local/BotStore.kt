@@ -477,7 +477,7 @@ object BotStore {
     /** 写覆盖：null 写成显式 null（不是删键），Python 读到的就是「跟随全局」。 */
     fun setVideoWatchOverride(ctx: Context, appid: String, value: Boolean?) {
         val o = JSONObject().put("enabled", if (value == null) JSONObject.NULL else value)
-        writeAtomic(videoWatchFile(ctx, appid), o.toString(2))
+        AtomicFile.write(videoWatchFile(ctx, appid), o.toString(2))
     }
 
     /**
@@ -575,28 +575,12 @@ object BotStore {
         val o = JSONObject()
         putIntOrNull(o, "every_n", value.everyN)
         putIntOrNull(o, "cooldown_min", value.cooldownMin)
-        writeAtomic(stickerConfFile(ctx, appid), o.toString(2))
+        AtomicFile.write(stickerConfFile(ctx, appid), o.toString(2))
     }
 
     /** JSONObject 没有「写 null」的重载：显式写 JSONObject.NULL，别让键消失。 */
     private fun putIntOrNull(o: JSONObject, key: String, v: Int?) {
         if (v == null) o.put(key, JSONObject.NULL) else o.put(key, v)
-    }
-
-    /** 同目录 .tmp → rename：进程被杀不会留下半截 JSON。 */
-    private fun writeAtomic(f: File, text: String): Boolean = try {
-        val dir = f.parentFile
-        if (dir != null && !dir.exists()) dir.mkdirs()
-        val tmp = File(dir, f.name + ".tmp")
-        tmp.writeText(text, Charsets.UTF_8)
-        if (tmp.renameTo(f)) {
-            true
-        } else {
-            f.delete()
-            tmp.renameTo(f)
-        }
-    } catch (_: Exception) {
-        false
     }
 
     /**
@@ -713,6 +697,6 @@ object BotStore {
             .put("daily_limit", ctx.dailyLimit)
             // 日志详细程度（simple / detail）：Python 写日志时按它决定是否带细节
             .put("log_level", ctx.logLevel)
-        writeAtomic(File(ctx.filesDir, "localbot/llm.json"), o.toString(2))
+        AtomicFile.write(File(ctx.filesDir, "localbot/llm.json"), o.toString(2))
     }
 }
