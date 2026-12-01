@@ -46,3 +46,20 @@ jobs:
             git commit -m "chore: 更新 docs/latest.json（${{ github.event.release.tag_name || github.ref_name }}）"
             git push origin HEAD:main
           fi
+
+      # App 的更新源是 cdn.jsdelivr.net/gh/<repo>@main/docs/latest.json，
+      # 分支文件在 jsDelivr 边缘节点默认缓存 12 小时（s-maxage=43200）。
+      # 不清的话发版后 App 最长要等半天才看得见新版（v2.2.0 就踩过：节点上还是 v2.1.0）。
+      # 清除失败不阻塞发版，缓存到期后也会自然刷新。
+      - name: 清 jsDelivr 缓存
+        run: |
+          URL="https://purge.jsdelivr.net/gh/${{ github.repository }}@main/docs/latest.json"
+          for i in 1 2 3; do
+            if curl -fsS --max-time 20 "$URL" -o /dev/null; then
+              echo "已清除 jsDelivr 缓存：$URL"
+              exit 0
+            fi
+            echo "第 $i 次清除失败，3 秒后重试"
+            sleep 3
+          done
+          echo "清除失败（不影响发布，缓存到期后自动刷新）"
