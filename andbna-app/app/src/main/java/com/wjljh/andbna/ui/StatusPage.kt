@@ -258,7 +258,7 @@ private fun LocalStatusContent(
     ) { granted ->
         if (!granted) {
             msgOk = false
-            msg = "无通知权限：bot 在后台跑，通知栏看不到。可去系统设置"
+            msg = "无通知权限：bot 在后台跑，通知栏看不到。可去系统设置里给通知权限"
         }
     }
 

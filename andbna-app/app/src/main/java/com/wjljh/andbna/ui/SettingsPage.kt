@@ -699,7 +699,7 @@ private fun MiuixSettingsBody(
             SettingsMiuixGroup(topPadding = 0.dp) {
                 SwitchPreference(
                     title = "多 bot 由总模型决定谁回",
-                    summary = "一句话只让一个 bot 回，总模型挑挑选",
+                    summary = "一句话只让一个 bot 回，总模型挑选",
                     startAction = { SettingsRowIcon(Icons.Filled.Forum) },
                     checked = vm.gate,
                     onCheckedChange = { vm.switchGate(it) },

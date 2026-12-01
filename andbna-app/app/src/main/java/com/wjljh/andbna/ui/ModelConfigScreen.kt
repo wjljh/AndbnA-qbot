@@ -440,7 +440,7 @@ fun ModelConfigScreen(metrics: Metrics, onBack: () -> Unit) {
                         insideMargin = PanelTokens.PrefInside,
                         title = "取值",
                         summary = if (winCustomShown)
-                            "自定义" + contextWindow.trim().ifBlank { "131072" }
+                            "自定义 " + contextWindow.trim().ifBlank { "131072" }
                         else "现在 " + WINDOW_PRESETS[winPreset].first +
                             " · " + WINDOW_PRESETS[winPreset].second,
                         items = WINDOW_ITEMS,

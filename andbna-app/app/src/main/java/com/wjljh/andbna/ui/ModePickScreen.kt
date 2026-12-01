@@ -101,7 +101,7 @@ fun ModePickScreen(
                                 // 点一下就生效，不再二次确认；root / ADB 要先验证
                                 onClick = {
                                     if (mode.key == "root" && !RootHost.hasRoot()) {
-                                        blocked = "为检测到 root权限：若有可去 KernelSU系管理器 或 Magisk 授权，再重启 App"
+                                        blocked = "未检测到 root 权限：若有，可去 KernelSU 或 Magisk 授权后重启 App"
                                     } else if (mode == RunMode.ADB) {
                                         // ADB 不能静默写盘：授权 + 绑定都成功才算切过去
                                         if (!busy) {
