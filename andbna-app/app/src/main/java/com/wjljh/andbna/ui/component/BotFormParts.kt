@@ -202,7 +202,7 @@ fun BotFormSecretSection(saved: Boolean, value: String, onValueChange: (String) 
             text = if (saved) {
                 "已保存（Keystore AES-256/GCM 加密，落盘看不到明文）；留空保存 = 不改"
             } else {
-                "还没填 AppSecret"
+                "未填写 AppSecret 或丢失"
             },
             fontSize = 13.sp,
             color = PanelColors.onSurfaceVariantSummary,
@@ -232,7 +232,7 @@ fun BotFormPersonaSection(
             insideMargin = PanelTokens.PrefInside,
             title = "人格",
             // 没选中时右侧会显示候选首项（dropdown 自身行为），说明里点明「点开才算选中」
-            summary = if (selected.isBlank()) "还没选，点右侧展开" else "当前：" + selected,
+            summary = if (selected.isBlank()) "未选择，点右侧展开" else "当前：" + selected,
             items = items,
             selectedIndex = personas.indexOf(selected).coerceAtLeast(0),
             onSelectedIndexChange = { i ->
@@ -289,7 +289,7 @@ fun BotFormPersonaSection(
             )
         } else {
             Text(
-                text = "导入的 md / txt 复制到应用私有目录 files/personas/，只读原文件，不写 /sdcard；上限 256KB。",
+                text = "导入的 md / txt 复制到应用私有目录 files/personas/ ；上限 256KB。",
                 fontSize = 13.sp,
                 color = PanelColors.onSurfaceVariantSummary,
                 modifier = Modifier.padding(start = 4.dp, top = 6.dp),
@@ -350,7 +350,7 @@ fun BotFormModelSection(
                 label = "模型",
                 value = model,
                 onValueChange = onModel,
-                hint = "如 deepseek-chat",
+                hint = "如 deepseek-flash",
             )
             Spacer(Modifier.height(6.dp))
             PanelPillRow {

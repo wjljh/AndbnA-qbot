@@ -19,7 +19,7 @@ object MemoryRepo {
     /** 多选删除：一次调 bot_runner.memory_delete_many（整批合成一条 undo，可整批撤销） */
     suspend fun deleteMany(ctx: Context, appid: String, keys: List<String>): Result {
         val list = keys.filter { it.isNotBlank() }.distinct()
-        if (list.isEmpty()) return Result(false, "没有选中任何会话")
+        if (list.isEmpty()) return Result(false, "未选中任何会话")
         val r = BotHost.memoryDeleteMany(ctx, appid, list)
         val ok = r.startsWith("已删除")
         if (!ok) return Result(false, r.ifBlank { "删除失败：没有回执" })

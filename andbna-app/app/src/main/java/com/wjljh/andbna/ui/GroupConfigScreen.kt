@@ -366,7 +366,7 @@ private fun GroupEditScreen(
                             onValueChange = { v ->
                                 limit = v.filter { c -> c.isDigit() }.take(4).toIntOrNull() ?: 0
                             },
-                            label = "自定义额度，空着就是不限",
+                            label = "自定义额度，留空则不限",
                             numeric = true,
                         )
                     }
@@ -380,8 +380,8 @@ private fun GroupEditScreen(
                     SwitchPreference(
                         insideMargin = PanelTokens.PrefInside,
                         title = "整群静音",
-                        summary = if (enabled) "关着 · 这个群照常回"
-                        else "开着 · @ 也不回，定时群发也跳过",
+                        summary = if (enabled) "关闭 · 这个群照常回"
+                        else "开启 · @ 也不回，定时群发也跳过",
                         startAction = { RowIcon(Icons.Filled.Notes, PanelColors.onSurfaceVariantSummary) },
                         checked = !enabled,
                         onCheckedChange = { muted -> enabled = !muted },
@@ -451,17 +451,17 @@ private fun limitIndexOf(value: Int?): Int = when {
 /** 预设之外的数字 = 停在「自定义…」那行（读盘时决定输入框摊不摊开）。 */
 private fun limitPresetIndex(value: Int): Int = limitIndexOf(value)
 
-private val AUTO_LABELS = listOf("跟随 bot 设置", "开：该群自动接话", "关：只回 @")
+private val AUTO_LABELS = listOf("跟随 bot 设置", "开启：该群自动接话", "关：只回 @")
 private val AUTO_SUMMARIES = listOf(
     "跟随 bot 设置",
-    "开着 · 没 @ 也插话",
-    "关着 · 只回 @ 的消息",
+    "开启 · 没 @ 也插话",
+    "关闭 · 只回 @ 的消息",
 )
-private val WEB_LABELS = listOf("跟随 bot 设置", "开：允许联网", "关：这个群不联网")
+private val WEB_LABELS = listOf("跟随 bot 设置", "开启：允许联网", "关闭：这个群不联网")
 private val WEB_SUMMARIES = listOf(
     "跟随 bot 设置",
-    "开着 · 自判搜索和 #搜 #读 都能用",
-    "关着 · 自判搜索和 #搜 #读 都不出网",
+    "开启 · 自判搜索和 #搜 #读 都能用",
+    "关闭 · 自判搜索和 #搜 #读 都不出网",
 )
 
 /** 三态值 → 下拉下标（0 跟随 / 1 开 / 2 关）。 */

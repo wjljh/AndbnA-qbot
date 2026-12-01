@@ -588,7 +588,7 @@ private fun StepHero(icon: ImageVector, title: String, body: String) {
 
 /** 欢迎页的三条简介（标题 to 说明），不再列「第几步做什么」的清单。 */
 private val WELCOME_POINTS = listOf(
-    "QQ 机器人跑在本机" to "Python 打包在 App 里，不用模块，也不用开电脑",
+    "QQ 机器人跑在本机" to "Python 打包在 App 里，不用开电脑",
     "不上报数据" to "聊天和凭据只在本机",
     "多个 bot 一起挂" to "人格和记忆按 bot 各自独立",
 )
@@ -598,7 +598,7 @@ private fun ColumnScope.WelcomeStep() {
     StepHero(
         icon = OnboardIcons.Welcome,
         title = "欢迎使用 AndbnA",
-        body = "QQ 机器人整套跑在手机里，不用另装模块",
+        body = "让 QQ 机器人整套跑在手机里",
     )
     PanelGroupCard {
         WELCOME_POINTS.forEachIndexed { index, point ->
@@ -650,7 +650,7 @@ private fun ColumnScope.WelcomeStep() {
  */
 private val AT_RULE_POINTS = listOf(
     "群里默认只有 @ 它时才回" to
-        "不 @ 就不出声，免得刷屏",
+        "不 @ 就不出声，要开启请让群主开启获取群内所有消息权限",
     "想让它自己判断要不要接话" to
         "Bot → 编辑 → 打开「群里自动接话」",
     "只想让某些群活跃" to
@@ -662,7 +662,7 @@ private fun ColumnScope.AtRuleStep() {
     StepHero(
         icon = OnboardIcons.AtRule,
         title = "群聊里它默认只回 @",
-        body = "群里被 @ 才开口，这是默认的",
+        body = "群里被 @ 才开口，这是官方默认配置",
     )
     PanelGroupCard {
         AT_RULE_POINTS.forEachIndexed { index, point ->

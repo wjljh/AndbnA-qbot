@@ -154,7 +154,7 @@ fun StickerLibraryScreen(metrics: Metrics, appid: String, botName: String, onBac
                 ctx.stickerEnabled = on
                 BotStore.writeLlmJson(ctx)
             }
-            AppToast.show(if (on) "已允许 bot 自己发表情" else "已关闭：一条都不发，库还留着")
+            AppToast.show(if (on) "已允许 bot 自己发表情" else "已关闭：不允许发表情")
         }
     }
 
@@ -186,7 +186,7 @@ fun StickerLibraryScreen(metrics: Metrics, appid: String, botName: String, onBac
             AppToast.show(
                 when {
                     out.added.isNotEmpty() && out.errors.isEmpty() ->
-                        "已导入 " + out.added.size + " 张：给每张写个描述，空着不进候选"
+                        "已导入 " + out.added.size + " 张：给每张写个描述，留空不进候选"
                     out.added.isNotEmpty() ->
                         "导入 " + out.added.size + " 张，" + out.errors.size + " 张没成：" + out.errors.first()
                     else -> "没导入：" + (out.errors.firstOrNull() ?: "没有可用的图片")
@@ -240,14 +240,14 @@ fun StickerLibraryScreen(metrics: Metrics, appid: String, botName: String, onBac
                 BotFormSection(title = "表情 / 图片库") {
                     BotFormSwitchRow(
                         title = "允许 bot 自己发表情",
-                        summary = if (enabled) "开着 · 它会偶尔挑一张发" else "关着 · 一条都不发，图还留着",
+                        summary = if (enabled) "开启 · 它会偶尔挑一张发" else "关闭 · 一条都不发，图还留着",
                         checked = enabled,
                         onCheckedChange = { switchEnabled(it) },
                     )
                     Spacer(Modifier.height(PanelTokens.ContentGap))
                     StickerRhythmRow(
                         title = "自己发图的频率",
-                        summary = "隔几条回一张，模型也能自己挑",
+                        summary = "隔几条回一张，模型可自己判断",
                         items = everyItems,
                         selectedIndex = everyIndex,
                         onSelectedIndexChange = { i ->
@@ -298,7 +298,7 @@ fun StickerLibraryScreen(metrics: Metrics, appid: String, botName: String, onBac
                         PanelEmptyState(
                             icon = Icons.Rounded.Image,
                             title = "还没有表情：点右下角导入",
-                            body = "png / jpg / gif / webp / bmp 都能用。单张 ≤5 MB，整库 ≤200 MB。",
+                            body = "png / jpg / gif / webp / bmp 均可。单张 ≤5 MB，整库 ≤200 MB。",
                         )
                     }
                 } else {
@@ -409,8 +409,8 @@ fun StickerLibraryScreen(metrics: Metrics, appid: String, botName: String, onBac
 
     PanelConfirmDialog(
         show = showDelete,
-        title = "删除这张表情",
-        body = deleting?.let { "原图和缩略图一起删，删了没法恢复。" } ?: "",
+        title = "删除此表情",
+        body = deleting?.let { "原图和缩略图一起删，删除没法恢复。" } ?: "",
         confirmLabel = "删除",
         onConfirm = {
             val target = deleting
@@ -616,7 +616,7 @@ private fun StickerEditDialog(
                         text = "保存",
                         onClick = {
                             if (desc.isBlank()) {
-                                err = "没写描述：空着不进候选。写一句再保存"
+                                err = "没写描述：留空不进候选。"
                             } else {
                                 onSave(desc, splitTags(tags))
                             }

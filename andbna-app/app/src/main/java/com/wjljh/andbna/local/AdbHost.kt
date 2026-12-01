@@ -44,7 +44,7 @@ object AdbHost {
 
     fun summary(): String = when {
         !available() -> "Shizuku 没在运行"
-        !granted() -> "Shizuku 在运行，本 App 还没被授权"
+        !granted() -> "Shizuku 在运行，本 App 还未被授权"
         else -> "Shizuku v${version()}，已授权"
     }
 }

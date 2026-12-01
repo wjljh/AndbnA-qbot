@@ -101,12 +101,12 @@ fun ModePickScreen(
                                 // 点一下就生效，不再二次确认；root / ADB 要先验证
                                 onClick = {
                                     if (mode.key == "root" && !RootHost.hasRoot()) {
-                                        blocked = "没拿到 root：去 KernelSU 或 Magisk 授权，再重启 App"
+                                        blocked = "为检测到 root权限：若有可去 KernelSU系管理器 或 Magisk 授权，再重启 App"
                                     } else if (mode == RunMode.ADB) {
                                         // ADB 不能静默写盘：授权 + 绑定都成功才算切过去
                                         if (!busy) {
                                             busy = true
-                                            blocked = "等 Shizuku 授权…"
+                                            blocked = "等待 Shizuku 授权…"
                                             ShizukuShell.switchToAdb(ctx) { r ->
                                                 busy = false
                                                 if (r.ok) {
@@ -130,7 +130,7 @@ fun ModePickScreen(
                 if (!allowBack) {
                     item(key = "foot") {
                         Text(
-                            text = "选完就按这个跑。想换，去「设置 → 运行模式」。",
+                            text = "选完就按这个跑。想换，点击主页允许状态卡片。",
                             fontSize = 11.sp,
                             color = PanelColors.onSurfaceVariantSummary,
                             modifier = Modifier.padding(horizontal = 4.dp),

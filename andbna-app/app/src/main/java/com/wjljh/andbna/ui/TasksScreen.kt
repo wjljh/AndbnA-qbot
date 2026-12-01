@@ -137,7 +137,7 @@ fun TasksScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                 SectionCard(metrics, title = "已设置") {
                     if (tasks.isEmpty()) {
                         Text(
-                            "还没有。加一条就是每天固定时刻发一条消息。",
+                            "当前无，可添加。",
                             fontSize = 14.sp,
                             color = PanelColors.onSurfaceVariantSummary,
                         )

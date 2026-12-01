@@ -110,7 +110,7 @@ fun BotAddScreen(metrics: Metrics, onBack: () -> Unit, onCreated: (String) -> Un
         onImported = { n ->
             personas = PersonaAssets.listAll(ctx)
             persona = PersonaAssets.CUSTOM_PREFIX + n
-            msg = "人格导进来了：" + n
+            msg = "人格已导入：" + n
         },
         onMessage = { msg = it },
     )
@@ -119,7 +119,7 @@ fun BotAddScreen(metrics: Metrics, onBack: () -> Unit, onCreated: (String) -> Un
     fun create() {
         val id = appid.trim()
         if (id.isBlank()) {
-            msg = "没填 AppID：填一个再点创建"
+            msg = "未填 AppID：请前往填写"
             return
         }
         // 读盘 / 写盘（含密钥加密）都在 IO：点一下「创建」不再卡主线程
@@ -178,7 +178,7 @@ fun BotAddScreen(metrics: Metrics, onBack: () -> Unit, onCreated: (String) -> Un
                     label = "AppID",
                     value = appid,
                     onValueChange = { appid = it.trim() },
-                    hint = "开放平台上那个数字 AppID",
+                    hint = "开放平台所显示的 AppID (一串数字)",
                     numeric = true,
                 )
                 // 名字在添加页就能填（用户反馈「添加界面没有名字编辑选项」：
@@ -188,7 +188,7 @@ fun BotAddScreen(metrics: Metrics, onBack: () -> Unit, onCreated: (String) -> Un
                     label = "名字",
                     value = name,
                     onValueChange = { name = it },
-                    hint = "起个名字，留空就显示 AppID",
+                    hint = "给你的 bot 起个名字，留空则显示 AppID",
                 )
                 HorizontalDivider(
                     modifier = Modifier.padding(vertical = 12.dp),
@@ -197,7 +197,7 @@ fun BotAddScreen(metrics: Metrics, onBack: () -> Unit, onCreated: (String) -> Un
                 )
                 BotFormSwitchRow(
                     title = "启用",
-                    summary = if (enabled) "建完就启用，服务一起来就上线" else "先关着，之后在卡片上打开",
+                    summary = if (enabled) "创建完就启用，服务一起来就上线" else "关闭，创建完需手动开启",
                     checked = enabled,
                     onCheckedChange = { enabled = it },
                 )
@@ -217,7 +217,7 @@ fun BotAddScreen(metrics: Metrics, onBack: () -> Unit, onCreated: (String) -> Un
                     PersonaAssets.deleteCustom(ctx, full)
                     personas = PersonaAssets.listAll(ctx)
                     if (persona == full) persona = ""
-                    msg = "人格删了：" + full.removePrefix(PersonaAssets.CUSTOM_PREFIX)
+                    msg = "已删除人格：" + full.removePrefix(PersonaAssets.CUSTOM_PREFIX)
                 },
             )
 

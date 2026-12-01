@@ -101,7 +101,7 @@ object UpdateInstaller {
         // ④ 签名
         val mine = installedSignature(pm, ctx.packageName)
         val theirs = archiveSignature(arch)
-        if (mine == null || theirs == null) return Check(false, "读不出签名（无法确认是自己签的包）")
+        if (mine == null || theirs == null) return Check(false, "读不出签名（无法确认是自己的包）")
         if (!mine.contentEquals(theirs)) return Check(false, "签名与已安装版本不一致")
 
         return Check(true)

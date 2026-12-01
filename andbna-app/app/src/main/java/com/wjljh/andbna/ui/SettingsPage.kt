@@ -316,7 +316,7 @@ private class SettingsVm(val ctx: Context, val scope: CoroutineScope) {
         SettingsPrefs.put(ctx, "group_autochat", if (on) "1" else "0")
         scope.launch {
             withContext(Dispatchers.IO) { BotHost.setGroupAutochat(on) }
-            AppToast.show(if (on) "群里自动接话开了：它会自己判断要不要插话" else "群里自动接话关了：只有 @ 才回")
+            AppToast.show(if (on) "自动接话已开启：模型会自己判断要不要插话" else "自动接话已关闭：只有 @ 才回")
         }
     }
 
@@ -359,7 +359,7 @@ private class SettingsVm(val ctx: Context, val scope: CoroutineScope) {
         nameHit = on
         ctx.nameHitAsCall = on
         BotStore.writeLlmJson(ctx)
-        AppToast.show("名字命中就当被叫：" + if (on) "开了" else "关了")
+        AppToast.show("名字命中就当被叫：" + if (on) "开了" else "已关闭")
     }
 
     // ── 表情 / 图片库节奏（全局一档，所有 bot 共用 prefs 一份 + llm.json 一份）──
@@ -435,7 +435,7 @@ private class SettingsVm(val ctx: Context, val scope: CoroutineScope) {
         videoWatch = on
         ctx.videoWatch = on
         BotStore.writeLlmJson(ctx)
-        AppToast.show(if (on) "观看视频开了：会去搜字幕和标签" else "观看视频关了：只看标题")
+        AppToast.show(if (on) "观看视频已开启：会去搜字幕和标签" else "观看视频已关闭：只看标题")
     }
 
     // ── 每日上限：5 个预设 +「无上限」+「自定义…」（选自定义就地输入数字）──
@@ -524,7 +524,7 @@ private class SettingsVm(val ctx: Context, val scope: CoroutineScope) {
     fun switchAutoStart(on: Boolean) {
         autoStart = on
         SettingsPrefs.put(ctx, "auto_start", if (on) "1" else "0")
-        AppToast.show(if (on) "开机自启开了" else "开机自启关了")
+        AppToast.show(if (on) "开机自启启用" else "禁用开机自启")
     }
 
     /**
@@ -535,7 +535,7 @@ private class SettingsVm(val ctx: Context, val scope: CoroutineScope) {
         autoPull = on
         scope.launch {
             withContext(Dispatchers.IO) { PullBack.setAutoEnabled(ctx, on) }
-            AppToast.show(if (on) "自动拉回开了：看门狗上岗" else "自动拉回关了：看门狗退出")
+            AppToast.show(if (on) "自动拉回已开启" else "自动拉回已关闭")
         }
     }
 
@@ -599,7 +599,7 @@ private class SettingsVm(val ctx: Context, val scope: CoroutineScope) {
         persistBotChat(
             { ctx.botGateEnabled = on },
             if (on) "Bot 互聊：一句话只让一个 bot 回"
-            else "Bot 互聊：总模型不管了，各 bot 自己判断",
+            else "Bot 互聊：总模型不再接管，各 bot 自己判断",
         )
     }
 
@@ -611,8 +611,8 @@ private class SettingsVm(val ctx: Context, val scope: CoroutineScope) {
         masterGuard = on
         persistBotChat(
             { ctx.masterWordGuard = on },
-            if (on) "非主人不称呼主人：开着，「主人」换成你配的称呼"
-            else "非主人不称呼主人：关了，只提示不改字",
+            if (on) "非主人不称呼主人：开启，「主人」换成你配的称呼"
+            else "非主人不称呼主人：关闭，只提示不改字",
         )
     }
 
@@ -722,14 +722,14 @@ private fun MiuixSettingsBody(
             SettingsMiuixGroup(topPadding = 0.dp) {
                 SwitchPreference(
                     title = "多 bot 由总模型决定谁回",
-                    summary = "一句话只让一个 bot 回，总模型挑谁",
+                    summary = "一句话只让一个 bot 回，总模型挑挑选",
                     startAction = { SettingsRowIcon(Icons.Filled.Forum) },
                     checked = vm.gate,
                     onCheckedChange = { vm.switchGate(it) },
                 )
                 PanelDropdown(
                     title = "每个 bot 连续发言上限",
-                    summary = "连说这么多条就先停，把话头让人",
+                    summary = "连续发言到上限后停止话题",
                     startAction = { SettingsRowIcon(Icons.Filled.Notes) },
                     items = vm.turnLabels,
                     selectedIndex = vm.turnIndex,
@@ -754,7 +754,7 @@ private fun MiuixSettingsBody(
                 // 试点：换成玻璃下拉（miuix-glass 的 GlassDropdownPreference，见 PanelDropdown）
                 PanelDropdown(
                     title = "回复延迟",
-                    summary = "随机等一会儿再回，别秒回",
+                    summary = "让 bot 更具真人感",
                     startAction = { SettingsRowIcon(Icons.Filled.Speed) },
                     items = vm.delayLabels,
                     selectedIndex = vm.delayIndex,
@@ -792,7 +792,7 @@ private fun MiuixSettingsBody(
                 )
                 PanelDropdown(
                     title = "每日上限",
-                    summary = "每天最多回多少条，群配置能单设",
+                    summary = "每天最多回多少条，可根据不同 bot 配置",
                     startAction = { SettingsRowIcon(Icons.Filled.Speed) },
                     items = vm.dailyLimitItems,
                     selectedIndex = vm.dailyLimitIndex,
@@ -817,7 +817,7 @@ private fun MiuixSettingsBody(
             SettingsMiuixGroup(topPadding = 0.dp) {
                 PanelDropdown(
                     title = "自己发图的频率",
-                    summary = "隔几条回一张，模型也能自己挑",
+                    summary = "隔几条回一张，模型可自己判断",
                     startAction = { SettingsRowIcon(Icons.Rounded.Image) },
                     items = vm.stickerEveryLabels,
                     selectedIndex = vm.stickerEveryIndex,
@@ -881,14 +881,14 @@ private fun MiuixSettingsBody(
             SettingsMiuixGroup {
                 SwitchPreference(
                     title = "开机自动启动",
-                    summary = if (vm.autoStart) "开着" else "关着",
+                    summary = if (vm.autoStart) "开启" else "关闭",
                     startAction = { SettingsRowIcon(Icons.Filled.PlayArrow) },
                     checked = vm.autoStart,
                     onCheckedChange = { vm.switchAutoStart(it) },
                 )
                 SwitchPreference(
                     title = "运行中的通知栏提醒",
-                    summary = "通知栏挂一条，点一下回 App",
+                    summary = "通知栏挂一条，点击可回 App",
                     startAction = { SettingsRowIcon(Icons.Filled.Notifications) },
                     checked = vm.runNotif,
                     onCheckedChange = { vm.switchRunNotif(it) },
@@ -897,7 +897,7 @@ private fun MiuixSettingsBody(
                 if (curMode != RunMode.NORMAL) {
                     SwitchPreference(
                         title = "自动拉回",
-                        summary = if (vm.autoPull) "开着 · 被杀后自动拉回" else "关着 · 被杀后不拉",
+                        summary = if (vm.autoPull) "开启 · 被杀后自动拉回" else "关闭 · 被杀后不拉",
                         startAction = { SettingsRowIcon(Icons.Filled.Refresh) },
                         checked = vm.autoPull,
                         onCheckedChange = { vm.switchAutoPull(it) },
@@ -951,7 +951,7 @@ private fun MiuixSettingsBody(
                 SettingsMiuixGroup {
                     ArrowPreference(
                         title = "重看使用引导",
-                        summary = "清掉完成标记，重新走引导",
+                        summary = "可重看引导",
                         startAction = { SettingsRowIcon(Icons.Filled.Refresh) },
                         onClick = actions.onReplayOnboarding,
                     )
@@ -1174,7 +1174,7 @@ private fun MaterialSettingsBody(
                 item {
                     SegmentedSwitchItem(
                         title = "多 bot 由总模型决定谁回",
-                        summary = "一句话只让一个 bot 回，总模型挑谁",
+                        summary = "一句话只让一个 bot 回，总模型挑挑选",
                         icon = Icons.Filled.Forum,
                         checked = vm.gate,
                         onCheckedChange = { vm.switchGate(it) },
@@ -1183,7 +1183,7 @@ private fun MaterialSettingsBody(
                 item {
                     SegmentedDropdownItem(
                         title = "每个 bot 连续发言上限",
-                        summary = "连说这么多条就先停，把话头让人",
+                        summary = "连续发言到上限后停止话题",
                         icon = Icons.Filled.Notes,
                         items = vm.turnLabels,
                         selectedIndex = vm.turnIndex,
@@ -1213,7 +1213,7 @@ private fun MaterialSettingsBody(
                 item {
                     SegmentedDropdownItem(
                         title = "回复延迟",
-                        summary = "随机等一会儿再回，别秒回",
+                        summary = "让 bot 更具真人感",
                         icon = Icons.Filled.Speed,
                         items = vm.delayLabels,
                         selectedIndex = vm.delayIndex,
@@ -1255,7 +1255,7 @@ private fun MaterialSettingsBody(
                 item {
                     SegmentedDropdownItem(
                         title = "每日上限",
-                        summary = "每天最多回多少条，群配置能单设",
+                        summary = "每天最多回多少条，可根据不同 bot 配置",
                         icon = Icons.Filled.Speed,
                         items = vm.dailyLimitItems,
                         selectedIndex = vm.dailyLimitIndex,
@@ -1284,7 +1284,7 @@ private fun MaterialSettingsBody(
                 item {
                     SegmentedDropdownItem(
                         title = "自己发图的频率",
-                        summary = "隔几条回一张，模型也能自己挑",
+                        summary = "隔几条回一张，模型可自己判断",
                         icon = Icons.Rounded.Image,
                         items = vm.stickerEveryLabels,
                         selectedIndex = vm.stickerEveryIndex,
@@ -1350,7 +1350,7 @@ private fun MaterialSettingsBody(
                 item {
                     SegmentedSwitchItem(
                         title = "开机自动启动",
-                        summary = if (vm.autoStart) "开着" else "关着",
+                        summary = if (vm.autoStart) "开启" else "关闭",
                         icon = Icons.Filled.PlayArrow,
                         checked = vm.autoStart,
                         onCheckedChange = { vm.switchAutoStart(it) },
@@ -1359,7 +1359,7 @@ private fun MaterialSettingsBody(
                 item {
                     SegmentedSwitchItem(
                         title = "运行中的通知栏提醒",
-                        summary = "通知栏挂一条，点一下回 App",
+                        summary = "通知栏挂一条，点击可回 App",
                         icon = Icons.Filled.Notifications,
                         checked = vm.runNotif,
                         onCheckedChange = { vm.switchRunNotif(it) },
@@ -1370,7 +1370,7 @@ private fun MaterialSettingsBody(
                     item {
                         SegmentedSwitchItem(
                             title = "自动拉回",
-                            summary = if (vm.autoPull) "开着 · 被杀后自动拉回" else "关着 · 被杀后不拉",
+                            summary = if (vm.autoPull) "开启 · 被杀后自动拉回" else "关闭 · 被杀后不拉",
                             icon = Icons.Filled.Refresh,
                             checked = vm.autoPull,
                             onCheckedChange = { vm.switchAutoPull(it) },
@@ -1431,7 +1431,7 @@ private fun MaterialSettingsBody(
                     item {
                         SegmentedArrowItem(
                             title = "重看使用引导",
-                            summary = "清掉完成标记，重新走引导",
+                            summary = "可重看引导",
                             icon = Icons.Filled.Refresh,
                             onClick = actions.onReplayOnboarding,
                         )
@@ -1522,7 +1522,7 @@ private fun DelayCustomDialog(
                 verticalArrangement = Arrangement.spacedBy(PanelTokens.RowSpacing),
             ) {
                 Text(
-                    text = "两个秒数之间随机等一会儿再回。都填 0 就是不延迟。",
+                    text = "两个秒数之间随机等一下，都填 0 则不延迟。",
                     style = MiuixTheme.textStyles.footnote2,
                     color = MiuixTheme.colorScheme.onBackground,
                 )

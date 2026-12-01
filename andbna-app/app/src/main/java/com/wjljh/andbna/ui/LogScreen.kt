@@ -282,14 +282,14 @@ private fun LogBodyMiuix(
         ArrowPreference(
             insideMargin = prefInside,
             title = "保存日志",
-            summary = "存到你挑的位置",
+            summary = "存到指定位置",
             startAction = { RowIcon(Icons.Rounded.CheckCircle, iconTint) },
             onClick = onSave,
         )
         ArrowPreference(
             insideMargin = prefInside,
             title = "分享日志",
-            summary = "扔给别的 App",
+            summary = "转发给别的 App",
             startAction = { RowIcon(Icons.Rounded.Share, iconTint) },
             onClick = onShare,
         )
@@ -345,7 +345,7 @@ private fun LogBodyMaterial(
         item {
             SegmentedArrowItem(
                 title = "保存日志",
-                summary = "存到你挑的位置",
+                summary = "存到指定位置",
                 icon = Icons.Filled.CheckCircle,
                 onClick = onSave,
             )
@@ -353,7 +353,7 @@ private fun LogBodyMaterial(
         item {
             SegmentedArrowItem(
                 title = "分享日志",
-                summary = "扔给别的 App",
+                summary = "转发给别的 App",
                 icon = Icons.Filled.Share,
                 onClick = onShare,
             )
@@ -377,7 +377,7 @@ private fun LogBodyMaterial(
 private fun LogText(shown: String) {
     if (shown.isBlank()) {
         Text(
-            "还没有日志",
+            "当前无日志",
             fontSize = 14.sp,
             color = PanelColors.onSurfaceVariantSummary,
         )

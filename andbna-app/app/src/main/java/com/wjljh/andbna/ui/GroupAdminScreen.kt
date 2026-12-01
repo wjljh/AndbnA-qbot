@@ -235,7 +235,7 @@ private fun AdminListPage(
         }
 
         PanelNotice(
-            "一个群一份规则：group_admin/<openid>.json。没配过的群我不管",
+            "一个群一份规则：group_admin/<openid>.json。没配过的群不处理",
         )
     }
 }
@@ -325,22 +325,22 @@ private fun AdminRuleScreen(
         SectionCard(metrics, title = "开关与判定", gap = 10.dp) {
             AdminSwitchRow(
                 title = "启用本群管理",
-                summary = if (r.enabled) "开着 · 命中就按下面的阶梯处理"
-                else "关着 · 这个群不管，规则还留着",
+                summary = if (r.enabled) "开启 · 命中就按下面的阶梯处理"
+                else "关闭 · 这个群不管，规则还留着",
                 checked = r.enabled,
                 onCheckedChange = { edit(r.copy(enabled = it)) },
                 icon = Icons.Filled.Notes,
             )
             AdminSwitchRow(
                 title = "命中后撤回该消息",
-                summary = if (r.recallEnabled) "开 · 先撤那条违规消息" else "关 · 只警告，消息留在群里",
+                summary = if (r.recallEnabled) "开启 · 先撤那条违规消息" else "关闭 · 只警告，消息留在群里",
                 checked = r.recallEnabled,
                 onCheckedChange = { edit(r.copy(recallEnabled = it)) },
                 icon = Icons.Filled.Tune,
             )
             AdminSwitchRow(
                 title = "撤回后 @ 对方警告",
-                summary = if (r.warnEnabled) "开 · 撤回后在群里 @ 他一句" else "关 · 不 @ 也不说话，只处罚",
+                summary = if (r.warnEnabled) "开启 · 撤回后在群里 @ 他一句" else "关闭 · 不 @ 也不说话，只处罚",
                 checked = r.warnEnabled,
                 onCheckedChange = { edit(r.copy(warnEnabled = it)) },
                 icon = Icons.Filled.Speed,
@@ -361,7 +361,7 @@ private fun AdminRuleScreen(
             )
             Text(
                 text = if (r.keywords.isEmpty() && r.mode != GroupAdmin.MODE_MODEL) {
-                    "词库是空的：加一个词，或者改用「只用模型」"
+                    "词库为空：添加关键词或改用「只用模型」"
                 } else {
                     "复核在命中后多问一次模型，杀错更少"
                 },
@@ -376,7 +376,7 @@ private fun AdminRuleScreen(
         SectionCard(metrics, title = "关键词 · " + r.keywords.size + " 个", gap = 6.dp) {
             if (r.keywords.isEmpty()) {
                 Text(
-                    text = "词库是空的：点下面「添加关键词」补一个",
+                    text = "词库为空：点下面「添加关键词」添加",
                     fontSize = 13.sp,
                     color = PanelColors.onSurfaceVariantSummary,
                     modifier = Modifier.padding(start = 4.dp, bottom = 4.dp),
@@ -399,7 +399,7 @@ private fun AdminRuleScreen(
                     ) {
                         Icon(
                             imageVector = MiuixIcons.Delete,
-                            contentDescription = "删除这个关键词",
+                            contentDescription = "删除此关键词",
                             tint = PanelColors.error,
                         )
                     }
@@ -513,7 +513,7 @@ private fun AdminRuleScreen(
         if (error.isNotBlank()) PanelNotice(error, isError = true)
 
         Text(
-            text = "权限不够时我会降级成「撤回 + 警告」，不是坏了",
+            text = "权限不够时会降级成「撤回 + 警告」",
             fontSize = 13.sp,
             color = PanelColors.onSurfaceVariantSummary,
             modifier = Modifier.padding(start = 4.dp),
@@ -653,12 +653,12 @@ private fun AdminSwitchRow(
 private const val PREREQ_TITLE = "使用前提"
 
 private const val PREREQ_INTRO =
-    "这些得平台给权限，不是我坏了："
+    "请先前往开放平台给予权限："
 
 private val PREREQ_ITEMS = listOf(
-    "1. 先给机器人开群管理权限。QQ 开放平台 → 你的机器人 → 权限 / 事件订阅，把「撤回消息」「群管理」勾上。",
-    "2. 勾完还不够，群主得在群里再授权一次。没授权时接口直接拒，日志里有错误码。",
-    "3. 「进群欢迎」要靠群成员事件。这个不勾就收不到通知，不是坏了。",
+    "1. 先给机器人开群管理权限。QQ 开放平台 → 你的机器人 → 权限 / 事件订阅，勾选「撤回消息」「群管理」。",
+    "2. 勾完还不够，需要群主给予管理员权限。没授权时接口直接拒，日志里有错误码。",
+    "3. 「进群欢迎」要靠群成员事件。这个不勾就收不到通知。",
     "4. 禁言和踢人只对普通成员有效，群主和管理员动不了。没权限时我降级成「撤回 + 警告」。",
 )
 
@@ -672,7 +672,7 @@ private val MODE_VALUES = listOf(
 private val MODE_LABELS = listOf("关键词", "关键词 + 模型复核（推荐）", "只用模型")
 
 private val MODE_SUMMARIES = listOf(
-    "只比对词库，最快，可能杀错",
+    "只比对词库，最快，可能误杀",
     "先命中词库再让模型确认，更稳",
     "不看词库，每条都问模型，最花钱",
 )

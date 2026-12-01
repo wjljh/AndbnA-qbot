@@ -208,7 +208,7 @@ fun ModelConfigScreen(metrics: Metrics, onBack: () -> Unit) {
             error = "先填「接口地址」和「API Key」，再验证思考强度"
             return
         }
-        notice = if (effort.isBlank()) "没设思考强度，这次按平台默认验" else ""
+        notice = if (effort.isBlank()) "未设思考强度，本次按平台默认验" else ""
         error = ""
         verifyBusy = true
         verifyLine = ""
@@ -223,7 +223,7 @@ fun ModelConfigScreen(metrics: Metrics, onBack: () -> Unit) {
             }
             val o = runCatching { JSONObject(raw) }.getOrNull()
             verifyBusy = false
-            verifyLine = o?.optString("line").orEmpty().ifBlank { "没验出结果：接口一个结论都没回" }
+            verifyLine = o?.optString("line").orEmpty().ifBlank { "未验出结果：接口一个结论都没回" }
             verifyDetail = o?.optString("detail").orEmpty()
             verifyFailed = o?.optString("state").orEmpty() == "fail"
         }
@@ -238,7 +238,7 @@ fun ModelConfigScreen(metrics: Metrics, onBack: () -> Unit) {
             "search" -> searchModel = name
         }
         sheetFor = ""
-        notice = "已填入「" + name + "」，点保存才落盘"
+        notice = "已填入「" + name + "」，点保存后落盘"
         error = ""
     }
 
@@ -296,7 +296,7 @@ fun ModelConfigScreen(metrics: Metrics, onBack: () -> Unit) {
                 SectionCard(metrics, title = "其他模型", gap = PanelTokens.ContentGap) {
                     SlotBlock(
                         title = "识图模型",
-                        help = "留空就跟主模型，看图用它",
+                        help = "留空则沿用主模型",
                         value = visionModel,
                         main = mainModel,
                         busy = busy == "vision",
@@ -307,7 +307,7 @@ fun ModelConfigScreen(metrics: Metrics, onBack: () -> Unit) {
                     SlotDivider()
                     SlotBlock(
                         title = "判定模型",
-                        help = "留空就跟主模型，只回 0/1，配便宜的够",
+                        help = "留空则沿用主模型",
                         value = judgeModel,
                         main = mainModel,
                         busy = busy == "judge",
@@ -318,7 +318,7 @@ fun ModelConfigScreen(metrics: Metrics, onBack: () -> Unit) {
                     SlotDivider()
                     SlotBlock(
                         title = "摘要模型",
-                        help = "留空就跟主模型，压旧对话时用它",
+                        help = "留空则沿用主模型",
                         value = summaryModel,
                         main = mainModel,
                         busy = busy == "summary",
@@ -329,7 +329,7 @@ fun ModelConfigScreen(metrics: Metrics, onBack: () -> Unit) {
                     SlotDivider()
                     SlotBlock(
                         title = "搜索模型",
-                        help = "留空就跟主模型，#搜 / #读 转述靠它",
+                        help = "留空则沿用主模型，#搜 / #读 转述靠它",
                         value = searchModel,
                         main = mainModel,
                         busy = busy == "search",
@@ -398,8 +398,8 @@ fun ModelConfigScreen(metrics: Metrics, onBack: () -> Unit) {
                         )
                     }
                     Text(
-                        text = "官方 DeepSeek 认 None / Minimal / Low / Medium / High / " +
-                            "Xhigh / Ultra / Max，发出去用小写。留空最稳。",
+                        text = "官方 DeepSeek 可选 None / Minimal / Low / Medium / High / " +
+                            "Xhigh / Ultra / Max",
                         fontSize = 13.sp,
                         color = PanelColors.onSurfaceVariantSummary,
                         modifier = Modifier.padding(top = 6.dp),
@@ -440,7 +440,7 @@ fun ModelConfigScreen(metrics: Metrics, onBack: () -> Unit) {
                         insideMargin = PanelTokens.PrefInside,
                         title = "取值",
                         summary = if (winCustomShown)
-                            "自己填的 " + contextWindow.trim().ifBlank { "131072" }
+                            "自定义" + contextWindow.trim().ifBlank { "131072" }
                         else "现在 " + WINDOW_PRESETS[winPreset].first +
                             " · " + WINDOW_PRESETS[winPreset].second,
                         items = WINDOW_ITEMS,
@@ -481,8 +481,8 @@ fun ModelConfigScreen(metrics: Metrics, onBack: () -> Unit) {
                 SectionCard(metrics, title = "联网搜索") {
                     SwitchPreference(
                         title = "联网搜索",
-                        summary = if (webOn) "开着 · #搜 / #读 和自动搜索都能用"
-                        else "关了就完全不出网",
+                        summary = if (webOn) "开启 · #搜 / #读 和自动搜索都能用"
+                        else "关闭就完全不出网",
                         checked = webOn,
                         onCheckedChange = { webOn = it },
                     )
@@ -493,7 +493,7 @@ fun ModelConfigScreen(metrics: Metrics, onBack: () -> Unit) {
                         summary = providerLabel(provider) +
                             if (provider == "deepseek") " · 用主模型 Key 调 /v1/tools"
                             else if (provider == "off") "" else " · " +
-                                searchBase.ifBlank { "还没填地址" },
+                                searchBase.ifBlank { "还未填地址" },
                         items = PROVIDER_LABELS,
                         selectedIndex = PROVIDERS.indexOf(provider).coerceAtLeast(0),
                         onSelectedIndexChange = { i ->
@@ -544,18 +544,18 @@ fun ModelConfigScreen(metrics: Metrics, onBack: () -> Unit) {
                         )
                     }
                     SwitchPreference(
-                        title = "让模型自己决定要不要查",
+                        title = "模型自己判断是否需要",
                         summary = if (autoDecide)
-                            "开着 · 拿不准就先搜再答，最多 5 次"
-                        else "关着 · 只有 #搜 / #读 和几个触发词才联网",
+                            "开启 · 拿不准就先搜再答，最多 5 次"
+                        else "关闭 · 只有 #搜 / #读 和几个触发词才联网",
                         checked = autoDecide,
                         onCheckedChange = { autoDecide = it },
                     )
                     SwitchPreference(
                         title = "搜索结果人设化回答",
                         summary = if (personaStyle)
-                            "开着 · 搜完按人格说一段，最多带 1 条链接"
-                        else "关着 · 原始列表，标题摘要加链接逐条贴",
+                            "开启 · 搜完按人格说一段，最多带 1 条链接"
+                        else "关闭 · 原始列表，标题摘要加链接逐条贴",
                         checked = personaStyle,
                         onCheckedChange = { personaStyle = it },
                     )
@@ -564,7 +564,7 @@ fun ModelConfigScreen(metrics: Metrics, onBack: () -> Unit) {
                             "#搜 / #读 只有主人能用。" +
                             "中转站一般没有 /v1/tools，改用 SearXNG 或自定义。" +
                             "#读 只有 DeepSeek 官方能抓。" +
-                            "DeepSeek 官方计费：每 1000 次 5 元。",
+                            "DeepSeek 官方计费：按 token 计费。",
                         fontSize = 13.sp,
                         color = PanelColors.onSurfaceVariantSummary,
                         modifier = Modifier.padding(top = 6.dp),

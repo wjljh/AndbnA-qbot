@@ -133,7 +133,7 @@ private const val OP_MIN_VISIBLE_MS = 2_000L
 private fun startFailText(): String {
     val fromState = Regex("启动失败\\s*[：:](.+)")
         .find(BotHost.stateText())?.groupValues?.get(1)?.trim().orEmpty()
-    return fromState.ifBlank { BotHost.lastError.trim() }.ifBlank { "python 没起来，日志页有细节" }.take(40)
+    return fromState.ifBlank { BotHost.lastError.trim() }.ifBlank { "python 未启动，请到日志页查看" }.take(40)
 }
 
 @Composable
@@ -235,7 +235,7 @@ private fun LocalStatusContent(
                 // 超时了还活着 = 没停干净，如实说；否则就是停好了
                 val stuck = alive
                 op = ""
-                AppToast.show(if (stuck) "停止失败：bot 还在跑" else "已停止")
+                AppToast.show(if (stuck) "停止失败：bot 运行中" else "已停止")
             }
         }
     }
@@ -258,7 +258,7 @@ private fun LocalStatusContent(
     ) { granted ->
         if (!granted) {
             msgOk = false
-            msg = "没给通知权限：bot 照跑，通知栏看不到。去系统设置开一下"
+            msg = "无通知权限：bot 在后台跑，通知栏看不到。可去系统设置"
         }
     }
 
@@ -435,7 +435,7 @@ private fun LocalStatusContent(
                             onClick = {
                                 // 没启用的 bot 也要能点：点了就说明原因，别给一个没反应的死按钮
                                 if (botCount == 0) {
-                                    AppToast.show("还没启用任何一个 bot：去「Bot」页加一个")
+                                    AppToast.show("还未启用任何一个 bot：可去「Bot」页添加")
                                 } else if (op.isBlank() && !starting) {
                                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                                         askNotif.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -483,7 +483,7 @@ private fun LocalStatusContent(
                             go()
                         } else {
                             msgOk = true
-                            msg = "自动拉回在设置里关着：去底栏「设置」打开"
+                            msg = "自动拉回已关闭：可去「设置」打开"
                         }
                     })
                     PullBack.Action.NONE -> null
@@ -538,7 +538,7 @@ private fun LocalStatusContent(
     PanelConfirmDialog(
         show = resumeAsk,
         title = "恢复自动拉回",
-        body = "自动拉回到上限了，所以停了。恢复会清掉计数，看门狗重新上岗，" +
+        body = "自动拉回已达上限，服务停止。恢复可重新开启，看门狗重新上岗，" +
             "被杀后照样拉回。",
         confirmLabel = "恢复自动拉回",
         danger = false,
@@ -547,7 +547,7 @@ private fun LocalStatusContent(
             scope.launch {
                 withContext(Dispatchers.IO) { PullBack.resumeFromLimit(ctx) }
                 msgOk = true
-                msg = "自动拉回开了：看门狗重新上岗"
+                msg = "自动拉回已启用"
                 // 脚本被 spawn 后才写 pid/state/hb，上岗要一两秒：连读几次，别停在「未启用」上
                 listOf(600L, 1500L, 3000L, 5000L).forEach { wait ->
                     delay(wait)
@@ -967,7 +967,7 @@ private fun AdbCard() {
                 onClick = {
                     // 一次走完「申请 → 绑定」：三种结果（未运行 / 已拒绝 / 已授权+bound）都以 ShizukuResult 为准
                     busy = true
-                    msg = "等 Shizuku 授权…"
+                    msg = "等待 Shizuku 授权…"
                     ShizukuShell.ensureAuthorized(ctx) { r ->
                         busy = false
                         shizukuOk = r.auth != ShizukuAuth.NOT_RUNNING
@@ -985,8 +985,8 @@ private fun AdbCard() {
                     scope.launch {
                         withContext(Dispatchers.IO) { ShizukuShell.bind(ctx.packageName) }
                         delay(1200)
-                        msg = if (ShizukuShell.bound) "UserService 连上了"
-                        else "UserService 没连上：" +
+                        msg = if (ShizukuShell.bound) "UserService 已连接"
+                        else "UserService 未连接：" +
                             ShizukuShell.lastError.ifBlank { "Shizuku 13 起且已授权" }
                         busy = false
                         tick++
@@ -1029,7 +1029,7 @@ private fun AdbCard() {
             modifier = Modifier.padding(top = PanelTokens.ButtonRowTopGap),
         )
         Text(
-            text = "换过 Shizuku 版本，要重启 App 才重新绑定",
+            text = "换过 Shizuku 版本，需重启 App 生效",
             fontSize = PanelTokens.OnboardListNoteSize,
             color = PanelColors.onSurfaceVariantSummary,
             modifier = Modifier.padding(top = PanelTokens.InfoValueGap),

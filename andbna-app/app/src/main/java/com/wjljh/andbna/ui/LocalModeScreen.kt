@@ -88,7 +88,7 @@ fun LocalStatusContent(metrics: Metrics, onOpenDetail: () -> Unit = {}) {
     ) { granted ->
         if (!granted) {
             msgOk = false
-            msg = "没给通知权限：bot 仍在跑，但通知栏看不到，也更容易被系统清掉"
+            msg = "未给予通知权限"
         }
     }
 
@@ -155,7 +155,7 @@ fun LocalStatusContent(metrics: Metrics, onOpenDetail: () -> Unit = {}) {
                     ActionChip("启动") {
                         if (botCount == 0) {
                             msgOk = false
-                            msg = "还没有启用中的 bot，去「Bot」页添加并启用"
+                            msg = "未启用任何 bot：去「Bot」页加一个"
                         } else {
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                                 askNotif.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -205,7 +205,7 @@ fun LocalStatusContent(metrics: Metrics, onOpenDetail: () -> Unit = {}) {
                     color = PanelColors.onSurface,
                 )
                 Text(
-                    "凭据与人格在「Bot」页管理；多个 bot 可以同时在线",
+                    "凭据与人格在「Bot」页管理；多个 bot 可同时在线",
                     fontSize = 12.sp,
                     color = PanelColors.onSurfaceVariantSummary,
                 )
@@ -348,7 +348,7 @@ private fun AdbCard(metrics: Metrics) {
             )
             Text(
                 when {
-                    !shizukuOk -> "Shizuku 未运行（先装 Shizuku 并用无线调试授权它）"
+                    !shizukuOk -> "Shizuku 未运行（请装 Shizuku 并授权）"
                     !granted -> "Shizuku 在运行，待本 App 授权"
                     else -> "已授权，可以做后台豁免"
                 },

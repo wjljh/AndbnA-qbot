@@ -74,7 +74,7 @@ object RunNotification {
         val mgr = manager(ctx)
         if (mgr.getNotificationChannel(CHANNEL_ON) == null) {
             val ch = NotificationChannel(CHANNEL_ON, CHANNEL_ON_NAME, NotificationManager.IMPORTANCE_LOW).apply {
-                description = "bot 运行时挂着，告诉你有它在跑"
+                description = "bot 运行时显示"
                 setShowBadge(false)
             }
             runCatching { mgr.createNotificationChannel(ch) }

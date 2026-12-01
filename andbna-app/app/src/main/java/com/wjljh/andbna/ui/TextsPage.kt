@@ -128,7 +128,7 @@ fun TextsPage(bottomInset: Dp = 0.dp, onBack: () -> Unit = {}) {
                 item(key = "manage") {
                     PanelSectionCard(
                         title = "管理已导入人格",
-                        subtitle = "只列导入的；内置预设只读、不可删",
+                        subtitle = "仅列举；内置预设只读、不可删",
                     ) {
                         if (rows.isEmpty()) {
                             Text(
@@ -153,7 +153,7 @@ fun TextsPage(bottomInset: Dp = 0.dp, onBack: () -> Unit = {}) {
                                     IconButton(onClick = { pending = row }) {
                                         Icon(
                                             imageVector = MiuixIcons.Delete,
-                                            contentDescription = "删除这个人格",
+                                            contentDescription = "删除此人格",
                                             tint = PanelColors.error,
                                         )
                                     }

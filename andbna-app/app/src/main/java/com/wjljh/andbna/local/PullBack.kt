@@ -162,12 +162,12 @@ object PullBack {
                 app.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit()
                     .putBoolean(KEY_STOPPED, false).apply()
                 dir(app)?.let { runCatching { File(it, PAUSE).delete() } }
-                log("设置里打开了「自动拉回」：清掉「停止全部」的停顿标记")
+                log("设置里打开「自动拉回」：清掉「停止全部」的停顿标记")
             }
-            log("设置里打开了「自动拉回」：立刻让看门狗上岗")
+            log("设置里打开「自动拉回」：立刻开启自动拉回")
             poke(app)
         } else {
-            log("设置里关了「自动拉回」：让看门狗退出，之后不再拉起")
+            log("设置里关闭「自动拉回」：关闭自动拉回并不主动启用")
             stop(app, "设置里关了自动拉回")
         }
     }
@@ -355,7 +355,7 @@ object PullBack {
             RunMode.ROOT -> {
                 // root 通道和 ADB 走同一份脚本，只是 spawn 走 su：这里不另写一套逻辑
                 if (!RootHost.hasRoot()) {
-                    if (alive(ctx)) stop(ctx, "没有 root 权限")
+                    if (alive(ctx)) stop(ctx, "未授权/无 root 权限")
                     return
                 }
                 start(ctx, RunMode.ROOT)

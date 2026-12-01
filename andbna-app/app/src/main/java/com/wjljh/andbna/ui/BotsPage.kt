@@ -188,7 +188,7 @@ fun BotsPage(
                             )
                             PanelPillRow {
                                 PanelPrimaryButton(
-                                    text = "加一个",
+                                    text = "添加一个",
                                     onClick = { onOpenBotAdd() },
                                     modifier = Modifier.weight(1f),
                                 )

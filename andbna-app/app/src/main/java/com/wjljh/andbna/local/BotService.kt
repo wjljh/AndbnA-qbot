@@ -800,7 +800,7 @@ object BotHost {
                     "已启动"
                 }
                 r.contains("已经在跑") -> {
-                    logNote(why + "：" + label + " 已经在跑了，跳过")
+                    logNote(why + "：" + label + " 已在运行，跳过")
                     "已在运行"
                 }
                 else -> {
@@ -833,7 +833,7 @@ object BotHost {
                     "已停止"
                 }
                 "没在跑" -> {
-                    logNote(why + "：" + label + " 本来就没在跑")
+                    logNote(why + "：" + label + " 未运行")
                     "未在运行"
                 }
                 else -> {

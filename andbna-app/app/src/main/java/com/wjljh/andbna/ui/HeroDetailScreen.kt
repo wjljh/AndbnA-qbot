@@ -82,7 +82,7 @@ fun HeroDetailScreen(
     val askNotif = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
-        if (!granted) msg = "没给通知权限：通知栏看不到状态。去系统设置开一下"
+        if (!granted) msg = "无通知权限：通知无法看到状态。可去系统设置开启通知权限"
     }
 
     // 读文件 + 解析 JSON 放 IO：组合期一次，不在每次重组执行
@@ -93,7 +93,7 @@ fun HeroDetailScreen(
 
     fun pick(m: RunMode) {
         if (m.key == "root" && !RootHost.hasRoot()) {
-            errMsg = "没拿到 root：去 KernelSU 或 Magisk 授权，再重启 App"
+            errMsg = "为检测到 root权限：若有可去 KernelSU系管理器 或 Magisk 授权，再重启 App"
             return
         }
         errMsg = ""
@@ -103,7 +103,7 @@ fun HeroDetailScreen(
         if (m == RunMode.ADB) {
             if (busy) return
             busy = true
-            msg = "等 Shizuku 授权…"
+            msg = "等待 Shizuku 授权…"
             ShizukuShell.switchToAdb(ctx) { r ->
                 busy = false
                 if (r.ok) {
@@ -112,7 +112,7 @@ fun HeroDetailScreen(
                     msg = "已切到「ADB 模式」：" + r.text
                 } else {
                     msg = ""
-                    errMsg = "没切到 ADB 模式，还是「" + curMode.label + "」：" + r.text +
+                    errMsg = "未切到 ADB 模式，还是「" + curMode.label + "」：" + r.text +
                         "。下一步：" + r.hint
                 }
             }
@@ -160,7 +160,7 @@ fun HeroDetailScreen(
             item(key = "modes") {
                 PanelGroupCard {
                     Text(
-                        text = "换完模式要重启服务才生效",
+                        text = "换完模式需重启服务生效",
                         fontSize = PanelTokens.InfoValueSize,
                         color = PanelColors.onSurfaceVariantSummary,
                         modifier = Modifier.padding(bottom = PanelTokens.ContentGap),
@@ -193,14 +193,14 @@ fun HeroDetailScreen(
                             text = "启动",
                             onClick = {
                                 if (botCount == 0) {
-                                    msg = "一个 bot 都没启用：去「Bot」页加一个"
+                                    msg = "未启用任何 bot：去「Bot」页加一个"
                                 } else {
                                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                                         askNotif.launch(Manifest.permission.POST_NOTIFICATIONS)
                                     }
                                     BotHost.init(ctx)
                                     BotService.startByUser(ctx)
-                                    msg = "服务起来了，" + botCount + " 个 bot"
+                                    msg = "服务正在运行，" + botCount + " 个 bot"
                                 }
                             },
                         )
@@ -224,7 +224,7 @@ fun HeroDetailScreen(
                                     delay(800)
                                     BotHost.init(ctx)
                                     BotService.startByUser(ctx)
-                                    msg = "重启了"
+                                    msg = "已重启"
                                 }
                             },
                         )
@@ -249,7 +249,7 @@ fun HeroDetailScreen(
                             onClick = {
                                 scope.launch {
                                     val t = withContext(Dispatchers.IO) { BotHost.logTail(120) }
-                                    msg = if (t.isBlank()) "还没有日志" else t.takeLast(600)
+                                    msg = if (t.isBlank()) "当前无日志" else t.takeLast(600)
                                 }
                             },
                         )

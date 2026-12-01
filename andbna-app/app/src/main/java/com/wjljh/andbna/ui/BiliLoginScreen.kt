@@ -46,16 +46,16 @@ private const val BILI_POLL_MS = 2000L
 private const val BILI_POLL_MAX = 90
 
 private const val BILI_WAITING = "用 B 站 App 扫码"
-private const val BILI_SCANNED = "扫到了，在手机上点确认"
-private const val BILI_EXPIRED = "二维码过期了，点刷新"
-private const val BILI_FAILED = "没连上 B 站：点刷新再来"
+private const val BILI_SCANNED = "已扫描，等待确认"
+private const val BILI_EXPIRED = "二维码已过期，点击刷新"
+private const val BILI_FAILED = "未连上 B 站：点刷新再来"
 
 /** 二维码下方那行：用小号是为了隔离风控，不是权限。 */
 private const val BILI_HINT = "建议用小号登录"
 
 /** 登录成功后那行状态：有昵称就带上，接口没给就明说取不到（不弹窗）。 */
 private fun biliLoggedText(name: String?): String =
-    if (name.isNullOrBlank()) "已登录（昵称取不到）" else "已登录 · " + name
+    if (name.isNullOrBlank()) "已登录（未获取到昵称）" else "已登录 · " + name
 
 /**
  * 「B 站登录」二级页：一张二维码 + 一行状态字 + 刷新 / 退出登录。
@@ -177,7 +177,7 @@ fun BiliLoginScreen(onBack: () -> Unit) {
             )
             Spacer(Modifier.height(6.dp))
             Text(
-                text = if (logged) "搜字幕＆标签用这个号" else "扫完在手机上点确认，3 分钟过时就刷新",
+                text = if (logged) "搜字幕＆标签用这个号" else "扫完在手机上点确认，二维码有效期3分钟",
                 fontSize = 13.sp,
                 color = PanelColors.onSurfaceVariantSummary,
             )

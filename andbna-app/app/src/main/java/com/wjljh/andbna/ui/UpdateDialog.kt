@@ -49,7 +49,7 @@ fun UpdateDialog(
                 val body = newer.body.trim()
                 if (body.isEmpty()) {
                     Text(
-                        text = "这个版本没写更新说明",
+                        text = "此版本没写更新说明",
                         fontSize = 14.sp,
                         color = PanelColors.onSurfaceVariantSummary,
                     )
@@ -58,7 +58,7 @@ fun UpdateDialog(
                 }
 
                 Text(
-                    text = "跳过这版",
+                    text = "跳过更新",
                     fontSize = 13.sp,
                     color = PanelColors.onSurfaceVariantSummary,
                     fontWeight = FontWeight.Medium,

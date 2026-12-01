@@ -70,7 +70,7 @@ fun BackupPanel(show: Boolean, onDismiss: () -> Unit) {
         ActivityResultContracts.CreateDocument("application/json")
     ) { uri: Uri? ->
         if (uri == null) {
-            msg = "取消了，没导出"
+            msg = "已取消，没导出"
             return@rememberLauncherForActivityResult
         }
         scope.launch {
@@ -88,7 +88,7 @@ fun BackupPanel(show: Boolean, onDismiss: () -> Unit) {
         ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri == null) {
-            msg = "取消了，没选文件"
+            msg = "已取消，没选文件"
             return@rememberLauncherForActivityResult
         }
         scope.launch {
@@ -103,7 +103,7 @@ fun BackupPanel(show: Boolean, onDismiss: () -> Unit) {
             } else {
                 msg = ""
                 onDismiss()
-                AppToast.show("没导进来：" + c.error + "，现有数据没动")
+                AppToast.show("未导入：" + c.error + "，现有数据已恢复")
             }
         }
     }
@@ -119,7 +119,7 @@ fun BackupPanel(show: Boolean, onDismiss: () -> Unit) {
                 verticalArrangement = Arrangement.spacedBy(PanelTokens.RowSpacing),
             ) {
                 Text(
-                    text = "导出一个 JSON，换机器时拿它搬回来。",
+                    text = "导出一个 JSON，换机器时可再次导入。",
                     style = MiuixTheme.textStyles.body2,
                     color = colorScheme.onBackground,
                 )
@@ -137,7 +137,7 @@ fun BackupPanel(show: Boolean, onDismiss: () -> Unit) {
                         text = "导出配置",
                         onClick = {
                             if (!busy) {
-                                msg = "挑个位置存…"
+                                msg = "选择保存位置…"
                                 exportLauncher.launch(
                                     "andbna-backup-" + android.text.format.DateFormat.format(
                                         "yyyyMMdd-HHmm", System.currentTimeMillis()

@@ -204,7 +204,7 @@ object StickerStore {
             val bounds = boundsOf(dst)
             if (bounds == null) {
                 dst.delete()
-                errors.add(name.ifBlank { id } + "：解不出图片（文件坏了？）")
+                errors.add(name.ifBlank { id } + "：解不出图片（文件损坏？）")
                 return@forEachIndexed
             }
             val item = Item(

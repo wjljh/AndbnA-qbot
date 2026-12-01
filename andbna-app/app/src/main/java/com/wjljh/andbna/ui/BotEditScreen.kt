@@ -237,7 +237,7 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
         onImported = { n ->
             personas = PersonaAssets.listAll(ctx)
             persona = PersonaAssets.CUSTOM_PREFIX + n
-            AppToast.show("人格导进来了：" + n)
+            AppToast.show("人格已导入：" + n)
         },
         onMessage = { AppToast.show(it) },
     )
@@ -248,10 +248,10 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
         owner = ids.owner
         groups = ids.groups
         idMsg = when {
-            ids.owner.isNotBlank() && ids.groups.isEmpty() -> "主人认到了，还没记到群"
-            ids.owner.isNotBlank() -> "主人认到了，另外记在 " + ids.groups.size + " 个群"
-            ids.groups.isEmpty() -> "还没采到：先启动 bot 收条消息，再点一次"
-            else -> "没认出主人：让主人私聊 bot 一次再来"
+            ids.owner.isNotBlank() && ids.groups.isEmpty() -> "已识别到主人openid，还没记到群"
+            ids.owner.isNotBlank() -> "已识别到主人，另外记在 " + ids.groups.size + " 个群"
+            ids.groups.isEmpty() -> "未采集到主人openid：启用 bot 后私信一条消息给 bot 即可回此处采集"
+            else -> "未认出主人：让主人私聊 bot 一次再来"
         }
     }
 
@@ -436,7 +436,7 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                         prevWords.groupsTarget != greetGroups
                 }
                 val note = if (!changed || !BotRestarts.requestOne(ctx, appid, "编辑保存")) "" else {
-                    "在重启「" + name.trim().ifBlank { appid } + "」…"
+                    "重启中「" + name.trim().ifBlank { appid } + "」…"
                 }
                 SavedNote(note = note, wordsErr = wordsErr, slotChanged = slotChanged)
             }
@@ -471,7 +471,7 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
             // ① 基本信息：AppID 只读 + 启用开关 + 名字
             BotFormSection(title = "基本信息") {
                 Text(
-                    text = "AppID 改不了",
+                    text = "AppID 无法更改",
                     fontSize = 13.sp,
                     fontWeight = FontWeight(550),
                     color = PanelColors.onSurfaceVariantSummary,
@@ -515,14 +515,14 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
             // ③ 主人 openid：只留这一项（群 / 私聊 openid 两组按用户要求删掉）
             BotFormSection(title = "主人 openid") {
                 Text(
-                    text = "定时问候私聊就发给它",
+                    text = "定时问候私聊和主人互动所需要",
                     fontSize = 13.sp,
                     color = PanelColors.onSurfaceVariantSummary,
                     modifier = Modifier.padding(start = 4.dp, bottom = 8.dp),
                 )
                 if (owner.isBlank()) {
                     Text(
-                        text = "还没采到：让主人私聊 bot 一次，再点下面",
+                        text = "未采集到主人openid：启用 bot 后私信一条消息给 bot 即可回此处采集",
                         fontSize = 13.sp,
                         color = PanelColors.onSurfaceVariantSummary,
                         modifier = Modifier.padding(start = 4.dp, bottom = 8.dp),
@@ -568,7 +568,7 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                     PersonaAssets.deleteCustom(ctx, full)
                     personas = PersonaAssets.listAll(ctx)
                     if (persona == full) persona = ""
-                    AppToast.show("人格删了：" + full.removePrefix(PersonaAssets.CUSTOM_PREFIX))
+                    AppToast.show("已删除人格：" + full.removePrefix(PersonaAssets.CUSTOM_PREFIX))
                 },
             )
 
@@ -587,7 +587,7 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                     hint = "怎么称呼其他人",
                 )
                 Text(
-                    text = "主人就是上面那个 openid",
+                    text = "主人就是上方记录到的 openid",
                     fontSize = 13.sp,
                     color = PanelColors.onSurfaceVariantSummary,
                     modifier = Modifier.padding(start = 4.dp, top = 6.dp),
@@ -613,7 +613,7 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                 PanelDropdown(
                     insideMargin = PanelTokens.PrefInside,
                     title = "观看视频",
-                    summary = "搜不搜字幕和标签，右边是实际档",
+                    summary = "是否让bot「观看」视频",
                     items = videoWatchLabels(globalVideoWatch),
                     selectedIndex = videoWatchIndex(videoWatchOverride),
                     onSelectedIndexChange = { i ->
@@ -634,7 +634,7 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
             BotFormSection(title = "问候") {
                 BotFormSwitchRow(
                     title = "启用定时问候",
-                    summary = if (greetOn) "到点就发" else "一条都不发",
+                    summary = if (greetOn) "到点问候" else "不启用问候",
                     checked = greetOn,
                     onCheckedChange = { greetOn = it },
                 )
@@ -648,7 +648,7 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                 Spacer(Modifier.height(12.dp))
                 BotFormSwitchRow(
                     title = "发到所有已知群",
-                    summary = "运行记录里出现过的群都发",
+                    summary = "运行记录里出现过的群都发，可到下方「按群单独设置」对群单独配置。",
                     checked = greetGroups,
                     onCheckedChange = { greetGroups = it },
                 )
@@ -666,7 +666,7 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                 // 进群欢迎：写 <botdir>/group_admin/_default.json 的 welcome（契约与群管理规则页同一份）
                 BotFormSwitchRow(
                     title = "进群欢迎",
-                    summary = "@ 一下并说句欢迎语",
+                    summary = "新成员入群欢迎",
                     checked = welcomeOn,
                     onCheckedChange = { welcomeOn = it },
                 )
@@ -679,7 +679,7 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                 Spacer(Modifier.height(12.dp))
                 BotFormSwitchRow(
                     title = "@ 新成员",
-                    summary = if (welcomeAt) "欢迎语前面 @ 一下新成员" else "不 @，只发欢迎语",
+                    summary = if (welcomeAt) "欢迎语前面 @ 新成员" else "不 @，只发欢迎语",
                     checked = welcomeAt,
                     onCheckedChange = { welcomeAt = it },
                 )
@@ -687,7 +687,7 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                     // 内置人格：文案由人格定死（与 Python 侧预设一致），输入框置灰只读
                     ReadOnlyWelcomeField(
                         value = builtinWelcome(welcomeName),
-                        hint = "内置人格的欢迎语改不了",
+                        hint = "内置人格无法更改欢迎语",
                     )
                 } else {
                     BotFormField(
@@ -707,23 +707,23 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                 )
                 Text(
                     text = if (preset) {
-                        "自带文案改不了，时刻和窗口能改"
+                        "内置文案无法更改，时刻和窗口可改"
                     } else {
-                        "时段和问候能增删，行首开关能关掉"
+                        "时段和问候能增删，行首可选开关"
                     },
                     fontSize = 13.sp,
                     color = if (preset) PanelColors.onSurfaceVariantSummary else PanelColors.primary,
                     modifier = Modifier.padding(start = 4.dp, bottom = 8.dp),
                 )
                 Text(
-                    text = "关掉就不发，配置还留着，随时开回来。",
+                    text = "已关闭",
                     fontSize = 13.sp,
                     color = PanelColors.onSurfaceVariantSummary,
                     modifier = Modifier.padding(start = 4.dp, bottom = 8.dp),
                 )
                 if (slots.isEmpty()) {
                     Text(
-                        text = "还没时段：加一个才会到点发",
+                        text = "设置时段",
                         fontSize = 13.sp,
                         color = PanelColors.onSurfaceVariantSummary,
                         modifier = Modifier.padding(start = 4.dp, bottom = 8.dp),
@@ -774,11 +774,11 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
 
             // ⑧ 群里接话：按 bot 的三态覆盖（跟随全局 / 开 / 关）。设置页那一行是全局默认，
             //    两者是**不同的存储**：这里改的是 BotStore.group_autochat_override，只影响本 bot。
-            BotFormSection(title = "群里接话") {
+            BotFormSection(title = "群内接话") {
                 PanelDropdown(
                     insideMargin = PanelTokens.PrefInside,
                     title = "群里自动接话",
-                    summary = "关着时群里只回 @",
+                    summary = "关闭时群里只回 @",
                     items = AUTOCHAT_LABELS,
                     selectedIndex = autochatIndex(autochatOverride),
                     onSelectedIndexChange = { i ->
@@ -811,7 +811,7 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                     PanelDropdown(
                         insideMargin = PanelTokens.PrefInside,
                         title = "回复判定",
-                        summary = "没被 @ 时多主动才插话，右边是实际生效档",
+                        summary = "没被 @ 时的插话策略",
                         items = judgeLabels(globalJudge),
                         selectedIndex = judgeIndex(judgeOverride),
                         onSelectedIndexChange = { i ->
@@ -828,7 +828,7 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                 PanelDropdown(
                     insideMargin = PanelTokens.PrefInside,
                     title = "回复延迟",
-                    summary = "区间里随机等一下再回",
+                    summary = "区间内时间回复等待时间",
                     items = botDelayLabels(globalDelayMin, globalDelayMax, delayMinMs, delayMaxMs),
                     selectedIndex = botDelayIndex(delayMinMs, delayMaxMs),
                     onSelectedIndexChange = { i ->
@@ -857,7 +857,7 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
             BotFormSection(title = "群配置") {
                 PanelArrowRow(
                     title = "按群单独设置",
-                    summary = "单独拧开关，没配过的群跟上面的走",
+                    summary = "用于单独配置各个已进群聊",
                     modifier = Modifier.navTransitionSource(route = BotSub.Groups),
                     onClick = { openSub(BotSub.Groups) },
                 )
@@ -1060,7 +1060,7 @@ private fun builtinWelcome(name: String): String =
 
 private val BUILTIN_WELCOMES = mapOf(
     "奥黛塔" to "（脚尖在地板上碾了半圈）站定吧——这里不看热闹，只看定点。",
-    "哥伦比娅" to "（月光从袖口流出来）唔…是新来的朋友吗？往里坐，这里也像一个家。",
+    "哥伦比娅" to "（月光从头顶冒出来）唔…是新来的朋友吗？往里坐，这里也像一个家。",
     "桑多涅" to "（头也没抬，笔尖还在算）来了就自己找地方。先说好，别碰我的法洁欧。",
     "沃雅妮莎" to "（尾巴在水里搅出个小圈）喔，新来的呀？坐前排呗，下一首正好唱给你听。",
     "鲸鱼娘" to "（尾巴晃了两下，凑过来）唔，新来的鱼片？主人没提过呀，先坐本鱼旁边。",
@@ -1269,7 +1269,7 @@ private fun GreetSlotRow(
                 )
                 Text(
                     text = when {
-                        !slot.on -> "关着：保存后这段不发，配置留着"
+                        !slot.on -> "关闭：保存后这段不发，配置保留"
                         preset -> "候选 " + slot.lines.size + " 条 · 自带，改不了"
                         slot.lines.isEmpty() -> "还没有候选问候"
                         else -> "候选 " + slot.lines.size + " 条 · 窗口内随机挑一条"
@@ -1345,7 +1345,7 @@ private fun GreetSlotRow(
                     hint = "早上",
                 )
                 Text(
-                    text = "窗口里随机挑一条发",
+                    text = "窗口内随机发送一条",
                     fontSize = 13.sp,
                     fontWeight = FontWeight(550),
                     color = PanelColors.onSurfaceVariantSummary,
@@ -1536,7 +1536,7 @@ private fun BotDelayDialog(
         content = {
             Column(Modifier.fillMaxWidth()) {
                 Text(
-                    text = "两个秒数之间随机等一下，都填 0 不延迟。",
+                    text = "两个秒数之间随机等一下，都填 0 则不延迟。",
                     fontSize = 13.sp,
                     color = PanelColors.onSurfaceVariantSummary,
                 )

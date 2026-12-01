@@ -32,8 +32,8 @@ object ModelCatalog {
     }
 
     suspend fun fetch(api: String, key: String): Out = withContext(Dispatchers.IO) {
-        if (api.isBlank()) return@withContext Out(error = "先填接口地址")
-        if (key.isBlank()) return@withContext Out(error = "先填 API Key")
+        if (api.isBlank()) return@withContext Out(error = "填写接口地址")
+        if (key.isBlank()) return@withContext Out(error = "填写API Key")
         val url = modelsUrl(api)
         var conn: HttpURLConnection? = null
         // 页面离开 / 重新点击就断开，别让旧请求挂着

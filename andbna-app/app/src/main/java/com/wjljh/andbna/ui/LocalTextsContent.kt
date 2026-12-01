@@ -410,7 +410,7 @@ fun LocalTextsContent(
                         item {
                             SegmentedRowItem(
                                 title = "还没有 bot",
-                                subtitle = "去「Bot」页加一个，记忆才有地方落",
+                                subtitle = "去「Bot」页添加新 Bot ，记忆才可用",
                                 icon = Icons.Filled.Smartphone,
                             )
                         }
@@ -424,7 +424,7 @@ fun LocalTextsContent(
                             color = PanelColors.onSurface,
                         )
                         Text(
-                            text = "去「Bot」页加一个，记忆才有地方落",
+                            text = "去「Bot」页添加新 Bot ，记忆才可用",
                             fontSize = PanelTokens.EntitySubtitleSize,
                             color = PanelColors.onSurfaceVariantSummary,
                             modifier = Modifier.padding(top = PanelTokens.InfoValueGap),
@@ -447,7 +447,7 @@ fun LocalTextsContent(
                     if (addressBook.isEmpty()) {
                         item {
                             SegmentedRowItem(
-                                title = "称呼表还是空的",
+                                title = "称呼表为空",
                                 subtitle = "先聊几句再回来看",
                                 icon = Icons.Filled.Person,
                             )
@@ -724,7 +724,7 @@ fun MemoryDetailContent(
                         modifier = Modifier.weight(1f),
                     )
                     PanelTertiaryButton(
-                        text = "清空这个 bot",
+                        text = "清空此bot",
                         onClick = {
                             scope.launch {
                                 val cleared = withContext(Dispatchers.IO) { MemoryRepo.clear(ctx, appid) }
