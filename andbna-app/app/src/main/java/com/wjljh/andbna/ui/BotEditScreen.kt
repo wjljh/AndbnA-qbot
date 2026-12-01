@@ -144,6 +144,8 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
     var welcomeBuiltin by remember(appid) { mutableStateOf(false) }
     /** 人格名（去掉「自定义：」前缀与 -完整/-精华/-精简 后缀）：内置欢迎语按它查表 */
     var welcomeName by remember(appid) { mutableStateOf("") }
+    /** 内置人格的欢迎语表（只在 Python 一份，进页面问一次）：名字 → 文案 + 一句通用兜底 */
+    var builtinW by remember(appid) { mutableStateOf(NO_BUILTIN_WELCOMES) }
     // 组合期一律不读盘、不读 prefs：bot 详情 / 模型三件套 / 人格清单 / 定时表 / openid 全在下面的
     // LaunchedEffect 里按 IO 读回来再填状态（这几行以前都是 remember { ... } 里同步读文件）。
     var bot by remember(appid) { mutableStateOf<LocalBot?>(null) }
@@ -303,6 +305,7 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
             builtinPersona(ctx, appid, loaded?.persona.orEmpty())
         }
         welcomeName = presetPersonaName(loaded?.persona.orEmpty())
+        builtinW = withContext(Dispatchers.IO) { parseBuiltinWelcomes(BotHost.builtinWelcomes()) }
     }
 
     // 老的 tasks.json「定时任务」已下线：编辑页不再读写它，运行侧也不再执行（见 bot_runner._sched_loop）
@@ -386,7 +389,7 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                     GroupAdmin.Welcome(
                         welcomeOn,
                         welcomeAt,
-                        (if (welcomeBuiltin) builtinWelcome(welcomeName) else welcomeText).trim(),
+                        (if (welcomeBuiltin) builtinW.of(welcomeName, welcomeText) else welcomeText).trim(),
                     ),
                 )
                 if (welcomeErr != null && wordsErr.isBlank()) {
@@ -656,7 +659,7 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                 if (welcomeBuiltin) {
                     // 内置人格：文案由人格定死（与 Python 侧预设一致），输入框置灰只读
                     ReadOnlyWelcomeField(
-                        value = builtinWelcome(welcomeName),
+                        value = builtinW.of(welcomeName, welcomeText),
                         hint = "内置人格无法更改欢迎语",
                     )
                 } else {
@@ -999,24 +1002,34 @@ private fun builtinPersona(ctx: android.content.Context, appid: String, persona:
 }
 
 /**
- * 内置人格的固定欢迎语（按人格名查表，名字已去档位后缀）。
+ * 内置人格的进群欢迎语（bot_runner.builtin_welcomes 的**只读快照**）：人格名 → 文案 + 通用兜底。
  *
- * 只用于界面展示与落盘：真正发送以 Python 侧为准 —— 这两份文案必须一致，
- * 所以改的时候两边一起改（Python 侧是「进群欢迎」的预设表）。
+ * 表只有 Python 一份，页面进来看一次 —— 以前这里抄了一份，改一处漏一处就出现
+ * 「新建的 bot 落盘成旧欢迎语」。读不到（Python 没起来）就沿用已存的文本，绝不留空。
  */
-private fun builtinWelcome(name: String): String =
-    BUILTIN_WELCOMES[name.trim()] ?: BUILTIN_WELCOME_FALLBACK
+private class BuiltinWelcomes(val items: Map<String, String>, val generic: String) {
+    fun of(name: String, stored: String): String =
+        items[name.trim()] ?: generic.ifBlank { stored }
+}
 
-private val BUILTIN_WELCOMES = mapOf(
-    "奥黛塔" to "（脚尖在地板上碾了半圈）站定吧——这里不看热闹，只看定点。",
-    "哥伦比娅" to "（月光从头顶冒出来）唔…是新来的朋友吗？往里坐，这里也像一个家。",
-    "桑多涅" to "（头也没抬，笔尖还在算）来了就自己找地方。先说好，别碰我的法洁欧。",
-    "沃雅妮莎" to "（尾巴在水里搅出个小圈）喔，新来的呀？坐前排呗，下一首正好唱给你听。",
-    "鲸鱼娘" to "（尾巴晃了两下，凑过来）唔，新来的鱼片？主人没提过呀，先坐本鱼旁边。",
-    "猫娘" to "（耳朵抖了抖，凑近嗅了一下）嗯？新来的。坐吧喵，我不咬人的。",
-)
+private val NO_BUILTIN_WELCOMES = BuiltinWelcomes(emptyMap(), "")
 
-private const val BUILTIN_WELCOME_FALLBACK = "（抬眼）来了？随便坐，别拘束。"
+private fun parseBuiltinWelcomes(raw: String): BuiltinWelcomes = try {
+    val o = JSONObject(raw)
+    val items = java.util.LinkedHashMap<String, String>()
+    val src = o.optJSONObject("items")
+    if (src != null) {
+        val keys = src.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            val v = src.optString(k, "").trim()
+            if (v.isNotEmpty()) items[k.trim()] = v
+        }
+    }
+    BuiltinWelcomes(items, o.optString("generic", "").trim())
+} catch (e: Exception) {
+    NO_BUILTIN_WELCOMES
+}
 
 /** bot_runner.ids_for() 的结果（只用 owner + groups）。 */
 private data class Ids(val owner: String, val groups: List<String>)
@@ -1146,7 +1159,7 @@ private fun normalizeGreetSlots(slots: List<GreetSlot>, preset: Boolean): Pair<L
 /** 人格下拉里的名字 → bot_runner 认的角色名（去掉「自定义：」前缀与 -完整/-精华/-精简 后缀）。 */
 private fun presetPersonaName(persona: String): String {
     val n = persona.removePrefix(PersonaAssets.CUSTOM_PREFIX).trim()
-    for (suf in listOf("-完整", "-精华", "-精简")) {
+    for (suf in PersonaAssets.TIER_SUFFIXES) {
         if (n.endsWith(suf)) return n.dropLast(suf.length)
     }
     return n

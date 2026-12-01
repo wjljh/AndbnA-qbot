@@ -248,6 +248,11 @@ object BotStore {
             sp(this).edit().putString("llm_search_model", v.trim()).apply()
         }
 
+    /** 上下文窗口的默认值（token，128K）：与 bot_runner._DEFAULT_WINDOW 同一套口径，改这里一处。 */
+    const val DEFAULT_CONTEXT_WINDOW = "131072"
+
+    private const val LLM_WINDOW_KEY = "llm_context_window"
+
     /**
      * 上下文窗口（token）：压缩阈值 = 这个值的 75%。默认 131072（128K）。
      *
@@ -256,9 +261,10 @@ object BotStore {
      * 老配置里已经存着的值（例如 64000、用户自己试过的 600）一律不动。
      */
     var Context.llmContextWindow: String
-        get() = sp(this).getString("llm_context_window", "131072").orEmpty().ifBlank { "131072" }
+        get() = sp(this).getString(LLM_WINDOW_KEY, DEFAULT_CONTEXT_WINDOW).orEmpty()
+            .ifBlank { DEFAULT_CONTEXT_WINDOW }
         set(v) {
-            sp(this).edit().putString("llm_context_window", v.trim().ifBlank { "131072" }).apply()
+            sp(this).edit().putString(LLM_WINDOW_KEY, v.trim().ifBlank { DEFAULT_CONTEXT_WINDOW }).apply()
         }
 
     /** 联网搜索（DeepSeek 官方 Search / Fetch）：默认开。关掉后 #搜/#读 与自动搜索都不发请求。 */
@@ -678,7 +684,7 @@ object BotStore {
             .put("judge_level", ctx.llmJudgeLevel)
             .put("name_hit_as_call", ctx.nameHitAsCall)
             // 上下文压缩阈值基数（token，默认 131072）与两个联网开关
-            .put("context_window", ctx.llmContextWindow.toIntOrNull() ?: 131072)
+            .put("context_window", ctx.llmContextWindow.toIntOrNull() ?: DEFAULT_CONTEXT_WINDOW.toInt())
             .put("web_search_enabled", ctx.webSearchEnabled)
             .put("search_persona_style", ctx.searchPersonaStyle)
             .put("search_auto_decide", ctx.searchAutoDecide)

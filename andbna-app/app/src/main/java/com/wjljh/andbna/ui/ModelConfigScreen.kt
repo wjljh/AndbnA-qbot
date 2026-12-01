@@ -85,7 +85,7 @@ fun ModelConfigScreen(metrics: Metrics, onBack: () -> Unit) {
     var searchModel by remember { mutableStateOf(ModelPrefs.read(ctx, "llm_search_model")) }
     // 上下文窗口（token）：压缩阈值 = 它的 75%，默认 131072（128K）
     var contextWindow by remember {
-        mutableStateOf(ModelPrefs.read(ctx, "llm_context_window").ifBlank { "131072" })
+        mutableStateOf(ModelPrefs.read(ctx, "llm_context_window").ifBlank { BotStore.DEFAULT_CONTEXT_WINDOW })
     }
     // 联网搜索（DeepSeek 官方 Search / Fetch）：默认开
     var webOn by remember {
@@ -186,7 +186,7 @@ fun ModelConfigScreen(metrics: Metrics, onBack: () -> Unit) {
         // 思考强度空串也存：等于「请求体不带该字段」，不是「没保存」
         AppToast.show(
             "已保存 · 主模型 " + mainModel.trim().ifBlank { "deepseek-chat" } +
-                " · 窗口 " + contextWindow.trim().ifBlank { "131072" } +
+                " · 窗口 " + contextWindow.trim().ifBlank { BotStore.DEFAULT_CONTEXT_WINDOW } +
                 (if (webOn) " · 联网开" else " · 联网关") +
                 if (restarted > 0) "，在重启 " + restarted + " 个 bot…" else ""
         )
@@ -420,7 +420,7 @@ fun ModelConfigScreen(metrics: Metrics, onBack: () -> Unit) {
                         insideMargin = PanelTokens.PrefInside,
                         title = "取值",
                         summary = if (winCustomShown)
-                            "自定义 " + contextWindow.trim().ifBlank { "131072" }
+                            "自定义 " + contextWindow.trim().ifBlank { BotStore.DEFAULT_CONTEXT_WINDOW }
                         else "现在 " + WINDOW_PRESETS[winPreset].first +
                             " · " + WINDOW_PRESETS[winPreset].second,
                         items = WINDOW_ITEMS,
@@ -443,12 +443,13 @@ fun ModelConfigScreen(metrics: Metrics, onBack: () -> Unit) {
                         PanelEllipsisField(
                             value = contextWindow,
                             onValueChange = { contextWindow = it },
-                            hint = "131072",
+                            hint = BotStore.DEFAULT_CONTEXT_WINDOW,
                             mono = false,
                         )
                         PanelChip(text = "确定", onClick = { windowCustom = false })
                     }
-                    val win = contextWindow.trim().toLongOrNull() ?: 131072L
+                    val win = contextWindow.trim().toLongOrNull()
+                        ?: BotStore.DEFAULT_CONTEXT_WINDOW.toLong()
                     Text(
                         text = "单位 token，默认 131072（128K）。估到 " + (win * 75 / 100) +
                             " tokens 才压旧对话，填大了也不多花钱。",
@@ -860,7 +861,7 @@ private object ModelPrefs {
             .putString("llm_summary_model", summary.trim())
             .putString("llm_search_model", search.trim())
             // 上下文窗口：留空就写默认 131072（Python 侧同一口径；老配置里的值不动）
-            .putString("llm_context_window", window.trim().ifBlank { "131072" })
+            .putString("llm_context_window", window.trim().ifBlank { BotStore.DEFAULT_CONTEXT_WINDOW })
             .putString("web_search_enabled", if (web) "1" else "0")
             .putString("search_persona_style", if (personaStyle) "1" else "0")
             .putString("search_auto_decide", if (autoDecide) "1" else "0")

@@ -1137,7 +1137,7 @@ def _persona(botdir):
         pass
     try:
         with open(os.path.join(botdir, "persona_name.txt"), encoding="utf-8") as f:
-            name = f.read().strip().replace("自定义：", "").strip()
+            name = f.read().strip().replace(_CUSTOM_PREFIX, "").strip()
         if name:
             # botdir = <files>/localbot/<appid>；自定义人格在 <files>/personas/
             files_dir = os.path.dirname(os.path.dirname(os.path.abspath(botdir)))
@@ -1219,6 +1219,17 @@ def _str_list(raw):
 # 不带 —— 查表前一律用这套规则去后缀。
 _TIER_SUFFIXES = ("-完整", "-精华", "-精简")
 
+# 自定义人格的显示前缀（Kotlin 侧 PersonaAssets.CUSTOM_PREFIX 同一套）。真机上见过全角、
+# 半角两种冒号，两个都认；要判断是不是自定义人格一律走 _is_custom_name()。
+_CUSTOM_PREFIXES = ("自定义：", "自定义:")
+# 规范形式（写盘只用它，Kotlin 侧 PersonaAssets.CUSTOM_PREFIX 同值）：去掉前缀时用它。
+_CUSTOM_PREFIX = _CUSTOM_PREFIXES[0]
+
+
+def _is_custom_name(raw):
+    """persona_name.txt 原文带「自定义：」前缀 → 自定义人格（不看名字像不像内置）。"""
+    return str(raw or "").strip().startswith(_CUSTOM_PREFIXES)
+
 
 def _strip_tier(name):
     """去掉人格档位后缀：「鲸鱼娘-完整」→「鲸鱼娘」；没有后缀原样（去空白）返回。"""
@@ -1233,7 +1244,7 @@ def _persona_name(botdir):
     """persona_name.txt 里的角色名（去掉「自定义：」前缀与 -完整/-精华/-精简 后缀）。"""
     try:
         with open(os.path.join(_bot_root(botdir), "persona_name.txt"), encoding="utf-8") as f:
-            name = f.read().strip().replace("自定义：", "").strip()
+            name = f.read().strip().replace(_CUSTOM_PREFIX, "").strip()
     except Exception:
         return ""
     return _strip_tier(name)
@@ -1307,7 +1318,7 @@ def _greet_preset(botdir):
                 % (raw or _persona_name(botdir)), cat="系统")
         return fixed
     raw = _persona_name_raw(botdir)
-    if raw.startswith("自定义：") or raw.startswith("自定义:"):
+    if _is_custom_name(raw):
         log("问候判定：persona_name.txt 带「自定义：」前缀 → 自定义人格（不按名字匹配）", cat="系统")
         return None
     root = _bot_root(botdir)
@@ -10416,6 +10427,17 @@ _GM_WELCOME_BUILTIN = {
 }
 
 
+def builtin_welcomes():
+    """内置人格的进群欢迎语表 —— 全仓**唯一一份**。
+
+    Kotlin 页面（BotHost.builtinWelcomes → ui/BotEditScreen）通过 Chaquopy 读它，不再另抄；
+    以前两边各写一套，改一处漏一处，新建的 bot 就落盘成旧文案。
+    → JSON：{"generic": 通用兜底, "items": {人格名: 文案}}
+    """
+    return json.dumps({"generic": _GM_WELCOME_GENERIC, "items": _GM_WELCOME_BUILTIN},
+                      ensure_ascii=False)
+
+
 def _gm_persona_key(botdir):
     """→ (是不是内置人格, 人格名键)。判定顺序与 _greet_preset **完全一致**。
 
@@ -10429,7 +10451,7 @@ def _gm_persona_key(botdir):
         key = _strip_tier(str(meta.get("name") or "").strip())
         return True, (key or _persona_name(botdir))
     raw = _persona_name_raw(botdir)
-    if raw.startswith("自定义：") or raw.startswith("自定义:"):
+    if _is_custom_name(raw):
         return False, ""
     name = _persona_name(botdir)
     if name and name in _GM_WELCOME_BUILTIN:

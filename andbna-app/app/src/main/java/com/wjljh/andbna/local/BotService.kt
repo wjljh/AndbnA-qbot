@@ -625,6 +625,22 @@ object BotHost {
         }
     }
 
+    /**
+     * 内置人格的进群欢迎语（bot_runner.builtin_welcomes 的**只读快照**）→
+     * {"generic": 通用兜底, "items": {人格名: 文案}}；Python 没起来 → "{}"。
+     *
+     * 与 presetGreetings 同一套做法：表只在 Python 一份，Kotlin 抄一份就必然分叉
+     * （改一处漏一处 → 新建的 bot 用旧欢迎语）。
+     */
+    fun builtinWelcomes(): String {
+        val m = try { ensure() } catch (e: Throwable) { null } ?: return "{}"
+        return try {
+            m.callAttr("builtin_welcomes").toString()
+        } catch (e: Throwable) {
+            "{}"
+        }
+    }
+
     fun memoryClear(context: Context, appid: String): String = try {
         ensure()?.callAttr("memory_clear", botDir(context, appid))?.toString() ?: ""
     } catch (e: Throwable) {
