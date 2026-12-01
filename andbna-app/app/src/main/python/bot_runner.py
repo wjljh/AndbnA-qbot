@@ -205,6 +205,39 @@ def _load_json(path, default):
         return default
 
 
+_json_cache = {}            # path -> ((mtime_ns, size), 解析结果)：小 JSON 的热路径缓存
+_json_cache_lock = threading.RLock()
+
+
+def _json_cache_drop(path):
+    """写盘之后立刻失效（否则就是「改了配置不生效」）。"""
+    with _json_cache_lock:
+        _json_cache.pop(str(path or ""), None)
+
+
+def _load_json_cached(path, default):
+    """[_load_json] 的带缓存版本：stamp（mtime_ns + size）没变就不重读重解析。
+
+    只给每条消息都读的那几份小 JSON 用。返回的是缓存里那一份，**调用方别就地改**：
+    要改先 copy。写侧统一走 [_save_json]（顺带失效），别的进程改了文件 stamp 也会变。
+    """
+    path = str(path or "")
+    if not path:
+        return default
+    stamp = _file_stamp(path)
+    with _json_cache_lock:
+        hit = _json_cache.get(path)
+        if hit is not None and hit[0] == stamp:
+            return hit[1]
+    value = _load_json(path, default) if stamp is not None else default
+    with _json_cache_lock:
+        if stamp is None:
+            _json_cache.pop(path, None)
+        else:
+            _json_cache[path] = (stamp, value)
+    return value
+
+
 def _save_json(path, obj):
     try:
         import json
@@ -212,6 +245,7 @@ def _save_json(path, obj):
         with open(tmp, "w", encoding="utf-8", newline="\n") as f:
             json.dump(obj, f, ensure_ascii=False, indent=1)
         os.replace(tmp, path)
+        _json_cache_drop(path)
         return True
     except Exception as e:
         log("写文件失败 %s: %r" % (path, e), cat="错误")
@@ -1632,13 +1666,13 @@ def _owner_openid(botdir):
     没有再退回 known_chats.json 里第一条 c2c 的 openid；都没有 → 视为无主人。
     """
     root = _bot_root(botdir)
-    d = _load_json(os.path.join(root, "owner.json"), {})
+    d = _load_json_cached(os.path.join(root, "owner.json"), {})
     if isinstance(d, dict):
         for k in ("user_openid", "member_openid"):
             v = str(d.get(k) or "").strip()
             if v:
                 return v
-    kc = _load_json(os.path.join(root, "known_chats.json"), {})
+    kc = _load_json_cached(os.path.join(root, "known_chats.json"), {})
     chats = kc.get("chats") if isinstance(kc, dict) else None
     if isinstance(chats, list):
         for c in chats:
@@ -1676,7 +1710,7 @@ def _group_owner(botdir, gid):
         path = _group_conf_path(botdir, name)
         if not path:
             continue
-        d = _load_json(path, {})
+        d = _load_json_cached(path, {})
         if not isinstance(d, dict):
             continue
         v = str(d.get("owner_member_openid") or "").strip()
@@ -4853,7 +4887,7 @@ def _known_groups(botdir):
     seen = set()
     if not botdir:
         return out
-    kc = _load_json(os.path.join(botdir, "known_chats.json"), {})
+    kc = _load_json_cached(os.path.join(botdir, "known_chats.json"), {})
     chats = kc.get("chats") if isinstance(kc, dict) else None
     if isinstance(chats, list):
         for c in chats:
@@ -5039,17 +5073,20 @@ def _note_chat(botdir, kind, openid):
     if not openid:
         return
     path = os.path.join(botdir, "known_chats.json")
-    d = _load_json(path, {})
+    d = _load_json_cached(path, {})
     chats = d.get("chats") if isinstance(d, dict) else None
     if not isinstance(chats, list):
         chats = []
+    else:
+        chats = list(chats)     # 缓存里那份不许就地改
+
     if not any(isinstance(c, dict) and c.get("openid") == openid for c in chats):
         chats.append({"openid": openid, "kind": kind})
         _save_json(path, {"chats": chats})
     if kind == "c2c":
         # 主人 = 第一个私聊 bot 的人。已经有记录就不覆盖（后续私聊的人不能顶掉主人）
         op = os.path.join(botdir, "owner.json")
-        old = _load_json(op, {})
+        old = _load_json_cached(op, {})
         if not (isinstance(old, dict) and str(old.get("user_openid") or "").strip()):
             _save_json(op, {"member_openid": openid, "user_openid": openid})
 
@@ -5781,7 +5818,7 @@ def _human_openids(botdir):
     o = _owner_openid(botdir)
     if o:
         ids.add(str(o).upper())
-    d = _load_json(os.path.join(_bot_root(botdir), "known_chats.json"), {})
+    d = _load_json_cached(os.path.join(_bot_root(botdir), "known_chats.json"), {})
     chats = d.get("chats") if isinstance(d, dict) else None
     for c in (chats if isinstance(chats, list) else []):
         if isinstance(c, dict):
@@ -6090,7 +6127,7 @@ def _author_label(botdir, oid):
     oid = str(oid or "").strip()
     if not oid:
         return "某人"
-    d = _load_json(os.path.join(_bot_root(botdir), "known_chats.json"), {})
+    d = _load_json_cached(os.path.join(_bot_root(botdir), "known_chats.json"), {})
     chats = d.get("chats") if isinstance(d, dict) else None
     if isinstance(chats, list):
         for c in chats:
@@ -6873,7 +6910,7 @@ def _bot_ids(botdir):
     """作者 openid → appid。**只收 bot 的 id**，真人 openid 绝不进这张表。"""
     out = {}
     for path in _bot_ids_paths(botdir):
-        d = _load_json(path, {})
+        d = _load_json_cached(path, {})
         src = d.get("ids") if isinstance(d, dict) and isinstance(d.get("ids"), dict) else d
         if not isinstance(src, dict):
             continue
@@ -6898,7 +6935,7 @@ def _note_own_bot_id(botdir, ids, appid):
     # 自己那份 + 同进程共享那份都写：openid 若是全局的，共享那份就能让别的 bot 认出我；
     # 若不是全局的，读不到就按 [其他bot] 兜底 —— 绝不靠猜别人身份来补
     for path in _bot_ids_paths(botdir):
-        old = _load_json(path, {})
+        old = _load_json_cached(path, {})
         table = dict(old) if isinstance(old, dict) else {}
         if isinstance(table.get("ids"), dict):
             table = dict(table["ids"])
@@ -12046,7 +12083,7 @@ def ids_for(botdir):
             _add(users, s[1:], "memory.json", len(rows), last)
 
     # 2) 旧的（也可能是新版刚写的）known_chats.json
-    kc = _load_json(os.path.join(botdir, "known_chats.json"), {})
+    kc = _load_json_cached(os.path.join(botdir, "known_chats.json"), {})
     chats = kc.get("chats") if isinstance(kc, dict) else None
     if isinstance(chats, list):
         for c in chats:
@@ -12058,13 +12095,13 @@ def ids_for(botdir):
                 _add(users, c.get("openid"), "known_chats.json")
 
     # 3) 群消息里最近的发言人
-    ls = _load_json(os.path.join(botdir, "last_sender.json"), {})
+    ls = _load_json_cached(os.path.join(botdir, "last_sender.json"), {})
     if isinstance(ls, dict):
         _add(groups, ls.get("group_openid"), "last_sender.json")
         _add(users, ls.get("member_openid"), "last_sender.json")
 
     # 4) owner.json = 主人（第一个私聊 bot 的人）
-    oj = _load_json(os.path.join(botdir, "owner.json"), {})
+    oj = _load_json_cached(os.path.join(botdir, "owner.json"), {})
     owner = ""
     if isinstance(oj, dict):
         owner = str(oj.get("user_openid") or oj.get("member_openid") or "").strip()
