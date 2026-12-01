@@ -11,6 +11,10 @@
 覆盖：
   1) 链接识别：BV / av / b23.tv / douyin.com/video / v.douyin.com；多个链接按出现顺序
      只取前 2 个；没有链接 / 普通英文单词不误伤
+  1b) 链接种类（第 12 节）：网页长链 BV+query / m 站 / av 链 / 番剧 ep / list 页 /
+     b23.tv + bili2233 + bili22 + bili33 + bili100 短链族 / v.douyin.com /
+     douyin.com/video / iesdouyin 分享页；反例：evil-bilibili.com、bilibili.com.cn、
+     bilibili.com.evil.io、普通网页、纯文本
   2) b23.tv 短链跟随重定向拿 BV；同一视频 30 分钟内第二次不再重抓（命中缓存）
   3) 抖音分享文案解析（作者 / 标题 / 话题；缺字段不崩）
   4) 开关：全局 video_watch 默认 false；per-bot true 覆盖全局；null 跟随全局；
@@ -395,6 +399,61 @@ def main():
     blk = br._video_block(APPID, BOT, "BV1xx411c7mD 和 BV1yy411c7mE 都不错")
     order = [blk.index("测试视频"), blk.index("第二条视频")] if "第二条视频" in blk else []
     check("11a 两个链接都取、按出现顺序", len(order) == 2 and order[0] < order[1], order)
+
+    # ── 12. 链接种类（域名族 + 路径规则，不是白名单死枚举）────
+    def one(text):
+        g = L(text)
+        return g[0] if g else {}
+
+    it = one("【大肥鱼你真的是串麻了】 https://www.bilibili.com/video/BV17dy2z4E5f/"
+             "?share_source=copy_web&vd_source=bdbad1e62e5ff3597b121ce93d368da6")
+    check("12a 网页长链 BV + query（share_source/vd_source 不搅局）",
+          it.get("bvid") == "BV17dy2z4E5f", it)
+    it = one("https://m.bilibili.com/video/" + BV + "?share_source=COPY&t=12")
+    check("12b m 站长链", it.get("bvid") == BV, it)
+    it = one("https://www.bilibili.com/video/av170001?spm_id_from=333.999")
+    check("12c av 号长链", it.get("aid") == "170001", it)
+    it = one("https://www.bilibili.com/bangumi/play/ep321808")
+    check("12d 番剧 ep 链认成 B 站链接",
+          it.get("kind") == "bili"
+          and it.get("short") == "https://www.bilibili.com/bangumi/play/ep321808", it)
+    it = one("https://www.bilibili.com/list/watchlater?bvid=" + BV + "&oid=111")
+    check("12e list 页从 query 抠 BV", it.get("bvid") == BV, it)
+    for host in ("b23.tv", "bili2233.cn", "bili22.cn", "bili33.cn", "bili100.cn"):
+        it = one("【【奥黛塔&沃雅妮莎】爱派Dancehall…】 https://%s/xNoEjMw" % host)
+        check("12f 短链 %s" % host, it.get("kind") == "bili"
+              and it.get("short") == "https://%s/xNoEjMw" % host, it)
+    check("12g 同一短链带不带 query 只算一个",
+          len(L("https://b23.tv/xNoEjMw?share_source=a 和 https://b23.tv/xNoEjMw")) == 1)
+    it = one("复制打开抖音 https://v.douyin.com/iRxYFxxx/ 看看")
+    check("12h v.douyin.com", it.get("short") == "https://v.douyin.com/iRxYFxxx", it)
+    it = one("https://www.douyin.com/video/7300000000000000000?previous_page=app_code_link")
+    check("12i douyin.com/video/数字", it.get("vid") == "7300000000000000000", it)
+    it = one("https://www.iesdouyin.com/share/video/7300000000000000001/?region=CN&mid=69")
+    check("12j iesdouyin 分享页", it.get("vid") == "7300000000000000001", it)
+    check("12k 反例 evil-bilibili.com", L("https://evil-bilibili.com/video/xNoEjMw") == [])
+    check("12l 反例 bilibili.com.cn", L("https://bilibili.com.cn/video/xNoEjMw") == [])
+    check("12m 反例 bilibili.com.evil.io",
+          L("https://www.bilibili.com.evil.io/video/xNoEjMw") == [])
+    check("12n 反例 普通网页", L("https://example.com/post/12345 和 baidu.com") == [])
+    check("12o 反例 纯文本", L("今天天气不错，中午吃什么") == [])
+    check("12p 蹭名域 + BV 不按 URL 认",
+          br._video_family(br._video_host("https://evil-bilibili.com/video/BV1xx411c7mD")) == ""
+          and br._video_of_url("https://evil-bilibili.com/video/BV1xx411c7mD") is None)
+    check("12q 域名族：等于 / 以 . 结尾才算",
+          br._video_family("bilibili.com") == "bili"
+          and br._video_family("m.bilibili.com") == "bili"
+          and br._video_family("notbilibili.com") == ""
+          and br._video_family("b23.tv.evil.io") == ""
+          and br._video_family("v.douyin.com") == "douyin"
+          and br._video_family("iesdouyin.com") == "douyin"
+          and br._video_family("notdouyin.com") == "")
+    it = one("看https://b23.tv/AbC123太搞笑了")
+    check("12r 链接紧跟中文不吞字", it.get("short") == "https://b23.tv/AbC123", it)
+    it = one("（https://bili2233.cn/xNoEjMw）。")
+    check("12s 全角标点紧跟不吞字", it.get("short") == "https://bili2233.cn/xNoEjMw", it)
+    it = one("看这个 https://b23.tv/AbC123,后面还有")
+    check("12t 英文逗号不进路径", it.get("short") == "https://b23.tv/AbC123", it)
 
     print("")
     bad = [n for n, ok, _d in RESULTS if not ok]

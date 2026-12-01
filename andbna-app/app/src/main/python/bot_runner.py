@@ -4068,9 +4068,22 @@ _WBI_MIXIN = (46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 4
 
 _BV_RE = re.compile(r"BV[0-9A-Za-z]{10}")
 _AV_RE = re.compile(r"(?<![0-9A-Za-z])[aA][vV](\d{1,12})(?![0-9])")
-_B23_RE = re.compile(r"(?:https?://)?b23\.tv/[0-9A-Za-z]+")
-_DY_SHARE_RE = re.compile(r"(?:https?://)?v\.douyin\.com/[0-9A-Za-z_\-]+")
-_DY_VIDEO_RE = re.compile(r"(?:https?://)?(?:www\.)?douyin\.com/video/(\d{6,25})")
+# 视频链接按「域名族 + 路径规则」认，不再逐个域名枚举（漏一个域名 = 整条分享文案识别不到）：
+#   · bilibili 家族 = bilibili.com 及其子域（www / m / space …）+ 已知短链域名；
+#   · 抖音家族 = douyin.com 及其子域（v.douyin.com 就是分享短链）+ iesdouyin.com（旧分享页）。
+# 短链域名是实测 302 到 www.bilibili.com/video/<BV|av> 才收的：
+#   bili2233.cn / bili22.cn / bili33.cn（均 302，CDN 是 *.w.cdngslb.com）；
+#   b23.tv 老牌；bili100.cn 一起留着（同一个 b23 短链服务的编号域名，少收就是漏）。
+_BILI_HOSTS = ("bilibili.com", "b23.tv", "bili2233.cn", "bili22.cn", "bili33.cn", "bili100.cn")
+_DY_HOSTS = ("douyin.com", "iesdouyin.com")
+# 文案里的一条链接：scheme 可有可无，碰到空白 / 中日韩标点 / 全角标点就断
+# （分享文案后面常直接跟「，」「】」「。」或中文，不能吞进 host/path）
+_URL_RE = re.compile(
+    r"(?:https?://)?(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,12}"
+    r"(?::\d{1,5})?"
+    r"(?:/[^\s\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef"
+    r"\"'<>()\[\]{}|]*)?" )
+_DY_PATH_VID = re.compile(r"/(?:share/)?video/(\d{6,25})")
 _DY_AUTHOR_RE = re.compile(r"【\s*(.{1,40}?)\s*的作品】")
 _DY_TOPIC_RE = re.compile(r"#\s*([^\s#]{1,30})")
 _VIDEO_TRIM = " \u3000\t,，.。:：;；!！?？、|/-_~～…"
@@ -4171,10 +4184,74 @@ def _video_short(url):
     return s[:80]
 
 
+def _video_host(url):
+    """URL → 小写 host（去端口、去末尾点）；解析不出来 → ""。"""
+    from urllib.parse import urlsplit
+    try:
+        host = urlsplit(_video_url(url)).hostname or ""
+    except Exception:
+        return ""
+    return host.strip(".").lower()
+
+
+def _video_family(host):
+    """host → "bili" / "douyin" / ""（不是视频站）。只认「等于 或以 .<域名> 结尾」。
+
+    为什么不用子串判断：evil-bilibili.com、bilibili.com.cn、bilibili.com.evil.io
+    这类蹭名域会把人骗进来，按子串匹配就会去抓别人的页面。后缀判断只放行
+    bilibili.com 本身和它的真子域（www / m / space …）。
+    """
+    h = str(host or "").lower()
+    for fam, hosts in (("bili", _BILI_HOSTS), ("douyin", _DY_HOSTS)):
+        for suf in hosts:
+            if h == suf or h.endswith("." + suf):
+                return fam
+    return ""
+
+
+def _video_short_of(url):
+    """长链 → 规范形：去掉 query / #片段 / 末尾斜杠。
+
+    share_source / vd_source / spm_id_from / buvid 这些跟着分享面板走的参数
+    对解析没影响，却会让同一个视频的两次分享看起来是两个链接（还会把日志撑爆）。
+    """
+    s = _video_url(url)
+    s = s.split("#", 1)[0].split("?", 1)[0]
+    # 末尾的 , . ; ) 是句子标点，不是链接的一部分（分享文案里常直接跟逗号）
+    return s.rstrip("/").rstrip(",.;:!?'\"")
+
+
+def _video_of_url(url):
+    """一条 URL → 视频条目；不是视频链接 → None。
+
+    能直接从 URL 里抠到编号（BV / av / 抖音 video 数字）就用编号；
+    抠不到（b23.tv / bili2233.cn 短链、番剧 ep 页、list 页）就当短链，
+    交给 _bili_bvid_of 跟跳转拿落地 URL。
+    """
+    fam = _video_family(_video_host(url))
+    if not fam:
+        return None
+    base = _video_url(url)
+    if fam == "bili":
+        m = _BV_RE.search(base)
+        if m:
+            return {"kind": "bili", "bvid": m.group(0)}
+        m = _AV_RE.search(base)
+        if m:
+            return {"kind": "bili", "aid": m.group(1)}
+    else:
+        m = _DY_PATH_VID.search(base)
+        if m:
+            return {"kind": "douyin", "vid": m.group(1)}
+    return {"kind": fam, "short": _video_short_of(base)}
+
+
 def _video_links(text):
     """消息里的视频链接，按出现顺序去重，最多 _VIDEO_MAX_LINKS 个。
 
-    认五种：BV 号 / av 号 / b23.tv 短链 / v.douyin.com 短链 / douyin.com/video/数字。
+    两种来源：裸编号（BV… / av…，老文案里常直接贴）和 URL。
+    URL 一律走域名族 + 路径规则（_video_family / _video_of_url），
+    所以以后再冒出新的短链域名，也不用回来加正则。
     """
     t = str(text or "")
     found = []
@@ -4182,12 +4259,10 @@ def _video_links(text):
         found.append((m.start(), {"kind": "bili", "bvid": m.group(0)}))
     for m in _AV_RE.finditer(t):
         found.append((m.start(), {"kind": "bili", "aid": m.group(1)}))
-    for m in _B23_RE.finditer(t):
-        found.append((m.start(), {"kind": "bili", "short": _video_url(m.group(0))}))
-    for m in _DY_VIDEO_RE.finditer(t):
-        found.append((m.start(), {"kind": "douyin", "vid": m.group(1)}))
-    for m in _DY_SHARE_RE.finditer(t):
-        found.append((m.start(), {"kind": "douyin", "short": _video_url(m.group(0))}))
+    for m in _URL_RE.finditer(t):
+        it = _video_of_url(m.group(0))
+        if it:
+            found.append((m.start(), it))
     found.sort(key=lambda r: r[0])
     out, seen = [], set()
     for _pos, it in found:
