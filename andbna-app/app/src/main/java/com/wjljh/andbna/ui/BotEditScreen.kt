@@ -170,7 +170,6 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
     var owner by remember(appid) { mutableStateOf("") }
     var idMsg by remember(appid) { mutableStateOf("") }
 
-    var msg by remember { mutableStateOf("") }
     // 群里自动接话的**按 bot 覆盖**（BotStore.group_autochat_override）：""=跟随全局 / "1"=开 / "0"=关。
     // 组合期不读 prefs，等下面 IO 回来再填；生效优先级见 bot_runner._group_autochat_state。
     var autochatOverride by remember(appid) { mutableStateOf("") }
@@ -311,7 +310,7 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
         // 时段表先在本线程校验 / 归一化：时刻写错、候选空着都不落盘（也不静默丢时段）
         val (normalized, slotErr) = normalizeGreetSlots(slots, preset)
         if (normalized == null) {
-            msg = slotErr
+            AppToast.show(slotErr)
             return
         }
         slots = normalized
@@ -437,15 +436,6 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = PanelTokens.PageHorizontal, vertical = PanelTokens.PageTop),
         ) {
-            if (msg.isNotBlank()) {
-                Text(
-                    text = msg,
-                    fontSize = PanelTokens.InfoValueSize,
-                    color = PanelColors.primary,
-                    modifier = Modifier.padding(start = 4.dp, bottom = PanelTokens.CardSpacing),
-                )
-            }
-
             // ① 基本信息：AppID 只读 + 启用开关 + 名字
             BotFormSection(title = "基本信息") {
                 Text(
@@ -598,11 +588,13 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                         val v = videoWatchValue(i)
                         videoWatchOverride = v
                         BotStore.setVideoWatchOverride(ctx, appid, v)
-                        msg = "观看视频：" + when (v) {
-                            null -> "跟随全局"
-                            true -> "开"
-                            false -> "关"
-                        }
+                        AppToast.show(
+                            "观看视频：" + when (v) {
+                                null -> "跟随全局"
+                                true -> "开"
+                                false -> "关"
+                            }
+                        )
                     },
                 )
             }
@@ -768,7 +760,7 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                             withContext(Dispatchers.IO) {
                                 BotHost.setGroupAutochatOverride(ctx, appid, v)
                             }
-                            msg = "群里自动接话：" + AUTOCHAT_LABELS[i]
+                            AppToast.show("群里自动接话：" + AUTOCHAT_LABELS[i])
                         }
                     },
                 )
@@ -794,7 +786,7 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                         selectedIndex = judgeIndex(judgeOverride),
                         onSelectedIndexChange = { i ->
                             judgeOverride = judgeValue(i)
-                            msg = "回复判定：" + judgeLabels(globalJudge)[i] + "，保存后生效"
+                            AppToast.show("回复判定：" + judgeLabels(globalJudge)[i] + "，保存后生效")
                         },
                     )
                 }
@@ -815,7 +807,7 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                             i == 0 -> {
                                 delayMinMs = 0
                                 delayMaxMs = 0
-                                msg = "回复延迟：跟随全局，保存后生效"
+                                AppToast.show("回复延迟：跟随全局，保存后生效")
                             }
                             // 最后一项 = 自定义…：弹两行秒数面板，值回来再写状态
                             i >= BOT_DELAY_CHOICES.size + 1 -> showDelayDialog = true
@@ -823,7 +815,7 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                                 val c = BOT_DELAY_CHOICES[i - 1]
                                 delayMinMs = c.min
                                 delayMaxMs = c.max
-                                msg = "回复延迟：" + c.label + "，保存后生效"
+                                AppToast.show("回复延迟：" + c.label + "，保存后生效")
                             }
                         }
                     },
@@ -944,11 +936,11 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
             if (lo <= 0 && hi <= 0) {
                 delayMinMs = 1
                 delayMaxMs = 1
-                msg = "回复延迟：不延迟，保存后生效"
+                AppToast.show("回复延迟：不延迟，保存后生效")
             } else {
                 delayMinMs = minOf(lo, hi).coerceAtLeast(1) * 1000
                 delayMaxMs = maxOf(lo, hi).coerceAtLeast(1) * 1000
-                msg = "回复延迟：" + botDelayText(delayMinMs, delayMaxMs) + "，保存后生效"
+                AppToast.show("回复延迟：" + botDelayText(delayMinMs, delayMaxMs) + "，保存后生效")
             }
         },
         onDismiss = { showDelayDialog = false },

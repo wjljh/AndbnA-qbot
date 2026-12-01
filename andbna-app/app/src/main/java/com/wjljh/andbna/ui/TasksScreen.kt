@@ -27,6 +27,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.wjljh.andbna.local.BotHost
+import com.wjljh.andbna.ui.component.AppToast
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -56,7 +57,6 @@ fun TasksScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
     var tasks by remember { mutableStateOf(listOf<JSONObject>()) }
     var tick by remember { mutableStateOf(0) }
     var adding by remember { mutableStateOf(false) }
-    var msg by remember { mutableStateOf("") }
 
     // 添加表单
     var target by remember { mutableStateOf("") }
@@ -87,7 +87,7 @@ fun TasksScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
             }
             list.forEach { merged.put(it) }
             val r = withContext(Dispatchers.IO) { BotHost.taskSave(ctx, merged.toString()) }
-            msg = r.ifBlank { done }
+            AppToast.show(r.ifBlank { done })
             tick++
         }
     }
@@ -116,8 +116,6 @@ fun TasksScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
             Modifier.fillMaxSize().padding(pad).verticalScroll(rememberScrollState()),
         ) {
             PageColumn(metrics) {
-                if (msg.isNotBlank()) Note(msg)
-
                 SectionCard(metrics, gap = 2.dp) {
                     ArrowPreference(
                         insideMargin = prefInside,

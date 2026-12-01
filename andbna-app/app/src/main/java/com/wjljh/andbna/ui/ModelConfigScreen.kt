@@ -35,11 +35,9 @@ import com.wjljh.andbna.local.BotRestarts
 import com.wjljh.andbna.local.BotStore
 import com.wjljh.andbna.local.SecureStore
 import com.wjljh.andbna.ui.component.AppToast
-import com.wjljh.andbna.ui.component.PanelAnimatedNotice
 import com.wjljh.andbna.ui.component.PanelChip
 import com.wjljh.andbna.ui.component.PanelDropdown
 import com.wjljh.andbna.ui.component.PanelEllipsisField
-import com.wjljh.andbna.ui.component.PanelNotice
 import com.wjljh.andbna.ui.component.PanelPillRow
 import com.wjljh.andbna.ui.component.PanelTokens
 import com.wjljh.andbna.ui.component.PanelPrimaryButton
@@ -135,29 +133,23 @@ fun ModelConfigScreen(metrics: Metrics, onBack: () -> Unit) {
         else -> presetAt + 1
     }
 
-    // 验证思考强度：一行结论 + 可展开详情（完整响应在日志里，前缀「思考强度验证：」）
+    // 验证思考强度：结论走 AppToast，可展开详情还能在这里看（完整响应在日志里，前缀「思考强度验证：」）
     var verifyBusy by remember { mutableStateOf(false) }
-    var verifyLine by remember { mutableStateOf("") }
     var verifyDetail by remember { mutableStateOf("") }
-    var verifyFailed by remember { mutableStateOf(false) }
     var verifyOpen by remember { mutableStateOf(false) }
 
     // busy: 正在读哪一路（"" 表示空闲）；sheetFor: 卡片为哪一路弹着
+    // 结果反馈一律走 AppToast：页内不再留提示条
     var busy by remember { mutableStateOf("") }
     var sheetFor by remember { mutableStateOf("") }
     var models by remember { mutableStateOf<List<String>>(emptyList()) }
-    var error by remember { mutableStateOf("") }
-    var notice by remember { mutableStateOf("") }
 
     fun readInto(target: String) {
         if (api.isBlank() || key.isBlank()) {
-            error = "先填「接口地址」和「API Key」，再读取模型"
-            notice = ""
+            AppToast.show("先填「接口地址」和「API Key」，再读取模型")
             return
         }
         busy = target
-        error = ""
-        notice = ""
         scope.launch {
             val out = withContext(Dispatchers.IO) { ModelCatalog.fetch(api, key) }
             busy = ""
@@ -167,7 +159,7 @@ fun ModelConfigScreen(metrics: Metrics, onBack: () -> Unit) {
             } else {
                 models = emptyList()
                 sheetFor = ""
-                error = "没读到模型：" + out.error + "，地址和 Key 再核一遍"
+                AppToast.show("没读到模型：" + out.error + "，地址和 Key 再核一遍")
             }
         }
     }
@@ -190,9 +182,7 @@ fun ModelConfigScreen(metrics: Metrics, onBack: () -> Unit) {
         } else {
             0
         }
-        error = ""
-        // 保存成功是一条「操作结果」，走全局提示条；页内 notice 只留给「还差一步」这类提示
-        notice = ""
+        // 保存成功是一条「操作结果」，走全局提示条（页内不再留提示条）
         // 思考强度空串也存：等于「请求体不带该字段」，不是「没保存」
         AppToast.show(
             "已保存 · 主模型 " + mainModel.trim().ifBlank { "deepseek-chat" } +
@@ -205,13 +195,11 @@ fun ModelConfigScreen(metrics: Metrics, onBack: () -> Unit) {
     /** 验证思考强度：用当前配置发一次最小请求（留空也照发，那就是平台默认行为）。 */
     fun runVerify() {
         if (api.isBlank() || key.isBlank()) {
-            error = "先填「接口地址」和「API Key」，再验证思考强度"
+            AppToast.show("先填「接口地址」和「API Key」，再验证思考强度")
             return
         }
-        notice = if (effort.isBlank()) "未设思考强度，本次按平台默认验" else ""
-        error = ""
+        if (effort.isBlank()) AppToast.show("未设思考强度，本次按平台默认验")
         verifyBusy = true
-        verifyLine = ""
         verifyDetail = ""
         verifyOpen = false
         scope.launch {
@@ -223,9 +211,10 @@ fun ModelConfigScreen(metrics: Metrics, onBack: () -> Unit) {
             }
             val o = runCatching { JSONObject(raw) }.getOrNull()
             verifyBusy = false
-            verifyLine = o?.optString("line").orEmpty().ifBlank { "未验出结果：接口一个结论都没回" }
+            AppToast.show(
+                o?.optString("line").orEmpty().ifBlank { "未验出结果：接口一个结论都没回" }
+            )
             verifyDetail = o?.optString("detail").orEmpty()
-            verifyFailed = o?.optString("state").orEmpty() == "fail"
         }
     }
 
@@ -238,8 +227,7 @@ fun ModelConfigScreen(metrics: Metrics, onBack: () -> Unit) {
             "search" -> searchModel = name
         }
         sheetFor = ""
-        notice = "已填入「" + name + "」，点保存后落盘"
-        error = ""
+        AppToast.show("已填入「" + name + "」，点保存后落盘")
     }
 
     Scaffold(containerColor = PanelColors.surface, topBar = { ModelConfigHeader(onBack) }) { pad ->
@@ -250,11 +238,6 @@ fun ModelConfigScreen(metrics: Metrics, onBack: () -> Unit) {
                 .verticalScroll(rememberScrollState()),
         ) {
             PageColumn(metrics) {
-                PanelAnimatedNotice(visible = notice.isNotBlank()) { PanelNotice(notice) }
-                PanelAnimatedNotice(visible = error.isNotBlank()) {
-                    Column(Modifier.padding(bottom = 8.dp)) { PanelNotice(error, isError = true) }
-                }
-
                 // ① 接口：地址 + Key（掩码 + 眼睛 + 系统安全键盘）
                 SectionCard(metrics, title = "接口", gap = 10.dp) {
                     PanelEllipsisField(
@@ -350,27 +333,27 @@ fun ModelConfigScreen(metrics: Metrics, onBack: () -> Unit) {
                         items = EFFORT_ITEMS,
                         selectedIndex = effortIndex,
                         onSelectedIndexChange = { i ->
-                            verifyLine = ""
                             verifyDetail = ""
                             verifyOpen = false
-                            error = ""
                             when {
                                 // 「自定义…」只是就地摊开输入框，不改当前值
                                 i == EFFORT_ITEMS.lastIndex -> {
                                     customOpen = true
-                                    notice = "各家取值不同，比如 default，填完点确定"
+                                    AppToast.show("各家取值不同，比如 default，填完点确定")
                                 }
                                 i == 0 -> {
                                     customOpen = false
                                     effort = ""
-                                    notice = "选了不指定，请求里不带 reasoning_effort"
+                                    AppToast.show("选了不指定，请求里不带 reasoning_effort")
                                 }
                                 else -> {
                                     customOpen = false
                                     // 显示大写，存/发小写（协议要的就是小写）
                                     effort = effortWire(EFFORT_DISPLAYS[i - 1])
-                                    notice = "已选「" + EFFORT_DISPLAYS[i - 1] +
-                                        "」，发送值 " + effort + "，点保存才落盘"
+                                    AppToast.show(
+                                        "已选「" + EFFORT_DISPLAYS[i - 1] +
+                                            "」，发送值 " + effort + "，点保存才落盘"
+                                    )
                                 }
                             }
                         },
@@ -412,9 +395,6 @@ fun ModelConfigScreen(metrics: Metrics, onBack: () -> Unit) {
                             onClick = { runVerify() },
                         )
                     }
-                    PanelAnimatedNotice(visible = verifyLine.isNotBlank()) {
-                        PanelNotice(verifyLine, isError = verifyFailed, mono = true)
-                    }
                     if (verifyDetail.isNotBlank()) {
                         PanelChip(
                             text = if (verifyOpen) "收起详情" else "展开详情",
@@ -446,15 +426,16 @@ fun ModelConfigScreen(metrics: Metrics, onBack: () -> Unit) {
                         items = WINDOW_ITEMS,
                         selectedIndex = if (winCustomShown) WINDOW_ITEMS.lastIndex else winPreset,
                         onSelectedIndexChange = { i ->
-                            error = ""
                             if (i == WINDOW_ITEMS.lastIndex) {
                                 windowCustom = true
-                                notice = "各家上限不同，64K~1M 常见，填完点保存"
+                                AppToast.show("各家上限不同，64K~1M 常见，填完点保存")
                             } else {
                                 windowCustom = false
                                 contextWindow = WINDOW_PRESETS[i].second
-                                notice = "已选「" + WINDOW_PRESETS[i].first + "」，" +
-                                    WINDOW_PRESETS[i].second + " tokens，点保存才落盘"
+                                AppToast.show(
+                                    "已选「" + WINDOW_PRESETS[i].first + "」，" +
+                                        WINDOW_PRESETS[i].second + " tokens，点保存才落盘"
+                                )
                             }
                         },
                     )
@@ -498,8 +479,7 @@ fun ModelConfigScreen(metrics: Metrics, onBack: () -> Unit) {
                         selectedIndex = PROVIDERS.indexOf(provider).coerceAtLeast(0),
                         onSelectedIndexChange = { i ->
                             provider = PROVIDERS[i]
-                            error = ""
-                            notice = "搜索服务已选「" + PROVIDER_LABELS[i] + "」，点保存才落盘"
+                            AppToast.show("搜索服务已选「" + PROVIDER_LABELS[i] + "」，点保存才落盘")
                         },
                     )
                     if (provider == "searxng" || provider == "custom") {
@@ -520,7 +500,7 @@ fun ModelConfigScreen(metrics: Metrics, onBack: () -> Unit) {
                                 .coerceAtLeast(0),
                             onSelectedIndexChange = { i ->
                                 authMode = AUTH_MODES[i]
-                                notice = "鉴权已选「" + AUTH_LABELS[i] + "」，点保存才落盘"
+                                AppToast.show("鉴权已选「" + AUTH_LABELS[i] + "」，点保存才落盘")
                             },
                         )
                         if (authModeCoerced(authMode, provider) == "header") {

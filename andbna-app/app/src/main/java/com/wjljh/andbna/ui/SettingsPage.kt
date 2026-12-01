@@ -462,6 +462,9 @@ private class SettingsVm(val ctx: Context, val scope: CoroutineScope) {
         dailyLimit = v.coerceAtLeast(0)
         ctx.dailyLimit = dailyLimit
         BotStore.writeLlmJson(ctx)
+        AppToast.show(
+            "每日上限：" + if (dailyLimit <= 0) "无上限" else dailyLimit.toString() + " 条/天"
+        )
     }
 
     // 消息存档：占用字节 + 条数（-1 = 还没读到 / 条数未知）

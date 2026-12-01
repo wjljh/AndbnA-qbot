@@ -162,6 +162,8 @@ fun PanelApp() {
                 dockHeight = with(density) { anchors.dockHeightPx.intValue.toDp() },
                 modifier = Modifier.align(Alignment.BottomCenter),
             )
+            // 「发现新版本」弹窗的唯一宿主：放最外层，主页 / 二级页（关于）查到新版弹的都是这一个窗
+            UpdateFoundDialogHost()
         }
     }
 }

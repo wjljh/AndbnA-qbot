@@ -198,12 +198,14 @@ private fun openNotifSettings(ctx: Context) {
         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     val ok = runCatching { ctx.startActivity(intent) }.isSuccess
     if (!ok) {
-        runCatching {
+        val fallback = runCatching {
             ctx.startActivity(
                 Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + ctx.packageName))
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             )
-        }
+        }.isSuccess
+        // 两级都打不开就是静默失败：补一条提示，别点了没反应
+        if (!fallback) AppToast.show("无法打开系统设置页，请手动到设置里开启通知")
     }
 }
 
@@ -255,8 +257,6 @@ fun OnboardingScreen(onFinish: () -> Unit) {
     var mode by remember { mutableStateOf(ModeStore.get(ctx) ?: ModeStore.initial(ctx)) }
 
     var probe by remember { mutableStateOf(ProbeResult()) }
-    // 第 ③ 步选 ADB 时的一句话说明（ADB 要等第 ④ 步授权+绑定成功才落盘）
-    var modeNotice by remember { mutableStateOf("") }
     var detecting by remember { mutableStateOf(false) }
 
     val vm = remember { ModelStepVm(ctx) }
@@ -400,18 +400,20 @@ fun OnboardingScreen(onFinish: () -> Unit) {
         entry<OnboardStep.KeepAlive>(swipeDismiss = NavSwipeDirection.LeftToRight) {
             PredictiveBackGate(canPop = stepStack.size > 1) { popStep() }
             OnboardStepFrame {
-                    ModeStep(current = mode, notice = modeNotice) { picked ->
+                    ModeStep(current = mode) { picked ->
                         probe = ProbeResult()
                         // ADB 只是「打算用」：模式要不要真落盘由第 ④ 步的 ShizukuShell.switchToAdb
                         // 决定（授权 + 绑定都成功才写），这里写了就是没权限也自称 ADB 的半死状态
                         if (picked == RunMode.ADB) {
                             mode = picked
-                            modeNotice = "ADB 模式得先拿到 Shizuku 授权：第 ④ 步点「申请 Shizuku 授权」。" +
-                                "没成会保持原来的模式。"
+                            AppToast.show(
+                                "ADB 模式得先拿到 Shizuku 授权：第 ④ 步点「申请 Shizuku 授权」。" +
+                                    "没成会保持原来的模式。"
+                            )
                         } else {
                             ModeStore.set(ctx, picked)
                             mode = picked
-                            modeNotice = ""
+                            AppToast.show("已切到「" + picked.label + "」")
                         }
                     }
             }
@@ -711,7 +713,6 @@ private fun ColumnScope.AtRuleStep() {
 @Composable
 private fun ColumnScope.ModeStep(
     current: RunMode,
-    notice: String = "",
     onPick: (RunMode) -> Unit,
 ) {
     StepHero(
@@ -719,9 +720,6 @@ private fun ColumnScope.ModeStep(
         title = "挑一种保活方式",
         body = "三种模式内核一样，差的只是保活权限",
     )
-    if (notice.isNotBlank()) {
-        PanelNotice(text = notice)
-    }
     PanelGroupCard {
         RunMode.entries.forEachIndexed { index, m ->
             PanelChoiceRow(
@@ -935,7 +933,6 @@ private fun ColumnScope.ProbeStep(
 private fun ColumnScope.AdbCommandCard() {
     val ctx = LocalContext.current
     val clipboard = LocalClipboardManager.current
-    var copied by remember { mutableStateOf(false) }
     val cmd = "adb shell sh /sdcard/Android/data/moe.shizuku.privileged.api/start.sh\n" +
         "adb shell dumpsys deviceidle whitelist +" + ctx.packageName
     PanelGroupCard {
@@ -956,16 +953,9 @@ private fun ColumnScope.AdbCommandCard() {
                 text = "复制全部",
                 onClick = {
                     clipboard.setText(AnnotatedString(cmd))
-                    copied = true
+                    AppToast.show("adb 命令已复制")
                 },
             )
-            if (copied) {
-                Text(
-                    text = "已复制",
-                    fontSize = PanelTokens.OnboardListNoteSize,
-                    color = PanelColors.primary,
-                )
-            }
         }
         Text(
             text = "Shizuku 用 13.7+ 的版本，旧版在 Android 17 上会自己退出",

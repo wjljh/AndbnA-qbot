@@ -91,7 +91,6 @@ fun GroupAdminScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
     var rows by remember(appid) { mutableStateOf<List<AdminRow>>(emptyList()) }
     var names by remember(appid) { mutableStateOf<Map<String, GroupNames.Entry>>(emptyMap()) }
     var loaded by remember(appid) { mutableStateOf(false) }
-    var msg by remember(appid) { mutableStateOf("") }
     var tick by remember(appid) { mutableStateOf(0) }
     // 列表 ↔ 规则页走本层的 NavDisplay 栈（与群配置同一口径）：推入式返回能拿到跟手预览，
     // 以前就地 AnimatedContent 切状态，系统返回分发收不到，侧滑只有硬切。
@@ -133,9 +132,7 @@ fun GroupAdminScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                 rows = rows,
                 names = names,
                 loaded = loaded,
-                msg = msg,
                 onPick = { id ->
-                    msg = ""
                     openSub(AdminSub.Rule(id))
                 },
                 onBack = onBack,
@@ -173,7 +170,6 @@ private fun AdminListPage(
     rows: List<AdminRow>,
     names: Map<String, GroupNames.Entry>,
     loaded: Boolean,
-    msg: String,
     onPick: (String) -> Unit,
     onBack: () -> Unit,
 ) {
@@ -183,8 +179,6 @@ private fun AdminListPage(
         subtitle = "AppID " + appid,
         onBack = onBack,
     ) {
-        if (msg.isNotBlank()) PanelNotice(msg)
-
         // 使用前提：常驻、不折叠（这些是平台/群主那边的权限，不是这边的开关）
         SectionCard(metrics, title = PREREQ_TITLE, gap = 8.dp) {
             Text(
@@ -265,7 +259,6 @@ private fun AdminRuleScreen(
     var rule by remember(gid) { mutableStateOf<GroupAdmin.Rule?>(null) }
     var baseline by remember(gid) { mutableStateOf<GroupAdmin.Rule?>(null) }
     var stats by remember(gid) { mutableStateOf<GroupAdmin.Stats?>(null) }
-    var error by remember(gid) { mutableStateOf("") }
     // 「自定义禁言…」摊开输入框的是第几级（-1 = 没有）
     var customStep by remember(gid) { mutableStateOf(-1) }
 
@@ -287,7 +280,6 @@ private fun AdminRuleScreen(
 
     fun edit(next: GroupAdmin.Rule) {
         rule = next
-        error = ""
     }
 
     fun save() {
@@ -296,11 +288,11 @@ private fun AdminRuleScreen(
             val err = withContext(Dispatchers.IO) { GroupAdmin.save(ctx, appid, gid, conf) }
             if (err == null) {
                 baseline = conf
-                error = ""
                 AppToast.show("已保存：group_admin/" + gid + ".json")
                 stats = withContext(Dispatchers.IO) { GroupAdmin.stats(ctx, appid, gid) }
             } else {
-                error = err
+                // 保存失败也是一条「操作结果」：走全局提示条，不再在页底留红条
+                AppToast.show(err)
             }
         }
     }
@@ -499,9 +491,6 @@ private fun AdminRuleScreen(
                 modifier = Modifier.padding(start = 4.dp),
             )
         }
-
-        // 保存结果放最底下：点完「保存」人就在页面底部，提示必须在眼前
-        if (error.isNotBlank()) PanelNotice(error, isError = true)
 
         Text(
             text = "权限不够时会降级成「撤回 + 警告」",

@@ -103,7 +103,6 @@ fun LogScreen(metrics: Metrics, onBack: () -> Unit) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var text by remember { mutableStateOf("") }
-    var msg by remember { mutableStateOf("") }
     var tick by remember { mutableIntStateOf(0) }
     // 落盘值现读一次，界面上跟着它走（下拉的选中项）
     var level by remember { mutableStateOf(ctx.logLevel) }
@@ -142,11 +141,11 @@ fun LogScreen(metrics: Metrics, onBack: () -> Unit) {
             type = "text/plain"
             putExtra(Intent.EXTRA_TEXT, shown.ifBlank { "日志还没内容" })
         }
-        runCatching { ctx.startActivity(Intent.createChooser(it, "分享日志")) }
+        val ok = runCatching { ctx.startActivity(Intent.createChooser(it, "分享日志")) }.isSuccess
+        if (!ok) AppToast.show("没有可用的分享应用")
     }
 
     fun refresh() {
-        msg = ""
         tick++
     }
 
@@ -160,15 +159,16 @@ fun LogScreen(metrics: Metrics, onBack: () -> Unit) {
         ctx.logLevel = v
         scope.launch {
             withContext(Dispatchers.IO) { BotStore.writeLlmJson(ctx) }
-            msg = if (v == "detail") "详细程度：详细，只对新日志生效"
-            else "详细程度：简洁"
+            AppToast.show(
+                if (v == "detail") "详细程度：详细，只对新日志生效" else "详细程度：简洁"
+            )
             tick++
         }
     }
 
     fun pickCategory(index: Int) {
         category = index.coerceIn(0, LOG_CATEGORIES.lastIndex)
-        msg = "只看 " + LOG_CATEGORIES[category]
+        AppToast.show("只看 " + LOG_CATEGORIES[category])
     }
 
     Scaffold(
@@ -193,8 +193,6 @@ fun LogScreen(metrics: Metrics, onBack: () -> Unit) {
             Modifier.fillMaxSize().padding(pad).verticalScroll(rememberScrollState()),
         ) {
             PageColumn(metrics) {
-                if (msg.isNotBlank()) Note(msg)
-
                 LogBodyMiuix(
                     metrics = metrics,
                     levelIndex = levelIndex,

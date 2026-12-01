@@ -19,6 +19,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.wjljh.andbna.local.PersonaAssets
+import com.wjljh.andbna.ui.component.AppToast
 import com.wjljh.andbna.ui.component.PanelConfirmDialog
 import com.wjljh.andbna.ui.component.PanelPrimaryButton
 import com.wjljh.andbna.ui.component.PanelScreen
@@ -53,8 +54,6 @@ fun TextsPage(bottomInset: Dp = 0.dp, onBack: () -> Unit = {}) {
     // 已导入的人格：first = 落盘档名（删除用），second = 导入时的原文件名（显示用）
     var rows by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
     var rev by remember { mutableStateOf(0) }
-    var importMsg by remember { mutableStateOf("") }
-    var manageMsg by remember { mutableStateOf("") }
     // 等确认删除的那一行；null = 没有待确认的
     var pending by remember { mutableStateOf<Pair<String, String>?>(null) }
 
@@ -66,10 +65,10 @@ fun TextsPage(bottomInset: Dp = 0.dp, onBack: () -> Unit = {}) {
 
     val pickFile = rememberPersonaImporter(
         onImported = { stem ->
-            importMsg = "已导入 " + PersonaAssets.originalName(ctx, stem)
+            AppToast.show("已导入 " + PersonaAssets.originalName(ctx, stem))
             rev++
         },
-        onMessage = { importMsg = it },
+        onMessage = { AppToast.show(it) },
     )
 
     val target = pending
@@ -80,7 +79,7 @@ fun TextsPage(bottomInset: Dp = 0.dp, onBack: () -> Unit = {}) {
         confirmLabel = "删除",
         onConfirm = {
             val row = pending
-            if (row != null) manageMsg = PersonaAssets.removePersona(ctx, row.first).message
+            if (row != null) AppToast.show(PersonaAssets.removePersona(ctx, row.first).message)
             pending = null
             rev++
         },
@@ -106,23 +105,8 @@ fun TextsPage(bottomInset: Dp = 0.dp, onBack: () -> Unit = {}) {
                     ) {
                         PanelPrimaryButton(
                             text = "选择文件导入",
-                            onClick = {
-                                importMsg = ""
-                                pickFile()
-                            },
+                            onClick = { pickFile() },
                         )
-                        if (importMsg.isNotBlank()) {
-                            Text(
-                                text = importMsg,
-                                fontSize = 13.sp,
-                                color = if (importMsg.startsWith("已导入")) {
-                                    PanelColors.primary
-                                } else {
-                                    PanelColors.error
-                                },
-                                modifier = Modifier.padding(start = 4.dp, top = 6.dp),
-                            )
-                        }
                     }
                 }
                 item(key = "manage") {
@@ -159,18 +143,6 @@ fun TextsPage(bottomInset: Dp = 0.dp, onBack: () -> Unit = {}) {
                                     }
                                 }
                             }
-                        }
-                        if (manageMsg.isNotBlank()) {
-                            Text(
-                                text = manageMsg,
-                                fontSize = 13.sp,
-                                color = if (manageMsg == PersonaAssets.BUILTIN_LOCKED) {
-                                    PanelColors.error
-                                } else {
-                                    PanelColors.primary
-                                },
-                                modifier = Modifier.padding(start = 4.dp, top = 6.dp),
-                            )
                         }
                     }
                 }

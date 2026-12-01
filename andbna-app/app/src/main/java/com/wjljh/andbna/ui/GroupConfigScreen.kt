@@ -225,7 +225,6 @@ private fun GroupEditScreen(
     // custom = 选的是「自定义…」（就地输入数字）
     var limit by remember(gid) { mutableStateOf<Int?>(null) }
     var custom by remember(gid) { mutableStateOf(false) }
-    var error by remember(gid) { mutableStateOf("") }
     // 读盘时的原值：保存时用它判断「真的改了」，改了才重启这个 bot
     var baseline by remember(gid) { mutableStateOf<GroupConfig.Conf?>(null) }
 
@@ -260,7 +259,8 @@ private fun GroupEditScreen(
                         if (restarted) "，顺手把 bot 重启了" else "",
                 )
             } else {
-                error = err
+                // 保存失败：「操作结果」走全局提示条
+                AppToast.show(err)
             }
         }
     }
@@ -301,8 +301,6 @@ private fun GroupEditScreen(
                 .verticalScroll(rememberScrollState()),
         ) {
             PageColumn(metrics) {
-                if (error.isNotBlank()) PanelNotice(error, isError = true)
-
                 SectionCard(metrics, title = "接话 · 联网 · 本群", gap = 10.dp) {
                     PanelDropdown(
                         insideMargin = PanelTokens.PrefInside,

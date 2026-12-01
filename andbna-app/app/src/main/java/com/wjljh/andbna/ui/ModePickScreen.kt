@@ -17,10 +17,9 @@ import androidx.compose.ui.platform.LocalContext
 import com.wjljh.andbna.local.RootHost
 import com.wjljh.andbna.local.RunMode
 import com.wjljh.andbna.local.ShizukuShell
-import com.wjljh.andbna.ui.component.PanelAnimatedNotice
+import com.wjljh.andbna.ui.component.AppToast
 import com.wjljh.andbna.ui.component.PanelChoiceRow
 import com.wjljh.andbna.ui.component.PanelGroupCard
-import com.wjljh.andbna.ui.component.PanelNotice
 import com.wjljh.andbna.ui.component.PanelScreen
 import com.wjljh.andbna.ui.component.PanelTokens
 import top.yukonga.miuix.kmp.basic.Icon
@@ -51,7 +50,6 @@ fun ModePickScreen(
     onBack: () -> Unit,
 ) {
     val ctx = LocalContext.current
-    var blocked by remember { mutableStateOf("") }
     // ADB 模式是异步流程（授权 → 绑定），期间不接受第二次点击
     var busy by remember { mutableStateOf(false) }
     val tight = PlatformTextStyle(includeFontPadding = false)
@@ -80,9 +78,6 @@ fun ModePickScreen(
     ) { pad ->
         Box(Modifier.fillMaxSize().padding(pad)) {
             PanelScreen(bottomInset = PanelTokens.BottomBarSafetyGap) {
-                if (blocked.isNotBlank()) item(key = "notice") {
-                    PanelAnimatedNotice(visible = true) { PanelNotice(blocked, isError = true) }
-                }
                 item(key = "modes") {
                     PanelGroupCard {
                         Text(
@@ -101,21 +96,23 @@ fun ModePickScreen(
                                 // 点一下就生效，不再二次确认；root / ADB 要先验证
                                 onClick = {
                                     if (mode.key == "root" && !RootHost.hasRoot()) {
-                                        blocked = "未检测到 root 权限：若有，可去 KernelSU 或 Magisk 授权后重启 App"
+                                        AppToast.show("未检测到 root 权限：若有，可去 KernelSU 或 Magisk 授权后重启 App")
                                     } else if (mode == RunMode.ADB) {
                                         // ADB 不能静默写盘：授权 + 绑定都成功才算切过去
                                         if (!busy) {
                                             busy = true
-                                            blocked = "等待 Shizuku 授权…"
+                                            AppToast.show("等待 Shizuku 授权…")
                                             ShizukuShell.switchToAdb(ctx) { r ->
                                                 busy = false
                                                 if (r.ok) {
-                                                    blocked = ""
+                                                    AppToast.show("已切到「" + RunMode.ADB.label + "」")
                                                     onPick(RunMode.ADB)
                                                 } else {
-                                                    blocked = "没切到 ADB 模式，还是「" +
-                                                        (current?.label ?: "未选") + "」）；" +
-                                                        r.text + "。下一步：" + r.hint
+                                                    AppToast.show(
+                                                        "没切到 ADB 模式，还是「" +
+                                                            (current?.label ?: "未选") + "」；" +
+                                                            r.text + "。下一步：" + r.hint
+                                                    )
                                                 }
                                             }
                                         }

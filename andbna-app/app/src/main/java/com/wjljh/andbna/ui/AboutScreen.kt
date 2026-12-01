@@ -47,6 +47,7 @@ import com.wjljh.andbna.R
 import com.wjljh.andbna.local.BotHost
 import com.wjljh.andbna.local.UpdateDownloadService
 import com.wjljh.andbna.local.Updater
+import com.wjljh.andbna.ui.component.AppToast
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -84,6 +85,29 @@ fun AboutScreen(metrics: Metrics, onBack: () -> Unit) {
     var checkNote by remember { mutableStateOf("") }
     var checking by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
+    // 点「立即检查」：查到新版本 → 弹共享窗（UpdateRuntime.foundNow）；已是最新 → 一条 toast；
+    // 没查成 → 那一行小字说明原因。三种结果都有反馈，不会点完没动静。
+    val onCheck: () -> Unit = {
+        if (!checking) {
+            checking = true
+            checkNote = ""
+            scope.launch {
+                val c = Updater.checkNow(ctx, BuildConfig.VERSION_NAME)
+                when (val r = c.result) {
+                    is Updater.Result.Newer -> {
+                        UpdateRuntime.foundNow(r.release)
+                        checkNote = c.note
+                    }
+                    Updater.Result.Latest -> {
+                        checkNote = c.note
+                        AppToast.show("已是最新版本")
+                    }
+                    Updater.Result.Failed -> checkNote = "没查成：" + c.note + "，过会儿再点一次"
+                }
+                checking = false
+            }
+        }
+    }
 
     Scaffold(
         containerColor = PanelColors.surface,
@@ -134,31 +158,16 @@ fun AboutScreen(metrics: Metrics, onBack: () -> Unit) {
                     )
                 }
 
-                // ②-2 立即检查：一行小字动作，忽略 30 分钟节流；查到的结论就地显示，
-                // 并立刻接管状态页那张提示卡（UpdateRuntime），不用回去重进
+                // ②-2 立即检查：一行小字动作，忽略 30 分钟节流。查到新版本当场弹共享的
+                // 「发现新版本」窗（宿主在 App.kt 根 Box），不用回主页再点提示卡；
+                // 已是最新 / 没查成给一条提示，不留一个没反应的结果。
                 SectionCard(metrics) {
                     SuperRow(
                         icon = Icons.Filled.Refresh,
-                        title = "立即检查",
+                        title = if (checking) "检查中…" else "立即检查",
                         subtitle = checkNote.ifBlank { "不管 30 分钟节流，马上查一次" },
-                        onClick = {
-                            if (!checking) {
-                                checking = true
-                                checkNote = "检查中…"
-                                scope.launch {
-                                    val c = Updater.checkNow(ctx, BuildConfig.VERSION_NAME)
-                                    checkNote = when (val r = c.result) {
-                                        is Updater.Result.Newer -> {
-                                            UpdateRuntime.found(r.release)
-                                            c.note
-                                        }
-                                        Updater.Result.Latest -> c.note
-                                        Updater.Result.Failed -> "没查成：" + c.note + "，过会儿再点一次"
-                                    }
-                                    checking = false
-                                }
-                            }
-                        },
+                        // 检查中不给点击（SuperRow 没有 enabled；onClick = null 就是点不动）
+                        onClick = if (checking) null else onCheck,
                     )
                 }
 

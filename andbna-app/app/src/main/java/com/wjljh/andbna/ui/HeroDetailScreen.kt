@@ -4,16 +4,14 @@ import android.Manifest
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -22,10 +20,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.wjljh.andbna.local.BotHost
 import com.wjljh.andbna.local.BotService
 import com.wjljh.andbna.local.BotStore
@@ -33,23 +27,29 @@ import com.wjljh.andbna.local.ModeStore
 import com.wjljh.andbna.local.RootHost
 import com.wjljh.andbna.local.RunMode
 import com.wjljh.andbna.local.ShizukuShell
-import com.wjljh.andbna.ui.component.PanelAnimatedNotice
+import com.wjljh.andbna.ui.component.AppToast
 import com.wjljh.andbna.ui.component.PanelChoiceRow
 import com.wjljh.andbna.ui.component.PanelGroupCard
-import com.wjljh.andbna.ui.component.PanelNotice
 import com.wjljh.andbna.ui.component.PanelPillRow
 import com.wjljh.andbna.ui.component.PanelPrimaryButton
 import com.wjljh.andbna.ui.component.PanelSecondaryButton
-import com.wjljh.andbna.ui.component.PanelTertiaryButton
 import com.wjljh.andbna.ui.component.PanelTokens
 import com.wjljh.andbna.ui.component.SecondaryTopBar
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import top.yukonga.miuix.kmp.basic.HorizontalDivider
 import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.Text
+
+/** python 的 state_text 里哪些算「真的在跑」：与状态页同一判据（只有这两个说明 bot 已连上网关）。 */
+private fun stateUp(s: String): Boolean = s.contains("已上线") || s.contains("连接中")
+
+/** 启动 / 重启最多等这么久：超时就把按钮放回可点，别卡在「启动中」。 */
+private const val OP_TIMEOUT_MS = 20_000L
+
+/** 「正在停止」至少显示这么久：停止本身是瞬时的，没有下限就一闪而过。 */
+private const val OP_MIN_VISIBLE_MS = 2_000L
 
 /**
  * hero 卡点进来的二级页：选工作模式 + 运行控制。
@@ -60,6 +60,10 @@ import top.yukonga.miuix.kmp.basic.Text
  *
  * 为什么是二级页而不是下拉菜单：模式选择是有代价的操作（会重启服务），
  * 塞进弹层里点错就要重来；独立一页能放说明、能显示当前模式。
+ *
+ * 所有反馈都走 [AppToast]（全 App 一份的底部提示条）：页内不再留提示条。
+ * 启停重启三态只看真实状态（state_text + BotHost.isRunning() + BotService.alive），
+ * 与主页 StatusPage 的 reconcileStartStop 同一套判据。
  */
 @Composable
 fun HeroDetailScreen(
@@ -72,17 +76,17 @@ fun HeroDetailScreen(
     val scope = rememberCoroutineScope()
     // 用户真正选的模式（存过就用存的），与状态页同一个表达式
     var curMode by remember { mutableStateOf(ModeStore.get(ctx) ?: ModeStore.initial(ctx)) }
-    var msg by remember { mutableStateOf("") }
-    // 只在真出错时显示：常规切换不打扰，被拦下才提醒
-    var errMsg by remember { mutableStateOf("") }
-    var probe by remember { mutableStateOf("") }
-    var busy by remember { mutableStateOf(false) }
+    // 即时操作态："" / "start" / "stop" / "restart"。按钮文案只看它，收尾只看真实状态。
+    var op by remember { mutableStateOf("") }
+    var opSince by remember { mutableLongStateOf(0L) }
+    // 重启的「停完该起了」标记：800ms 后才拉起，别在停的那一瞬就判失败
+    var restartStarted by remember { mutableStateOf(false) }
     val tight = PlatformTextStyle(includeFontPadding = false)
 
     val askNotif = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
-        if (!granted) msg = "无通知权限：通知无法看到状态。可去系统设置开启通知权限"
+        if (!granted) AppToast.show("无通知权限：通知看不到运行状态，可去系统设置开启")
     }
 
     // 读文件 + 解析 JSON 放 IO：组合期一次，不在每次重组执行
@@ -93,27 +97,24 @@ fun HeroDetailScreen(
 
     fun pick(m: RunMode) {
         if (m.key == "root" && !RootHost.hasRoot()) {
-            errMsg = "为检测到 root权限：若有可去 KernelSU系管理器 或 Magisk 授权，再重启 App"
+            AppToast.show("未检测到 root 权限：若有，可去 KernelSU 或 Magisk 授权后重启 App")
             return
         }
-        errMsg = ""
-        msg = ""
         // ADB 模式是一次完整流程（授权 → 绑定），成不成以绑定结果为准：
-        // 没授权 / 没绑上就不写模式，并把原因显示出来，不做「写了 ADB 但用不了」的静默切换
+        // 没授权 / 没绑上就不写模式，并把原因提示出来，不做「写了 ADB 但用不了」的静默切换
         if (m == RunMode.ADB) {
-            if (busy) return
-            busy = true
-            msg = "等待 Shizuku 授权…"
+            if (op.isNotBlank()) return
+            AppToast.show("等待 Shizuku 授权…")
             ShizukuShell.switchToAdb(ctx) { r ->
-                busy = false
                 if (r.ok) {
                     curMode = RunMode.ADB
                     onModeChange(RunMode.ADB)
-                    msg = "已切到「ADB 模式」：" + r.text
+                    AppToast.show("已切到「ADB 模式」：" + r.text)
                 } else {
-                    msg = ""
-                    errMsg = "未切到 ADB 模式，还是「" + curMode.label + "」：" + r.text +
-                        "。下一步：" + r.hint
+                    AppToast.show(
+                        "未切到 ADB 模式，还是「" + curMode.label + "」：" + r.text +
+                            "。下一步：" + r.hint
+                    )
                 }
             }
             return
@@ -121,7 +122,61 @@ fun HeroDetailScreen(
         curMode = m
         ModeStore.set(ctx, m)
         onModeChange(m)
-        msg = "已切到「" + m.label + "」"
+        AppToast.show("已切到「" + m.label + "」")
+    }
+
+    /** 启动失败的一句话原因：先认 state_text 里的「启动失败：…」，退到 BotHost.lastError。 */
+    fun failText(): String {
+        val fromState = Regex("启动失败\\s*[：:](.+)")
+            .find(BotHost.stateText())?.groupValues?.get(1)?.trim().orEmpty()
+        return fromState.ifBlank { BotHost.lastError.trim() }
+            .ifBlank { "python 未启动，去「日志」页看原因" }.take(40)
+    }
+
+    /** 启停收尾，只按真实状态推进：成功 / 失败都落一条 AppToast，别让按钮一直转。 */
+    fun reconcile() {
+        if (op.isBlank()) return
+        val held = System.currentTimeMillis() - opSince
+        val st = BotHost.stateText()
+        val up = stateUp(st)
+        val alive = BotHost.isRunning() || BotService.alive
+        when (op) {
+            "start" -> when {
+                up -> {
+                    op = ""
+                    AppToast.show("启动成功")
+                }
+                (st.contains("失败") && held > 1200L) || held > OP_TIMEOUT_MS -> {
+                    op = ""
+                    AppToast.show("启动失败：" + failText())
+                }
+            }
+            "stop" -> if (held > OP_TIMEOUT_MS || (held >= OP_MIN_VISIBLE_MS && !alive)) {
+                op = ""
+                // 超时了还活着 = 没停干净，如实说；否则就是停好了
+                AppToast.show(if (alive) "停止失败：bot 还在运行" else "已停止")
+            }
+            "restart" -> if (restartStarted) {
+                when {
+                    up -> {
+                        op = ""
+                        AppToast.show("已重启")
+                    }
+                    (st.contains("失败") && held > 1200L) || held > OP_TIMEOUT_MS -> {
+                        op = ""
+                        AppToast.show("重启失败：" + failText())
+                    }
+                }
+            }
+        }
+    }
+
+    // 操作进行中 600ms 一格（起 python 要几秒），空闲 2 秒一格
+    LaunchedEffect(Unit) {
+        while (true) {
+            reconcile()
+            delay(if (op.isNotBlank()) 600L else 2000L)
+        }
     }
 
     Scaffold(
@@ -146,17 +201,6 @@ fun HeroDetailScreen(
                 PanelTokens.CardSpacing
             ),
         ) {
-            if (errMsg.isNotBlank() || msg.isNotBlank()) {
-                item(key = "notice") {
-                    PanelAnimatedNotice(visible = true) {
-                        Column {
-                            if (errMsg.isNotBlank()) PanelNotice(errMsg, isError = true)
-                            if (msg.isNotBlank()) PanelNotice(msg)
-                        }
-                    }
-                }
-            }
-
             item(key = "modes") {
                 PanelGroupCard {
                     Text(
@@ -187,93 +231,60 @@ fun HeroDetailScreen(
                         modifier = Modifier.padding(bottom = PanelTokens.ButtonRowTopGap),
                         style = TextStyle(platformStyle = tight),
                     )
-                    // 按钮行起始对齐、间隔 8dp，不拉满宽度
+                    // 按钮行起始对齐、间隔 8dp，不拉满宽度。
+                    // 文案跟着操作态走：点了就换字并禁用，结果只由 AppToast 报（看真实状态，不看点击回调）。
                     PanelPillRow(fillWidth = false) {
                         PanelPrimaryButton(
-                            text = "启动",
+                            text = if (op == "start") "启动中" else "启动",
+                            enabled = op.isBlank(),
                             onClick = {
                                 if (botCount == 0) {
-                                    msg = "未启用任何 bot：去「Bot」页加一个"
-                                } else {
+                                    AppToast.show("未启用任何 bot：可去「Bot」页添加")
+                                } else if (op.isBlank()) {
                                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                                         askNotif.launch(Manifest.permission.POST_NOTIFICATIONS)
                                     }
                                     BotHost.init(ctx)
                                     BotService.startByUser(ctx)
-                                    msg = "服务正在运行，" + botCount + " 个 bot"
+                                    op = "start"
+                                    opSince = System.currentTimeMillis()
                                 }
                             },
                         )
                         PanelSecondaryButton(
-                            text = "停止",
+                            text = if (op == "stop") "正在停止" else "停止",
+                            enabled = op.isBlank(),
                             onClick = {
-                                // 同状态页：先写停顿标记再停服务，看门狗才不会拉回
-                                BotService.stopByUser(ctx)
-                                BotHost.stopAll()
-                                msg = "停了"
+                                if (op.isBlank()) {
+                                    // 同状态页：先写停顿标记再停服务，看门狗才不会拉回
+                                    BotService.stopByUser(ctx)
+                                    BotHost.stopAll()
+                                    op = "stop"
+                                    opSince = System.currentTimeMillis()
+                                }
                             },
                         )
                         PanelSecondaryButton(
-                            text = "重启",
+                            text = if (op == "restart") "正在重启" else "重启",
+                            enabled = op.isBlank(),
                             onClick = {
-                                // 重启也是手动意图：停这一下同样写标记（停的瞬间看门狗不去拉回），
-                                // 800ms 后再清标记拉服务 —— 结束时状态是「用户要它跑」
-                                BotService.stopByUser(ctx)
-                                BotHost.stopAll()
-                                scope.launch {
-                                    delay(800)
-                                    BotHost.init(ctx)
-                                    BotService.startByUser(ctx)
-                                    msg = "已重启"
+                                if (op.isBlank()) {
+                                    // 重启也是手动意图：停这一下同样写标记（停的瞬间看门狗不去拉回），
+                                    // 800ms 后再清标记拉服务 —— 结束时状态是「用户要它跑」
+                                    BotService.stopByUser(ctx)
+                                    BotHost.stopAll()
+                                    op = "restart"
+                                    opSince = System.currentTimeMillis()
+                                    restartStarted = false
+                                    scope.launch {
+                                        delay(800)
+                                        BotHost.init(ctx)
+                                        BotService.startByUser(ctx)
+                                        restartStarted = true
+                                    }
                                 }
                             },
                         )
-                    }
-                    PanelPillRow(
-                        modifier = Modifier.padding(top = PanelTokens.ButtonGap),
-                        fillWidth = false,
-                    ) {
-                        PanelTertiaryButton(
-                            text = if (busy) "自检中…" else "自检",
-                            enabled = !busy,
-                            onClick = {
-                                busy = true
-                                scope.launch {
-                                    probe = withContext(Dispatchers.Default) { BotHost.probe() }
-                                    busy = false
-                                }
-                            },
-                        )
-                        PanelTertiaryButton(
-                            text = "读日志",
-                            onClick = {
-                                scope.launch {
-                                    val t = withContext(Dispatchers.IO) { BotHost.logTail(120) }
-                                    msg = if (t.isBlank()) "当前无日志" else t.takeLast(600)
-                                }
-                            },
-                        )
-                    }
-                }
-            }
-
-            if (probe.isNotBlank()) {
-                item(key = "probe") {
-                    PanelGroupCard {
-                        Text(
-                            text = probe,
-                            fontSize = PanelTokens.InfoValueSize,
-                            fontFamily = FontFamily.Monospace,
-                            color = PanelColors.onSurfaceVariantSummary,
-                        )
-                        HorizontalDivider(
-                            modifier = Modifier.padding(vertical = PanelTokens.ButtonGap),
-                            thickness = PanelTokens.Divider,
-                            color = PanelColors.dividerLine,
-                        )
-                        PanelPillRow(fillWidth = false) {
-                            PanelTertiaryButton(text = "收起", onClick = { probe = "" })
-                        }
                     }
                 }
             }

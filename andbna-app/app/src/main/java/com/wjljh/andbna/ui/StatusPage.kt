@@ -65,8 +65,6 @@ import com.wjljh.andbna.local.RunMode
 import com.wjljh.andbna.local.ShizukuAuth
 import com.wjljh.andbna.local.ShizukuShell
 import com.wjljh.andbna.local.ShizukuState
-import com.wjljh.andbna.local.UpdateDownloadService
-import com.wjljh.andbna.local.Updater
 import com.wjljh.andbna.ui.component.AppToast
 import com.wjljh.andbna.ui.component.PanelAnimatedNotice
 import com.wjljh.andbna.ui.component.PanelConfirmDialog
@@ -175,7 +173,6 @@ private fun LocalStatusContent(
         UpdateRuntime.triggerOnce(ctx, BuildConfig.VERSION_NAME)
     }
     val pendingUpdate = UpdateRuntime.release
-    var updateDialog by remember { mutableStateOf(false) }
 
     // 用户真正选的模式：存过就用存的，没选过才回退到 initial() 的 root 探测推断
     // （不用 remember：ModeStore.get 只是一次内存里的 prefs 读，initial 的 su 探测在 RootHost 里也只跑一次）
@@ -366,10 +363,10 @@ private fun LocalStatusContent(
         }
 
         // 发现新版本：临时提示卡紧贴 hero（Notice 级 = tertiaryContainer，与错误红卡分开）。
-        // 卡上只留一行字，点它弹详情对话框（不直接开始下载）；
-        // 「忽略此版本」只在对话框里给（见下方 UpdateDialog.onIgnore），卡上不再放第二个入口。
+        // 卡上只留一行字，点它把已知的这个版本弹成共享的「发现新版本」窗（不重新联网、不直接下载）；
+        // 「稍后」只关窗，卡还在这儿，想更新再点一次。
         if (pendingUpdate != null) item(key = "update") {
-            Box(Modifier.fillMaxWidth().clickable { updateDialog = true }) {
+            Box(Modifier.fillMaxWidth().clickable { UpdateRuntime.popup(pendingUpdate) }) {
                 Note(
                     text = "有新版 " + pendingUpdate.versionName +
                         "，你现在是 " + BuildConfig.VERSION_NAME + " · 点一下看",
@@ -512,26 +509,6 @@ private fun LocalStatusContent(
 
         if (curMode == RunMode.ROOT) item(key = "root") { RootCard() }
         if (curMode == RunMode.ADB) item(key = "adb") { AdbCard() }
-    }
-
-    // 更新详情：标题「发现新版本 X（当前 Y）」+ Markdown 正文 + 更新 / 取消 / 忽略此版本
-    if (updateDialog && pendingUpdate != null) {
-        UpdateDialog(
-            current = BuildConfig.VERSION_NAME,
-            newer = pendingUpdate,
-            onUpdate = {
-                updateDialog = false
-                UpdateDownloadService.start(
-                    ctx, pendingUpdate.apkUrl, pendingUpdate.apkName, pendingUpdate.size,
-                )
-            },
-            onIgnore = {
-                Updater.ignoreVersion(ctx, pendingUpdate.versionName)
-                UpdateRuntime.clear()
-                updateDialog = false
-            },
-            onDismiss = { updateDialog = false },
-        )
     }
 
     // 「已暂停（达上限）」点卡片 → 确认后：清掉暂停状态、让看门狗重新上岗、写一行恢复日志

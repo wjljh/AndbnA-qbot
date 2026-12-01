@@ -28,6 +28,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import com.wjljh.andbna.local.LocalBot
 import com.wjljh.andbna.local.PersonaAssets
+import com.wjljh.andbna.ui.component.AppToast
 import com.wjljh.andbna.ui.component.BotFormField
 import com.wjljh.andbna.ui.component.BotFormModelSection
 import com.wjljh.andbna.ui.component.BotFormPersonaSection
@@ -76,7 +77,6 @@ fun BotAddScreen(metrics: Metrics, onBack: () -> Unit, onCreated: (String) -> Un
     var llmA by remember { mutableStateOf("") }
     var llmM by remember { mutableStateOf("") }
     var globalModel by remember { mutableStateOf("") }
-    var msg by remember { mutableStateOf("") }
 
     var personas by remember { mutableStateOf<List<String>>(emptyList()) }
 
@@ -99,16 +99,16 @@ fun BotAddScreen(metrics: Metrics, onBack: () -> Unit, onCreated: (String) -> Un
         onImported = { n ->
             personas = PersonaAssets.listAll(ctx)
             persona = PersonaAssets.CUSTOM_PREFIX + n
-            msg = "人格已导入：" + n
+            AppToast.show("人格已导入：" + n)
         },
-        onMessage = { msg = it },
+        onMessage = { AppToast.show(it) },
     )
 
     /** 创建 = 按 AppID upsert（同 AppID 等于改它）；密钥留空则沿用旧的。 */
     fun create() {
         val id = appid.trim()
         if (id.isBlank()) {
-            msg = "未填 AppID：请前往填写"
+            AppToast.show("未填 AppID：请前往填写")
             return
         }
         // 读盘 / 写盘（含密钥加密）都在 IO：点一下「创建」不再卡主线程
@@ -140,6 +140,7 @@ fun BotAddScreen(metrics: Metrics, onBack: () -> Unit, onCreated: (String) -> Un
                     BotStore.writeLlmJson(ctx)
                 }
             }
+            AppToast.show("已创建：" + id)
             onCreated(id)
             onBack()
         }
@@ -152,15 +153,6 @@ fun BotAddScreen(metrics: Metrics, onBack: () -> Unit, onCreated: (String) -> Un
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = PanelTokens.PageHorizontal, vertical = PanelTokens.PageTop),
         ) {
-            if (msg.isNotBlank()) {
-                Text(
-                    text = msg,
-                    fontSize = PanelTokens.InfoValueSize,
-                    color = PanelColors.primary,
-                    modifier = Modifier.padding(start = 4.dp, bottom = PanelTokens.CardSpacing),
-                )
-            }
-
             // ① 基本信息：AppID（可填）+ 名字 + 启用
             BotFormSection(title = "基本信息") {
                 BotFormField(
@@ -206,7 +198,7 @@ fun BotAddScreen(metrics: Metrics, onBack: () -> Unit, onCreated: (String) -> Un
                     PersonaAssets.deleteCustom(ctx, full)
                     personas = PersonaAssets.listAll(ctx)
                     if (persona == full) persona = ""
-                    msg = "已删除人格：" + full.removePrefix(PersonaAssets.CUSTOM_PREFIX)
+                    AppToast.show("已删除人格：" + full.removePrefix(PersonaAssets.CUSTOM_PREFIX))
                 },
             )
 

@@ -1,19 +1,16 @@
 package com.wjljh.andbna.ui
 
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.wjljh.andbna.BuildConfig
+import com.wjljh.andbna.local.UpdateDownloadService
 import com.wjljh.andbna.local.Updater
 import com.wjljh.andbna.ui.component.MarkdownText
 import top.yukonga.miuix.kmp.basic.Text
@@ -22,24 +19,26 @@ import top.yukonga.miuix.kmp.layout.DialogMotion
 import top.yukonga.miuix.kmp.window.WindowDialog
 
 /**
- * 更新详情对话框：标题写清「发现新版本 X（当前 Y）」，正文是 release body 的 Markdown 渲染
+ * 「发现新版本」弹窗：全 App 只有这一份，两个入口共用
+ * ── 设置 → 关于 → 「立即检查」查到新版，主页那次检查查到新版。
+ *
+ * 标题写清「发现新版本 X（当前 Y）」，正文是 release body 的 Markdown 渲染
  * （原生，见 [MarkdownText]；body 为空就退化成一行说明）。
  *
- * 三个动作：更新（进前台服务下载）/ 忽略此版本（同一版本不再提示）/ 取消。
- * 更新源地址不在这页出现：默认走仓库 docs/latest.json（失败回退 GitHub API），要换只走隐藏 prefs 键 update_api。
+ * 两个动作：[onUpdate] 走原有下载/安装流程（[UpdateDownloadService]），[onLater] 只关窗
+ * —— 关窗后状态页 hero 下面那张提示卡还在，想更新再点它。
  */
 @Composable
-fun UpdateDialog(
+fun UpdateFoundDialog(
     current: String,
     newer: Updater.Release,
     onUpdate: () -> Unit,
-    onIgnore: () -> Unit,
-    onDismiss: () -> Unit,
+    onLater: () -> Unit,
 ) {
     WindowDialog(
         show = true,
-        title = "新版 " + newer.versionName + "，你在用 " + current,
-        onDismissRequest = onDismiss,
+        title = "发现新版本 " + newer.versionName + "（当前 " + current + "）",
+        onDismissRequest = onLater,
         motion = DialogMotion.Glass,
         content = {
             Column(
@@ -57,38 +56,44 @@ fun UpdateDialog(
                     MarkdownText(markdown = body, modifier = Modifier.fillMaxWidth())
                 }
 
-                Text(
-                    text = "跳过更新",
-                    fontSize = 13.sp,
-                    color = PanelColors.onSurfaceVariantSummary,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier
-                        .align(Alignment.Start)
-                        .padding(vertical = 4.dp)
-                        // 文字按钮式的「跳过这版」：不加 ripple（只有主页 hero 卡才有按压反馈）
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            onClick = onIgnore,
-                        ),
-                )
-
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     TextButton(
-                        text = "取消",
-                        onClick = onDismiss,
+                        text = "稍后",
+                        onClick = onLater,
                         modifier = Modifier.weight(1f),
                     )
                     TextButton(
-                        text = "更新",
+                        text = "立即更新",
                         onClick = onUpdate,
                         modifier = Modifier.weight(1f),
                     )
                 }
             }
         },
+    )
+}
+
+/**
+ * 弹窗唯一宿主：挂在 App.kt 根 Box 里（与 [com.wjljh.andbna.ui.component.AppToastHost] 并列），
+ * 所以不管当前在哪个页面 / 哪个二级路由，弹的都是同一个窗。
+ *
+ * 视图只读 [UpdateRuntime.dialog]：谁查到新版本谁去写那个状态，这里不关心入口是谁。
+ */
+@Composable
+fun UpdateFoundDialogHost() {
+    val ctx = LocalContext.current
+    val newer = UpdateRuntime.dialog ?: return
+    UpdateFoundDialog(
+        current = BuildConfig.VERSION_NAME,
+        newer = newer,
+        onUpdate = {
+            // 先关窗再下载：下载走前台服务，进度在通知栏，窗留着只会挡住页面
+            UpdateRuntime.dismissDialog()
+            UpdateDownloadService.start(ctx, newer.apkUrl, newer.apkName, newer.size)
+        },
+        onLater = { UpdateRuntime.dismissDialog() },
     )
 }
