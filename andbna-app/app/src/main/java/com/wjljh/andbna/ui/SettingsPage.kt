@@ -766,6 +766,14 @@ private fun MiuixSettingsBody(
         item(key = "reply") {
             SettingsGroupTitle("回复节奏")
             SettingsMiuixGroup(topPadding = 0.dp) {
+                // 多条连发属于「怎么回」，放到回复节奏里，和回复判定/上限排在一起更好找
+                SwitchPreference(
+                    title = "允许多条连发",
+                    summary = "一次回复可拆成几条发送，由 bot 自行决定",
+                    startAction = { SettingsRowIcon(Icons.Filled.Forum) },
+                    checked = vm.multiReply,
+                    onCheckedChange = { vm.switchMultiReply(it) },
+                )
                 PanelDropdown(
                     title = "回复判定",
                     summary = "非 @ 消息是否插话",
@@ -854,13 +862,6 @@ private fun MiuixSettingsBody(
                 )
             }
             SettingsMiuixGroup {
-                SwitchPreference(
-                    title = "允许多条连发",
-                    summary = "一次回复可拆成几条发送，由 bot 自行决定",
-                    startAction = { SettingsRowIcon(Icons.Filled.Forum) },
-                    checked = vm.multiReply,
-                    onCheckedChange = { vm.switchMultiReply(it) },
-                )
                 SwitchPreference(
                     title = "非主人不称呼主人",
                     summary = "对方不是主人时，「主人」换成你配的称呼",
