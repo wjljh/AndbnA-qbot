@@ -168,9 +168,7 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
     var globalModel by remember { mutableStateOf("") }
 
     // 「自动获取」：本 bot 运行期落下的 openid（来源只有 files/localbot/<appid>/memory.json）
-    var groups by remember(appid) { mutableStateOf<List<String>>(emptyList()) }
     var owner by remember(appid) { mutableStateOf("") }
-    var idMsg by remember(appid) { mutableStateOf("") }
 
     // 群里自动接话的**按 bot 覆盖**（BotStore.group_autochat_override）：""=跟随全局 / "1"=开 / "0"=关。
     // 组合期不读 prefs，等下面 IO 回来再填；生效优先级见 bot_runner._group_autochat_state。
@@ -222,15 +220,18 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
     )
 
     /** 从运行记录采集本 bot 的 owner + 群列表（跨 Chaquopy 调用，只在 IO 线程跑）。 */
-    suspend fun collectIds() {
+    suspend fun collectIds(notify: Boolean = false) {
         val ids = parseIds(withContext(Dispatchers.IO) { BotHost.idsFor(ctx, appid) })
         owner = ids.owner
-        groups = ids.groups
-        idMsg = when {
-            ids.owner.isNotBlank() && ids.groups.isEmpty() -> "已识别到主人openid，还没记到群"
-            ids.owner.isNotBlank() -> "已识别到主人，另外记在 " + ids.groups.size + " 个群"
-            ids.groups.isEmpty() -> "未采集到主人openid：启用 bot 后私信一条消息给 bot 即可回此处采集"
-            else -> "未认出主人：让主人私聊 bot 一次再来"
+        if (notify) {
+            AppToast.show(
+                when {
+                    ids.owner.isNotBlank() && ids.groups.isEmpty() -> "已识别到主人openid，还没记到群"
+                    ids.owner.isNotBlank() -> "已识别到主人，另外记在 " + ids.groups.size + " 个群"
+                    ids.groups.isEmpty() -> "未采集到主人openid：启用 bot 后私信一条消息给 bot 即可回此处采集"
+                    else -> "未认出主人：让主人私聊 bot 一次再来"
+                }
+            )
         }
     }
 
@@ -514,16 +515,8 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                 PanelPillRow {
                     PanelSecondaryButton(
                         text = "从运行记录采集",
-                        onClick = { scope.launch { collectIds() } },
+                        onClick = { scope.launch { collectIds(notify = true) } },
                         modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-                if (idMsg.isNotBlank()) {
-                    Text(
-                        text = idMsg,
-                        fontSize = 13.sp,
-                        color = PanelColors.primary,
-                        modifier = Modifier.padding(start = 4.dp, top = 8.dp),
                     )
                 }
             }

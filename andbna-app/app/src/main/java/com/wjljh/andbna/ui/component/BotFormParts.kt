@@ -284,7 +284,7 @@ fun BotFormPersonaSection(
  * 模型区块：继承开关；关掉才显示「接口地址 / API Key / 模型」三件套 +「获取模型」。
  * 取模型走 [ModelCatalog]（GET {base}/v1/models），结果再进一个下拉里选。
  *
- * 组件自己持有「拉取中 / 失败原因 / 候选模型」三个临时态 —— 两页都不需要重复这段。
+ * 组件自己持有「拉取中 / 候选模型」两个临时态 —— 两页都不需要重复这段。
  */
 @Composable
 fun BotFormModelSection(
@@ -301,7 +301,6 @@ fun BotFormModelSection(
     val scope = rememberCoroutineScope()
     var models by remember { mutableStateOf<List<String>>(emptyList()) }
     var fetching by remember { mutableStateOf(false) }
-    var fetchErr by remember { mutableStateOf("") }
 
     BotFormSection(title = "模型") {
         BotFormSwitchRow(
@@ -341,12 +340,11 @@ fun BotFormModelSection(
                     enabled = !fetching && api.isNotBlank() && key.isNotBlank(),
                     onClick = {
                         fetching = true
-                        fetchErr = ""
                         scope.launch {
                             val out = withContext(Dispatchers.IO) { ModelCatalog.fetch(api, key) }
                             fetching = false
                             models = out.models
-                            fetchErr = out.error
+                            if (out.error.isNotBlank()) AppToast.show(out.error)
                         }
                     },
                     modifier = Modifier.fillMaxWidth(),
@@ -357,14 +355,6 @@ fun BotFormModelSection(
                     text = "填好「接口地址 + API Key」才能获取模型",
                     fontSize = 13.sp,
                     color = PanelColors.onSurfaceVariantSummary,
-                    modifier = Modifier.padding(start = 4.dp, top = 6.dp),
-                )
-            }
-            if (fetchErr.isNotBlank()) {
-                Text(
-                    text = fetchErr,
-                    fontSize = 13.sp,
-                    color = PanelTokens.ErrorColor,
                     modifier = Modifier.padding(start = 4.dp, top = 6.dp),
                 )
             }

@@ -19,7 +19,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -45,7 +44,6 @@ import androidx.compose.ui.unit.sp
 import com.wjljh.andbna.BuildConfig
 import com.wjljh.andbna.R
 import com.wjljh.andbna.local.BotHost
-import com.wjljh.andbna.local.UpdateDownloadService
 import com.wjljh.andbna.local.Updater
 import com.wjljh.andbna.ui.component.AppToast
 import kotlinx.coroutines.Dispatchers
@@ -81,28 +79,20 @@ fun AboutScreen(metrics: Metrics, onBack: () -> Unit) {
     // 发现新版本在状态页 hero 下面出一张提示卡；「立即检查」在下一行（无视 30 分钟节流）。
     var autoCheck by remember { mutableStateOf(Updater.autoEnabled(ctx)) }
 
-    // 「立即检查」：无视 30 分钟节流（Updater.checkNow 仍写 last_check_at），结论写在这一行的小字里
-    var checkNote by remember { mutableStateOf("") }
+    // 「立即检查」：无视 30 分钟节流（Updater.checkNow 仍写 last_check_at）
     var checking by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
-    // 点「立即检查」：查到新版本 → 弹共享窗（UpdateRuntime.foundNow）；已是最新 → 一条 toast；
-    // 没查成 → 那一行小字说明原因。三种结果都有反馈，不会点完没动静。
+    // 点「立即检查」：查到新版本 → 弹共享窗（UpdateRuntime.foundNow）；已是最新 / 没查成 → 一条 toast。
+    // 三种结果都有反馈，不会点完没动静。
     val onCheck: () -> Unit = {
         if (!checking) {
             checking = true
-            checkNote = ""
             scope.launch {
                 val c = Updater.checkNow(ctx, BuildConfig.VERSION_NAME)
                 when (val r = c.result) {
-                    is Updater.Result.Newer -> {
-                        UpdateRuntime.foundNow(r.release)
-                        checkNote = c.note
-                    }
-                    Updater.Result.Latest -> {
-                        checkNote = c.note
-                        AppToast.show("已是最新版本")
-                    }
-                    Updater.Result.Failed -> checkNote = "没查成：" + c.note + "，过会儿再点一次"
+                    is Updater.Result.Newer -> UpdateRuntime.foundNow(r.release)
+                    Updater.Result.Latest -> AppToast.show("已是最新版本")
+                    Updater.Result.Failed -> AppToast.show("没查成：" + c.note + "，过会儿再点一次")
                 }
                 checking = false
             }
@@ -165,7 +155,7 @@ fun AboutScreen(metrics: Metrics, onBack: () -> Unit) {
                     SuperRow(
                         icon = Icons.Filled.Refresh,
                         title = if (checking) "检查中…" else "立即检查",
-                        subtitle = checkNote.ifBlank { "不管 30 分钟节流，马上查一次" },
+                        subtitle = "不管 30 分钟节流，马上查一次",
                         // 检查中不给点击（SuperRow 没有 enabled；onClick = null 就是点不动）
                         onClick = if (checking) null else onCheck,
                     )

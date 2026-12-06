@@ -44,7 +44,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -1072,27 +1071,25 @@ private class ModelStepVm(ctx: Context) {
     var model by mutableStateOf(OnboardModelPrefs.read(ctx, "llm_model"))
     var models by mutableStateOf<List<String>>(emptyList())
     var reading by mutableStateOf(false)
-    var msg by mutableStateOf("")
 
     /** ⑤ 小结用：Key 是「配没配」的唯一判据（与设置页 llmSummary 一致） */
     val configured: Boolean get() = key.isNotBlank()
 
     fun read(scope: CoroutineScope) {
         if (api.isBlank() || key.isBlank()) {
-            msg = "先填「接口地址」和「API Key」，再读取模型"
+            AppToast.show("先填「接口地址」和「API Key」，再读取模型")
             return
         }
         reading = true
-        msg = ""
         scope.launch {
             val out = withContext(Dispatchers.IO) { ModelCatalog.fetch(api, key) }
             reading = false
             if (out.ok) {
                 models = out.models
-                msg = "读到 " + out.models.size + " 个模型，点一个填进主模型"
+                AppToast.show("读到 " + out.models.size + " 个模型，点一个填进主模型")
             } else {
                 models = emptyList()
-                msg = "没读到模型：" + out.error + "。地址和 Key 再核一遍"
+                AppToast.show("没读到模型：" + out.error + "。地址和 Key 再核一遍")
             }
         }
     }
@@ -1101,8 +1098,6 @@ private class ModelStepVm(ctx: Context) {
     fun save(ctx: Context) {
         if (api.isBlank() && key.isBlank() && model.isBlank()) return
         OnboardModelPrefs.save(ctx, api, key, model)
-        // 结果是「操作结果」，走全局提示条；页内的 msg 只留给「读模型」的即时反馈
-        msg = ""
         AppToast.show("已保存：接口地址 / API Key / 主模型")
     }
 }
@@ -1165,14 +1160,6 @@ private fun ColumnScope.ModelStep(
                 text = "跳过，稍后再配",
                 modifier = Modifier.weight(1f),
                 onClick = onSkip,
-            )
-        }
-        if (vm.msg.isNotBlank()) {
-            Text(
-                text = vm.msg,
-                fontSize = PanelTokens.OnboardListNoteSize,
-                color = PanelColors.onSurfaceVariantSummary,
-                modifier = Modifier.padding(top = PanelTokens.ButtonGap),
             )
         }
     }
