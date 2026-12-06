@@ -129,7 +129,7 @@ object PullBack {
         val d = appCtx?.let { dir(it) }
         if (d == null || !d.exists()) return
         val stamp = SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault()).format(Date())
-        runCatching { File(d, LOGFILE).appendText(stamp + " " + PREFIX + msg + "\n") }
+        LogRotate.appendLine(File(d, LOGFILE), stamp + " " + PREFIX + msg)
     }
 
     fun isUserStopped(ctx: Context): Boolean =
@@ -293,6 +293,11 @@ object PullBack {
     private fun tick(ctx: Context) = synchronized(gate) { tickLocked(ctx) }
 
     private fun tickLocked(ctx: Context) {
+        // 顺手检查 autopull*.log 上限（单次 stat，2MB×2 封顶）
+        dir(ctx)?.let { d ->
+            LogRotate.rotateIfNeeded(File(d, LOGFILE))
+            LogRotate.copyTruncateIfNeeded(File(d, RUNLOG))
+        }
         val mode = ModeStore.get(ctx) ?: ModeStore.initial(ctx)
 
         // 离开 ADB 模式：显式把 Shizuku 的 UserService 解绑掉。
@@ -466,6 +471,8 @@ object PullBack {
      * 启动后 3 秒内用 kill -0 确认它真活着，不行返回 false（调用方记日志并重试一次）。
      */
     private fun spawnOnce(ctx: Context, mode: RunMode, d: File, script: File): Boolean {
+        LogRotate.rotateIfNeeded(File(d, LOGFILE))
+        LogRotate.rotateIfNeeded(File(d, RUNLOG))
         val D = "\$"
         // 起新脚本前按 pid 文件收掉残留的旧进程（不用 pkill -f：模式串会命中包装它的 sh -c）
         val cmd = "cd " + d.absolutePath + " && rm -f " + OFF + "; P=" + D + "(cat " +
@@ -677,6 +684,8 @@ ACT=@ACT@
 DIR=@DIR@
 CH=@CH@
 LOG=§DIR/autopull.log
+RUNLOG=§DIR/autopull.run.log
+LOG_MAX=2097152
 STATE=§DIR/autopull.state
 OFF=§DIR/autopull.off
 PAUSE=§DIR/autopull.pause
@@ -700,7 +709,27 @@ chmod 0666 "§LOG" 2>/dev/null
 date +%s > "§HB"
 chmod 0666 "§HB" 2>/dev/null
 
+rotate_log() {
+  [ -f "§1" ] || return
+  SZ=§(wc -c < "§1" 2>/dev/null)
+  if [ -n "§SZ" ] && [ "§SZ" -ge "§LOG_MAX" ] 2>/dev/null; then
+    mv -f "§1" "§1.1" 2>/dev/null || : > "§1"
+    chmod 0666 "§1.1" 2>/dev/null
+  fi
+}
+
+cap_runlog() {
+  [ -f "§RUNLOG" ] || return
+  SZ=§(wc -c < "§RUNLOG" 2>/dev/null)
+  if [ -n "§SZ" ] && [ "§SZ" -ge "§LOG_MAX" ] 2>/dev/null; then
+    cp -f "§RUNLOG" "§RUNLOG.1" 2>/dev/null
+    : > "§RUNLOG" 2>/dev/null
+    chmod 0666 "§RUNLOG" "§RUNLOG.1" 2>/dev/null
+  fi
+}
+
 al() {
+  rotate_log "§LOG"
   echo "§(date '+%m-%d %H:%M:%S') 自动拉回：§1" >> "§LOG"
   /system/bin/log -t AndbnA "自动拉回：§1" >/dev/null 2>&1
   chmod 0666 "§LOG" 2>/dev/null
@@ -804,6 +833,7 @@ while :; do
       fi
     fi
   fi
+  cap_runlog
   date +%s > "§HB"
   sleep "§PERIOD"
 done

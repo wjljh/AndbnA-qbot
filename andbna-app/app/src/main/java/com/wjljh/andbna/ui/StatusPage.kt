@@ -51,7 +51,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.lifecycle.compose.LifecycleResumeEffect
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.wjljh.andbna.BuildConfig
 import com.wjljh.andbna.local.AdbHost
 import com.wjljh.andbna.local.BotHost
@@ -162,6 +164,7 @@ private fun LocalStatusContent(
     onOpenMemory: (() -> Unit)?,
 ) {
     val ctx = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
 
     // 自动检查更新：一个进程最多查一次（真正的节流在 Updater.autoCheck 里：最短 30 分钟），
@@ -171,9 +174,8 @@ private fun LocalStatusContent(
     }
     val pendingUpdate = UpdateRuntime.release
 
-    // 用户真正选的模式：存过就用存的，没选过才回退到 initial() 的 root 探测推断
-    // （不用 remember：ModeStore.get 只是一次内存里的 prefs 读，initial 的 su 探测在 RootHost 里也只跑一次）
-    val curMode = mode ?: ModeStore.get(ctx) ?: ModeStore.initial(ctx)
+    // 用户真正选的模式：首帧走非阻塞 initialFast，避免在主线程触发 root 探测
+    val curMode = mode ?: ModeStore.get(ctx) ?: ModeStore.initialFast(ctx)
 
     // 开屏先用上次缓存的状态，避免等 Python 起来才显示「运行中」
     var status by remember {
@@ -192,8 +194,8 @@ private fun LocalStatusContent(
     var runSince by remember { mutableLongStateOf(0L) }
     // 服务启动时间（落盘）：来自 BotService.onCreate，跨 Compose 重组/切页/进程重启都不丢
     var svcSince by remember { mutableLongStateOf(0L) }
-    // 每轮轮询都变的自增 tick：给「运行时长」这类依赖墙钟的文案制造重组（值不变时 Compose 不会重组）
-    var tick by remember { mutableLongStateOf(0L) }
+    // 仅在可见且运行中时按分钟粒度更新运行时长（收敛顶层每秒重组；未运行时不刷 tick）
+    var uptimeMin by remember { mutableLongStateOf(-1L) }
     // 启停的「即时操作态」："" / "starting" / "stopping"。按钮文案只看它，
     // 但收尾一律看真实状态（见 reconcileStartStop）：点完不等点击回调里的局部变量。
     var op by remember { mutableStateOf("") }
@@ -238,12 +240,6 @@ private fun LocalStatusContent(
     // 设置页那个开关读的是同一个键（PullBack.autoEnabled / auto_pull），两处不各存一份内存状态。
     var pull by remember { mutableStateOf(PullBack.Status("")) }
     var resumeAsk by remember { mutableStateOf(false) }
-    // 每次回到前台（ON_RESUME）都让下面的轮询立刻重读一次，别等下一个 3 秒
-    var resumeTick by remember { mutableIntStateOf(0) }
-    LifecycleResumeEffect(Unit) {
-        resumeTick++
-        onPauseOrDispose { }
-    }
     val askNotif = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -267,45 +263,74 @@ private fun LocalStatusContent(
         }
     }
 
-    // 只有本页在显示时才轮询状态；顺带刷新启用 bot 数。
+    // 只有本页可见且前台 STARTED 时才轮询状态；切后台立刻挂起取消，回前台立即刷新一次不堆积。
     // key 里必须带 curMode：只 key visible 的话协程捕获的是旧模式，切完模式「自动拉回」那行文案不会跟着变
-    LaunchedEffect(visible, curMode, resumeTick) {
+    LaunchedEffect(visible, curMode, lifecycleOwner) {
         if (!visible) return@LaunchedEffect
-        while (true) {
-            status = BotHost.stateText().also {
-                if (it.isNotBlank()) Prefs.put(ctx, "last_state", it)
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                val (nextStatus, nextBotCount, nextPull, nextSvcSince, nextPyRunning) = withContext(Dispatchers.IO) {
+                    val st = BotHost.stateText()
+                    if (st.isNotBlank() && st != status) Prefs.put(ctx, "last_state", st)
+                    val bots = BotStore.load(ctx).count { it.enabled }
+                    val pl = PullBack.status(ctx, curMode)
+                    val since = Prefs.get(ctx, "svc_started_at").toLongOrNull() ?: 0L
+                    val pyRun = BotHost.isRunning()
+                    StatusPollResult(st, bots, pl, since, pyRun)
+                }
+                status = nextStatus
+                botCount = nextBotCount
+                pull = nextPull
+                svcSince = nextSvcSince
+                // 成本快照：3 轮取一次（轮询一格 3 秒），用计数取模，不新起循环
+                costTick++
+                if (costTick % 3 == 1) cost = withContext(Dispatchers.IO) { loadCost(ctx) }
+                // 真实状态每轮采一次：按钮文案与那条提示都只认它（切页回来 / 看门狗拉起都靠这条）
+                val up = stateUp(nextStatus)
+                pyRunning = nextPyRunning
+                svcAlive = BotService.alive
+                if (up && runSince == 0L) runSince = System.currentTimeMillis()
+                if (!up && runSince != 0L && !pyRunning) runSince = 0L
+                // 收敛顶层 tick：只有可见且运行中才计算并更新分钟级运行时长，未运行不触发顶层重组
+                if (up) {
+                    val procBase = System.currentTimeMillis() -
+                        (android.os.SystemClock.elapsedRealtime() - android.os.Process.getStartElapsedRealtime())
+                    val sinceBase = when {
+                        nextSvcSince > 0L -> nextSvcSince
+                        procBase > 0L -> procBase
+                        runSince > 0L -> runSince
+                        else -> 0L
+                    }
+                    val nextMin = if (sinceBase > 0L) {
+                        ((System.currentTimeMillis() - sinceBase) / 60000L).coerceAtLeast(0L)
+                    } else {
+                        -1L
+                    }
+                    if (uptimeMin != nextMin) uptimeMin = nextMin
+                } else if (uptimeMin != -1L) {
+                    uptimeMin = -1L
+                }
+                reconcileStartStop(up, pyRunning || svcAlive)
+                // 过渡态 0.8s，运行中 3s，空闲未运行 5s（不再每秒空转）
+                delay(if (op.isNotEmpty() || (!up && pyRunning)) 800L else if (up) 3000L else 5000L)
             }
-            botCount = withContext(Dispatchers.IO) { BotStore.load(ctx).count { it.enabled } }
-            pull = withContext(Dispatchers.IO) { PullBack.status(ctx, curMode) }
-            svcSince = withContext(Dispatchers.IO) { Prefs.get(ctx, "svc_started_at").toLongOrNull() ?: 0L }
-            tick = System.currentTimeMillis()
-            // 成本快照：3 轮取一次（轮询一格 3 秒），用计数取模，不新起循环
-            costTick++
-            if (costTick % 3 == 1) cost = withContext(Dispatchers.IO) { loadCost(ctx) }
-            // 真实状态每轮采一次：按钮文案与那条提示都只认它（切页回来 / 看门狗拉起都靠这条）
-            val up = stateUp(status)
-            pyRunning = BotHost.isRunning()
-            svcAlive = BotService.alive
-            if (up && runSince == 0L) runSince = System.currentTimeMillis()
-            if (!up && runSince != 0L && !pyRunning) runSince = 0L
-            reconcileStartStop(up, pyRunning || svcAlive)
-            // 启动阶段更快：还没跑起来时 1 秒一次（操作态 0.8 秒），跑起来后 3 秒一次，省电
-            delay(if (up) 3000L else if (pyRunning || op.isNotEmpty()) 800L else 1000L)
         }
     }
 
-    // 记忆条数：要过 Python 才读得到，频率降到 15 秒一次；拿不到就显示「—」
-    LaunchedEffect(visible) {
+    // 记忆条数：要过 Python 才读得到，频率降到 15 秒一次且仅前台 STARTED 时运行；拿不到就显示「—」
+    LaunchedEffect(visible, lifecycleOwner) {
         if (!visible) return@LaunchedEffect
-        while (true) {
-            memCount = withContext(Dispatchers.IO) {
-                runCatching {
-                    BotStore.load(ctx).filter { it.enabled }.sumOf { b ->
-                        JSONArray(BotHost.memoryList(ctx, b.appid)).length()
-                    }
-                }.getOrDefault(-1)
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                memCount = withContext(Dispatchers.IO) {
+                    runCatching {
+                        BotStore.load(ctx).filter { it.enabled }.sumOf { b ->
+                            JSONArray(BotHost.memoryList(ctx, b.appid)).length()
+                        }
+                    }.getOrDefault(-1)
+                }
+                delay(15000)
             }
-            delay(15000)
         }
     }
 
@@ -324,18 +349,13 @@ private fun LocalStatusContent(
         starting -> "启动中"
         else -> "未运行"
     }
-    // 兜底来源：本进程启动时长（SystemClock.elapsedRealtime - Process.getStartElapsedRealtime）
-    // 服务与应用同进程，二者同起点；这样即使 prefs 读不到也会随轮询正常走字
-    val procSince = System.currentTimeMillis() -
-        (android.os.SystemClock.elapsedRealtime() - android.os.Process.getStartElapsedRealtime())
-    val heroSubtitle = tick.let { _ -> when {
+    val heroSubtitle = when {
+        running && uptimeMin >= 0L -> "已运行 " + uptimeTextFromMin(uptimeMin)
         running && svcSince > 0L -> "已运行 " + uptimeText(svcSince)
-        running && procSince > 0L -> "已运行 " + uptimeText(procSince)
         running && runSince > 0L -> "已运行 " + uptimeText(runSince)
         starting -> "在起 Python 和 " + botCount + " 个 bot…"
         running -> "已运行"
         else -> status.ifBlank { "点这里开始" }
-        }
     }
     // 胶囊只看 bot 是否真的在线：已上线 / 连接中才写模式名，否则一律「未启动」。
     // 「已拉起前台服务」这类中间态由下面的提示条表达，不塞进胶囊。
@@ -808,7 +828,7 @@ private fun RootCard() {
     LaunchedEffect(Unit) {
         busy = true
         val res = withContext(Dispatchers.IO) {
-            Pair(RootHost.available(), RootHost.isWhitelisted(ctx.packageName))
+            Pair(RootHost.hasRoot(), RootHost.isWhitelisted(ctx.packageName))
         }
         rootOk = res.first
         wlOk = res.second
@@ -990,13 +1010,22 @@ private fun AdbCard() {
     }
 }
 
-/** hero 副标题用的运行时长文案：<1 分钟 / N 分钟 / N 小时 M 分 / N 天 M 小时 */
-private fun uptimeText(sinceMs: Long): String {
-    val min = ((System.currentTimeMillis() - sinceMs) / 60000L).coerceAtLeast(0L)
-    return when {
-        min < 1L -> "不到 1 分钟"
-        min < 60L -> min.toString() + " 分钟"
-        min < 1440L -> (min / 60L).toString() + " 小时"
-        else -> (min / 1440L).toString() + " 天"
-    }
+private data class StatusPollResult(
+    val status: String,
+    val botCount: Int,
+    val pull: PullBack.Status,
+    val svcSince: Long,
+    val pyRunning: Boolean,
+)
+
+/** hero 副标题用的运行时长文案：<1 分钟 / N 分钟 / N 小时 / N 天 */
+private fun uptimeTextFromMin(min: Long): String = when {
+    min < 1L -> "不到 1 分钟"
+    min < 60L -> min.toString() + " 分钟"
+    min < 1440L -> (min / 60L).toString() + " 小时"
+    else -> (min / 1440L).toString() + " 天"
 }
+
+/** hero 副标题用的运行时长文案：<1 分钟 / N 分钟 / N 小时 M 分 / N 天 M 小时 */
+private fun uptimeText(sinceMs: Long): String =
+    uptimeTextFromMin(((System.currentTimeMillis() - sinceMs) / 60000L).coerceAtLeast(0L))

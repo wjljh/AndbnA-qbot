@@ -20,6 +20,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.wjljh.andbna.local.BotHost
 import com.wjljh.andbna.local.BotService
 import com.wjljh.andbna.local.BotStore
@@ -73,9 +76,16 @@ fun HeroDetailScreen(
     onModeChange: (RunMode) -> Unit = {},
 ) {
     val ctx = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
-    // 用户真正选的模式（存过就用存的），与状态页同一个表达式
-    var curMode by remember { mutableStateOf(ModeStore.get(ctx) ?: ModeStore.initial(ctx)) }
+    // 用户真正选的模式：首帧走非阻塞初值，未落盘时异步探测 root 再刷新
+    var curMode by remember { mutableStateOf(ModeStore.get(ctx) ?: ModeStore.initialFast(ctx)) }
+    LaunchedEffect(Unit) {
+        if (ModeStore.get(ctx) == null) {
+            val resolved = ModeStore.resolveInitial(ctx)
+            if (ModeStore.get(ctx) == null) curMode = resolved
+        }
+    }
     // 即时操作态："" / "start" / "stop" / "restart"。按钮文案只看它，收尾只看真实状态。
     var op by remember { mutableStateOf("") }
     var opSince by remember { mutableLongStateOf(0L) }
@@ -96,9 +106,26 @@ fun HeroDetailScreen(
     }
 
     fun pick(m: RunMode) {
-        if (m.key == "root" && !RootHost.hasRoot()) {
-            AppToast.show("未检测到 root 权限：若有，可去 KernelSU 或 Magisk 授权后重启 App")
-            return
+        if (m.key == "root") {
+            val known = RootHost.known()
+            if (known == false) {
+                AppToast.show("未检测到 root 权限：若有，可去 KernelSU 或 Magisk 授权后重启 App")
+                return
+            }
+            if (known == null) {
+                scope.launch {
+                    val ok = withContext(Dispatchers.IO) { RootHost.hasRoot() }
+                    if (ok) {
+                        curMode = m
+                        ModeStore.set(ctx, m)
+                        onModeChange(m)
+                        AppToast.show("已切到「" + m.label + "」")
+                    } else {
+                        AppToast.show("未检测到 root 权限：若有，可去 KernelSU 或 Magisk 授权后重启 App")
+                    }
+                }
+                return
+            }
         }
         // ADB 模式是一次完整流程（授权 → 绑定），成不成以绑定结果为准：
         // 没授权 / 没绑上就不写模式，并把原因提示出来，不做「写了 ADB 但用不了」的静默切换
@@ -171,11 +198,14 @@ fun HeroDetailScreen(
         }
     }
 
-    // 操作进行中 600ms 一格（起 python 要几秒），空闲 2 秒一格
-    LaunchedEffect(Unit) {
-        while (true) {
-            reconcile()
-            delay(if (op.isNotBlank()) 600L else 2000L)
+    // 仅操作进行中且前台 STARTED 时轮询对账（空闲/后台均不跑）
+    LaunchedEffect(op, lifecycleOwner) {
+        if (op.isBlank()) return@LaunchedEffect
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (op.isNotBlank()) {
+                reconcile()
+                delay(600L)
+            }
         }
     }
 

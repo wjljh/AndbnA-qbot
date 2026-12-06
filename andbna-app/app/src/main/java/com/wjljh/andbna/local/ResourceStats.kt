@@ -46,11 +46,20 @@ object ResourceStats {
     private const val TAG = "AndbnA"
     private const val PREFIX = "资源占用："
 
-    /** 两次采样的间隔：至少 1s（整机 CPU 用两次计数器差值算，间隔太短会抖）。 */
-    private const val WINDOW_MS = 1000L
-
     /** Android 的 USER_HZ 固定 100。 */
     private const val CLK_TCK = 100L
+
+    /** 跨次采样保存上一次 /proc/stat 计数：每次仅读一次（不再在 su 内 sleep 1），差值即区间平均 CPU%。 */
+    @Volatile
+    private var prevPrivCpu: Pair<Long, Long>? = null
+    @Volatile
+    private var prevDirectCpu: Pair<Long, Long>? = null
+    @Volatile
+    private var prevAppSample: Pair<Long, Long>? = null
+
+    /** 直读 /proc/stat 被 SELinux 拦截后记住，避免每次轮询都刷 avc denied。 */
+    @Volatile
+    private var directStatBlocked: Boolean = false
 
     /**
      * 代理进程特征串（ERE）。写成 qbot[:]shell / watchdo[g] 是为了让特权 shell 那条命令
@@ -62,23 +71,47 @@ object ResourceStats {
         val mem = runCatching { readMem(ctx) }.getOrNull()
         val pss = runCatching { readBotPss(ctx) }.getOrNull()
 
-        var cpuPct = runCatching { readMachineCpuDirect() }.getOrNull()
+        var cpuPct: Int? = null
         var cpuIsApp = false
         // 整机 CPU 是从哪条通道读到的：null=直读，su / Shizuku=特权通道（只用于日志）
         var cpuVia: String? = null
-        var proxyMb = runCatching { scanOwn() }.getOrNull()
+        var gotDirectStat = false
+        if (!directStatBlocked) {
+            val curDirect = runCatching {
+                statCounters(readLines("/proc/stat")?.firstOrNull { it.startsWith("cpu ") })
+            }.getOrNull()
+            if (curDirect != null) {
+                gotDirectStat = true
+                val prev = prevDirectCpu
+                prevDirectCpu = curDirect
+                if (prev != null) cpuPct = cpuBetween(prev, curDirect)
+            } else {
+                directStatBlocked = true
+            }
+        }
 
-        // 直读 /proc/stat 被拦、或者自己扫不到代理进程 → 走一次特权通道，两种数据一次取回
-        if (cpuPct == null || proxyMb == null) {
-            val priv = runCatching { privileged(cpuPct == null) }.getOrNull()
-            if (cpuPct == null) {
-                cpuPct = priv?.cpuPct
-                if (cpuPct != null) cpuVia = if (priv?.viaSu == true) "su" else "Shizuku"
+        // 直读 /proc/stat 可用时才先试本 uid 扫描代理（尽量省掉特权 shell）；
+        // 否则本身就要走一次特权 shell，把代理与 /proc/stat 合并进同一次执行即可。
+        var proxyMb = if (gotDirectStat) runCatching { scanOwn() }.getOrNull() else null
+
+        if (!gotDirectStat || proxyMb == null) {
+            val priv = runCatching { privileged(!gotDirectStat) }.getOrNull()
+            if (!gotDirectStat && priv != null) {
+                cpuPct = priv.cpuPct
+                if (cpuPct != null) cpuVia = if (priv.viaSu) "su" else "Shizuku"
+                if (priv.hadCpuStat) {
+                    // 已拿到 /proc/stat 计数（首次尚无上一次基线时 cpuPct 暂为 null），不误判成被系统拦
+                    gotDirectStat = true
+                }
             }
             if (proxyMb == null) proxyMb = priv?.proxyMb
         }
 
-        if (cpuPct == null) {
+        if (proxyMb == null) {
+            proxyMb = runCatching { scanOwn() }.getOrNull()
+        }
+
+        if (!gotDirectStat && cpuPct == null) {
             cpuPct = runCatching { readAppCpu() }.getOrNull()
             cpuIsApp = cpuPct != null
             if (cpuIsApp) {
@@ -147,16 +180,6 @@ object ResourceStats {
         return total to idle
     }
 
-    /** 整机 CPU：直读 /proc/stat 两次；被 SELinux 拦掉就返回 null（不睡那 320ms）。 */
-    private fun readMachineCpuDirect(): Int? {
-        val first = statCounters(readLines("/proc/stat")?.firstOrNull { it.startsWith("cpu ") })
-            ?: return null
-        Thread.sleep(WINDOW_MS)
-        val second = statCounters(readLines("/proc/stat")?.firstOrNull { it.startsWith("cpu ") })
-            ?: return null
-        return cpuBetween(first, second)
-    }
-
     private fun cpuBetween(a: Pair<Long, Long>, b: Pair<Long, Long>): Int? {
         val dTotal = b.first - a.first
         if (dTotal <= 0L) return null
@@ -164,16 +187,17 @@ object ResourceStats {
         return ((dTotal - dIdle) * 100.0 / dTotal).toInt().coerceIn(0, 100)
     }
 
-    /** 退路：本进程 utime+stime / 墙钟 / 核数（换算成占整机的百分比，和整机口径可比）。 */
+    /** 退路：本进程 utime+stime 跨次差值 / 墙钟 / 核数（单次读取，不 sleep）。 */
     private fun readAppCpu(): Int? {
-        val t0 = SystemClock.elapsedRealtime()
-        val a = selfTicks() ?: return null
-        Thread.sleep(WINDOW_MS)
-        val b = selfTicks() ?: return null
-        val dt = (SystemClock.elapsedRealtime() - t0).coerceAtLeast(1L)
-        if (b < a) return null
+        val now = SystemClock.elapsedRealtime()
+        val cur = selfTicks() ?: return null
+        val prev = prevAppSample
+        prevAppSample = now to cur
+        if (prev == null) return null
+        val dt = (now - prev.first).coerceAtLeast(1L)
+        if (cur < prev.second) return null
         val cores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
-        val pct = (b - a) * 1000.0 / (dt * CLK_TCK * cores) * 100.0
+        val pct = (cur - prev.second) * 1000.0 / (dt * CLK_TCK * cores) * 100.0
         return pct.toInt().coerceIn(0, 100)
     }
 
@@ -213,16 +237,22 @@ object ResourceStats {
 
     // ── 代理占用（:shell + 守护脚本 的 RSS 合计）───────────────────────
 
-    /** 特权通道一次取回的两样东西（各自可能为 null）。 */
-    private class Priv(val cpuPct: Int?, val proxyMb: Int?, val viaSu: Boolean)
+    /** 特权通道一次取回的结果（各自可能为 null）。 */
+    private class Priv(
+        val cpuPct: Int?,
+        val proxyMb: Int?,
+        val viaSu: Boolean,
+        val hadCpuStat: Boolean,
+    )
 
     /**
-     * 一次特权 shell（root 的 su / ADB 的 Shizuku）同时做两件事：
-     * 扫代理进程的 VmRSS、需要时再采样 /proc/stat（sleep 放在 shell 里，省一次 fork）。
+     * 一次特权 shell（root 的 su / ADB 的 Shizuku）同时取回代理 RSS 与单次 /proc/stat：
+     * 用缓存的 [RootHost.hasRoot]（不再每次额外 su 跑 id），且脚本内不 sleep 1，
+     * CPU% 由本次与上次采样计数差值计算。
      */
     private fun privileged(needCpu: Boolean): Priv? {
         val script = privScript(needCpu)
-        val useSu = RootHost.available()
+        val useSu = RootHost.hasRoot()
         val out: String? = when {
             useSu -> RootHost.sh(script, timeoutMs = 8000).let { if (it.ok) it.out else null }
             ShizukuShell.bound -> ShizukuShell.exec(script)
@@ -233,12 +263,12 @@ object ResourceStats {
             return null
         }
 
-        val stats = out.lineSequence().filter { it.startsWith("CPUSTAT ") }.toList()
-        val cpuPct = if (stats.size >= 2) {
-            cpuBetween(
-                statCounters(stats[0].removePrefix("CPUSTAT ")) ?: (0L to 0L),
-                statCounters(stats[1].removePrefix("CPUSTAT ")) ?: (0L to 0L),
-            )
+        val statLine = out.lineSequence().firstOrNull { it.startsWith("CPUSTAT ") }
+        val curCounters = statLine?.let { statCounters(it.removePrefix("CPUSTAT ")) }
+        val cpuPct = if (curCounters != null) {
+            val prev = prevPrivCpu
+            prevPrivCpu = curCounters
+            if (prev != null) cpuBetween(prev, curCounters) else null
         } else {
             null
         }
@@ -249,12 +279,11 @@ object ResourceStats {
         if (proxyMb == null) {
             Log.w(TAG, PREFIX + "代理占用读不到（特权扫描输出异常：" + out.take(80) + "）")
         }
-        return Priv(cpuPct, proxyMb, useSu)
+        return Priv(cpuPct, proxyMb, useSu, curCounters != null)
     }
 
     /**
-     * 特权 shell 的脚本：先扫代理进程（grep -l 找 cmdline 命中的 /proc/<pid>/cmdline，
-     * 再把每个 pid 的 VmRSS 加起来），需要时再打两行 CPUSTAT。
+     * 特权 shell 的脚本：扫代理进程 VmRSS，需要时打一行 /proc/stat（单次采样、无 sleep 1）。
      */
     private fun privScript(needCpu: Boolean): String {
         val dollar = "$"
@@ -271,9 +300,6 @@ object ResourceStats {
             append("done\n")
             append("echo \"PROXY N=").append(dollar).append("N S=").append(dollar).append("S\"\n")
             if (needCpu) {
-                append("head -1 /proc/stat | sed 's/^/CPUSTAT /'\n")
-                // 两次采样至少隔 1 秒，差值才算得准
-                append("sleep 1\n")
                 append("head -1 /proc/stat | sed 's/^/CPUSTAT /'\n")
             }
         }

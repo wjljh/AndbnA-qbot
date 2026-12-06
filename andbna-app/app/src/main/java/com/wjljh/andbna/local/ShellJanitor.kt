@@ -130,11 +130,11 @@ object ShellJanitor {
         """.trimIndent()
     }
 
-    /** 落到和看门狗同一份日志里：adb pull 得到，UI 的日志页也是同一个目录 */
+    /** 落到和看门狗同一份日志里：adb pull 得到，UI 的日志页也是同一个目录（2MB×2 封顶轮转） */
     private fun fileLog(ctx: Context, line: String) {
         val d = ctx.getExternalFilesDir(null)?.let { File(it, LOGDIR) } ?: return
         if (!d.exists() && !d.mkdirs()) return
         val stamp = SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault()).format(Date())
-        runCatching { File(d, LOGFILE).appendText(stamp + " " + line + "\n") }
+        LogRotate.appendLine(File(d, LOGFILE), stamp + " " + line)
     }
 }

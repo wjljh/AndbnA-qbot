@@ -120,8 +120,8 @@ fun SettingsPage(
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val vm = remember { SettingsVm(ctx, scope) }
-    // 不传就退回 ModeStore 的落盘值（老调用点行为不变）
-    val curMode = mode ?: ModeStore.get(ctx) ?: ModeStore.initial(ctx)
+    // 不传就退回 ModeStore 的非阻塞落盘值（避免主线程探 root）
+    val curMode = mode ?: ModeStore.get(ctx) ?: ModeStore.initialFast(ctx)
     // onReselectMode 仍由 App 传进来（模式选择页 Route.ModePick 的入口已挪到「状态」页，见 StatusPage），
     // 这里留着不动 App 的调用点。
     // 「回复延迟 → 自定义…」：就地弹一格两行秒数的小面板（与「消息存档」同一个 WindowDialog 宿主）

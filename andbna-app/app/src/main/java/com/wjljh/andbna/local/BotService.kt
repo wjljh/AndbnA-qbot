@@ -28,10 +28,12 @@ import com.wjljh.andbna.local.BotStore.llmSummaryModel
 import com.wjljh.andbna.local.BotStore.llmVisionModel
 import com.wjljh.andbna.local.BotStore.replyJudge
 import java.io.File
+import java.util.concurrent.Executors
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -364,10 +366,22 @@ class BotService : Service() {
  */
 object BotHost {
 
+    @Volatile
     private var module: PyObject? = null
+    @Volatile
     private var ctx: Context? = null
+    @Volatile
     var lastError: String = ""
         private set
+
+    private val ensureLock = Any()
+
+    /** 单线程串行后台日志派发器：不挡主线程、保序，配合 ensure() 双检锁避免重复初始化 Python。 */
+    private val logScope = CoroutineScope(
+        SupervisorJob() + Executors.newSingleThreadExecutor { r ->
+            Thread(r, "bot-log").apply { isDaemon = true }
+        }.asCoroutineDispatcher()
+    )
 
     val pythonReady: Boolean get() = Python.isStarted()
 
@@ -376,24 +390,27 @@ object BotHost {
     }
 
     private fun ensure(): PyObject? {
+        module?.let { return it }
         val c = ctx ?: return null
-        if (!Python.isStarted()) {
-            try {
-                Python.start(AndroidPlatform(c))
-            } catch (e: Throwable) {
-                lastError = "Python 启动失败：${e.message}"
-                return null
+        return synchronized(ensureLock) {
+            module?.let { return it }
+            if (!Python.isStarted()) {
+                try {
+                    Python.start(AndroidPlatform(c))
+                } catch (e: Throwable) {
+                    lastError = "Python 启动失败：${e.message}"
+                    return null
+                }
             }
-        }
-        if (module == null) {
-            module = try {
+            val loaded = try {
                 Python.getInstance().getModule("bot_runner")
             } catch (e: Throwable) {
                 lastError = "加载 bot_runner 失败：${e.message}"
                 null
             }
+            module = loaded
+            loaded
         }
-        return module
     }
 
     fun dataDir(context: Context): File {
@@ -432,11 +449,13 @@ object BotHost {
         }
     }
 
-    /** 往「日志」页写一行（Python 侧的 log()）：Kotlin 这一侧的保存/重启动作也要留痕。 */
+    /** 往「日志」页写一行（Python 侧的 log()）：统一派发到后台串行协程，绝不在主线程拉起 Python。 */
     fun logNote(msg: String) {
-        try {
-            ensure()?.callAttr("log", msg)
-        } catch (_: Throwable) {
+        logScope.launch {
+            try {
+                ensure()?.callAttr("log", msg)
+            } catch (_: Throwable) {
+            }
         }
     }
 
@@ -451,6 +470,7 @@ object BotHost {
      * 也不再回读 [lastError] 判断成败（那是进程内共享字段，界面线程也会写）。
      */
     fun startAllResult(context: Context): Pair<Boolean, String> {
+        if (ctx == null) ctx = context.applicationContext
         val m = ensure() ?: return false to lastError.ifBlank { "Python 未就绪" }
         if (!pushRuntimeConfig(context)) return false to lastError.ifBlank { "Python 未就绪" }
         return try {

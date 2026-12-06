@@ -54,7 +54,6 @@ import com.wjljh.andbna.ui.util.PredictiveBackGate
 import com.wjljh.andbna.ui.design.Size as DesignSize
 import android.os.Build
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.IconButton
@@ -171,8 +170,18 @@ fun PanelApp() {
 @Composable
 private fun PanelAppContent(anchors: ToastAnchors) {
     val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
     val metrics = rememberMetrics()
-    var mode by remember { mutableStateOf(ModeStore.initial(ctx)) }
+    // 首帧先用非阻塞默认值，未落盘时切 IO 异步探测 root 再刷新，绝不阻塞冷启动主线程
+    var mode by remember { mutableStateOf(ModeStore.initialFast(ctx)) }
+    LaunchedEffect(Unit) {
+        if (ModeStore.get(ctx) == null) {
+            val resolved = ModeStore.resolveInitial(ctx)
+            if (ModeStore.get(ctx) == null && resolved != mode) {
+                mode = resolved
+            }
+        }
+    }
 
     // 引导门控（分流在 OnboardStore 的落盘标记上）：
     //  · 首次安装（onboarded 还是 false）→ 仍走原 6 步引导；
@@ -193,7 +202,13 @@ private fun PanelAppContent(anchors: ToastAnchors) {
                 OnboardStore.markDone(ctx)
                 onboarding = false
                 // 引导里可能改过保活方式，回主页时重读一次，并立刻按新模式换一次通道
-                mode = ModeStore.initial(ctx)
+                mode = ModeStore.initialFast(ctx)
+                if (ModeStore.get(ctx) == null) {
+                    scope.launch {
+                        val resolved = ModeStore.resolveInitial(ctx)
+                        if (ModeStore.get(ctx) == null) mode = resolved
+                    }
+                }
                 PullBack.poke(ctx)
             })
         }
@@ -245,10 +260,12 @@ private fun PanelAppContent(anchors: ToastAnchors) {
             onBack = { pop() },
         ) {
             // 主页面自己不接受右滑关闭（根页），二级页统一 LeftToRight 手势返回
+            val isMainTop = routeKey == Route.Main
             entry<Route.Main>(swipeDismiss = NavSwipeDirection.None) {
                 MainTabs(
                     metrics = metrics,
                     mode = mode,
+                    isMainTop = isMainTop,
                     pagerState = pagerState,
                     anchors = anchors,
                     onOpenDetail = { push(Route.HeroDetail) },
@@ -412,6 +429,7 @@ private fun SecondaryPage(
 private fun MainTabs(
     metrics: Metrics,
     mode: RunMode,
+    isMainTop: Boolean,
     pagerState: androidx.compose.foundation.pager.PagerState,
     anchors: ToastAnchors,
     onOpenDetail: () -> Unit,
@@ -430,20 +448,7 @@ private fun MainTabs(
     biliRev: Int,
     onReplayOnboarding: () -> Unit,
 ) {
-    val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
-
-    // 启用 bot 数：给顶栏副标题用。文件读放在 IO，别在组合里做。
-    var enabledBotCount by remember { mutableIntStateOf(0) }
-    LaunchedEffect(Unit) {
-        while (true) {
-            enabledBotCount = withContext(Dispatchers.IO) {
-                com.wjljh.andbna.local.BotStore.load(ctx).count { it.enabled }
-            }
-            delay(3000)
-        }
-    }
-    val subtitle = modeText(mode) + " · " + enabledBotCount + " 个 bot"
 
     // 顶栏小标题跟着当前 tab 走（largeTitle 保留 AndbnA 作展开态大标题）
     // 状态页的标题带产品名前缀（其它页不动）
@@ -518,7 +523,7 @@ private fun MainTabs(
                 Box(Modifier.fillMaxSize()) {
                     when (page) {
                         0 -> StatusPage(
-                            visible = cur == 0,
+                            visible = isMainTop && cur == 0,
                             bottomInset = pageInset,
                             onOpenDetail = onOpenDetail,
                             // App 持有的 mode 状态：hero 胶囊与「资源占用」卡都读它，改完立刻一致
@@ -543,7 +548,7 @@ private fun MainTabs(
                         )
                         2 -> BotsPage(
                             metrics = metrics,
-                            visible = cur == 2,
+                            visible = isMainTop && cur == 2,
                             bottomInset = pageInset,
                             revision = botsRev,
                             onOpenTasks = onOpenTasks,

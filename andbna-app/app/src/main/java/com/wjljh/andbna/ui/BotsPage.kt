@@ -27,6 +27,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.wjljh.andbna.local.BotHost
 import com.wjljh.andbna.local.BotService
 import com.wjljh.andbna.local.BotStore
@@ -78,6 +81,7 @@ fun BotsPage(
     onOpenBotAdd: () -> Unit = {},
 ) {
     val ctx = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     // 首帧不读盘：bots 从空表起步，真读文件在下面的 LaunchedEffect 里走 IO 线程。
     // （原来是 remember { mutableStateOf(BotStore.load(ctx)) }：切页那一帧同步读 localbots.json
@@ -98,17 +102,20 @@ fun BotsPage(
     }
 
     // revision 由 App.kt 在「新建 bot」页创建成功后 +1：本页常驻，不重进也要重读清单
-    LaunchedEffect(visible, revision) {
+    // 挂 repeatOnLifecycle(STARTED)：切后台自动停轮询，回前台立即刷新一次
+    LaunchedEffect(visible, revision, lifecycleOwner) {
         if (!visible) return@LaunchedEffect
-        bots = withContext(Dispatchers.IO) { BotStore.load(ctx) }
-        loading = false
-        // 进页面先拉一次：否则前 5 秒一直显示「已启用，待启动」（而 bot 其实早就上线了）
-        delay(120)
-        pullSnapshot()
-        while (true) {
-            // snapshot() 是跨 Chaquopy 调用：2 秒一次，够新又不至于压住主线程
-            delay(2000)
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            bots = withContext(Dispatchers.IO) { BotStore.load(ctx) }
+            loading = false
+            // 进页面先拉一次：否则前 5 秒一直显示「已启用，待启动」（而 bot 其实早就上线了）
+            delay(120)
             pullSnapshot()
+            while (true) {
+                // snapshot() 是跨 Chaquopy 调用：2 秒一次，够新又不至于压住主线程
+                delay(2000)
+                pullSnapshot()
+            }
         }
     }
 

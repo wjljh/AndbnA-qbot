@@ -22,6 +22,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.wjljh.andbna.local.ResourceSnapshot
 import com.wjljh.andbna.local.ResourceStats
 import com.wjljh.andbna.ui.component.PanelGroupCard
@@ -33,8 +36,11 @@ import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.Text
 
-/** 刷新周期：5 秒（采样本身再花 ~0.3s，所以按实际耗时扣掉，保持节拍）。 */
+/** 刷新周期：可见时每 5 秒一次（采样仅单次读取无 sleep 1，按实际耗时扣掉保持节拍）。 */
 private const val REFRESH_MS = 5000L
+
+/** 首次采样无上一次 CPU 基线时，1 秒后补采一次尽快显示 CPU%，之后稳态 5 秒。 */
+private const val WARMUP_MS = 1000L
 
 /**
  * 状态页「资源占用」卡（只在 root 模式显示，由调用方判断）。
@@ -51,15 +57,27 @@ private const val REFRESH_MS = 5000L
 @Composable
 fun ResourceUsageCard(visible: Boolean) {
     val ctx = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     var snap by remember { mutableStateOf(ResourceSnapshot()) }
 
-    LaunchedEffect(visible) {
+    LaunchedEffect(visible, lifecycleOwner) {
         if (!visible) return@LaunchedEffect
-        while (true) {
-            val started = SystemClock.elapsedRealtime()
-            snap = withContext(Dispatchers.IO) { ResourceStats.sample(ctx) }
-            val spent = SystemClock.elapsedRealtime() - started
-            delay((REFRESH_MS - spent).coerceAtLeast(0L))
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            var warmed = false
+            while (true) {
+                val started = SystemClock.elapsedRealtime()
+                val next = withContext(Dispatchers.IO) { ResourceStats.sample(ctx) }
+                snap = next
+                val spent = SystemClock.elapsedRealtime() - started
+                val interval = if (!warmed && next.cpuPct == null) {
+                    warmed = true
+                    WARMUP_MS
+                } else {
+                    warmed = true
+                    REFRESH_MS
+                }
+                delay((interval - spent).coerceAtLeast(0L))
+            }
         }
     }
 

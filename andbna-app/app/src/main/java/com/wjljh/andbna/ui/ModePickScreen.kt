@@ -7,7 +7,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
@@ -50,6 +54,7 @@ fun ModePickScreen(
     onBack: () -> Unit,
 ) {
     val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
     // ADB 模式是异步流程（授权 → 绑定），期间不接受第二次点击
     var busy by remember { mutableStateOf(false) }
     val tight = PlatformTextStyle(includeFontPadding = false)
@@ -95,8 +100,23 @@ fun ModePickScreen(
                                 divider = index != RunMode.entries.lastIndex,
                                 // 点一下就生效，不再二次确认；root / ADB 要先验证
                                 onClick = {
-                                    if (mode.key == "root" && !RootHost.hasRoot()) {
-                                        AppToast.show("未检测到 root 权限：若有，可去 KernelSU 或 Magisk 授权后重启 App")
+                                    if (mode.key == "root") {
+                                        if (!busy) {
+                                            val known = RootHost.known()
+                                            if (known == true) {
+                                                onPick(mode)
+                                            } else if (known == false) {
+                                                AppToast.show("未检测到 root 权限：若有，可去 KernelSU 或 Magisk 授权后重启 App")
+                                            } else {
+                                                busy = true
+                                                scope.launch {
+                                                    val ok = withContext(Dispatchers.IO) { RootHost.hasRoot() }
+                                                    busy = false
+                                                    if (ok) onPick(mode)
+                                                    else AppToast.show("未检测到 root 权限：若有，可去 KernelSU 或 Magisk 授权后重启 App")
+                                                }
+                                            }
+                                        }
                                     } else if (mode == RunMode.ADB) {
                                         // ADB 不能静默写盘：授权 + 绑定都成功才算切过去
                                         if (!busy) {

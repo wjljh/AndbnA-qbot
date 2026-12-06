@@ -29,6 +29,9 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.wjljh.andbna.local.BiliAuth
 import com.wjljh.andbna.ui.component.PanelSecondaryButton
 import com.wjljh.andbna.ui.component.PanelTokens
@@ -72,6 +75,7 @@ private fun biliLoggedText(name: String?): String =
 @Composable
 fun BiliLoginScreen(onBack: () -> Unit) {
     val ctx = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
 
     var logged by remember { mutableStateOf(false) }
@@ -82,7 +86,7 @@ fun BiliLoginScreen(onBack: () -> Unit) {
     // 刷新 / 退出登录后 +1：整段「出码 + 轮询」跟着重来一遍
     var attempt by remember { mutableIntStateOf(0) }
 
-    LaunchedEffect(attempt) {
+    LaunchedEffect(attempt, lifecycleOwner) {
         qr = null
         val already = withContext(Dispatchers.IO) { BiliAuth.isLoggedIn(ctx) }
         logged = already
@@ -102,29 +106,38 @@ fun BiliLoginScreen(onBack: () -> Unit) {
         qr = withContext(Dispatchers.IO) {
             runCatching { BiliAuth.qrBitmap(code.url).asImageBitmap() }.getOrNull()
         }
-        repeat(BILI_POLL_MAX) {
-            delay(BILI_POLL_MS)
-            val st = withContext(Dispatchers.IO) {
-                runCatching { BiliAuth.poll(ctx, code.key) }.getOrDefault(BiliAuth.State.WAITING)
+        // 只在前台 STARTED 时轮询扫码状态：切去 B 站扫码期间不空轮询，切回后沿用同一个二维码继续轮询
+        var pollsLeft = BILI_POLL_MAX
+        var finished = false
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (!finished && pollsLeft > 0) {
+                delay(BILI_POLL_MS)
+                pollsLeft--
+                val st = withContext(Dispatchers.IO) {
+                    runCatching { BiliAuth.poll(ctx, code.key) }.getOrDefault(BiliAuth.State.WAITING)
+                }
+                when (st) {
+                    BiliAuth.State.WAITING -> status = BILI_WAITING
+                    BiliAuth.State.SCANNED -> status = BILI_SCANNED
+                    BiliAuth.State.DONE -> {
+                        logged = true
+                        qr = null
+                        name = withContext(Dispatchers.IO) { BiliAuth.fetchName(ctx) }
+                        finished = true
+                    }
+                    BiliAuth.State.EXPIRED -> {
+                        status = BILI_EXPIRED
+                        qr = null
+                        finished = true
+                    }
+                }
             }
-            when (st) {
-                BiliAuth.State.WAITING -> status = BILI_WAITING
-                BiliAuth.State.SCANNED -> status = BILI_SCANNED
-                BiliAuth.State.DONE -> {
-                    logged = true
-                    qr = null
-                    name = withContext(Dispatchers.IO) { BiliAuth.fetchName(ctx) }
-                    return@LaunchedEffect
-                }
-                BiliAuth.State.EXPIRED -> {
-                    status = BILI_EXPIRED
-                    qr = null
-                    return@LaunchedEffect
-                }
+            if (!finished && pollsLeft <= 0) {
+                status = BILI_EXPIRED
+                qr = null
+                finished = true
             }
         }
-        status = BILI_EXPIRED
-        qr = null
     }
 
     Scaffold(

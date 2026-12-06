@@ -252,8 +252,14 @@ fun OnboardingScreen(onFinish: () -> Unit) {
     val stepStack = remember { navBackStackOf(ONBOARD_STEPS[0]) }
     val step = ONBOARD_STEPS.indexOfFirst { it === stepStack.lastOrNull() }.coerceAtLeast(0)
     fun popStep() { if (stepStack.size > 1) stepStack.removeLastOrNull() }
-    // 第 ③ 步选的方式：默认取已落盘的值（没有就按 root 探测结果，与 ModeStore.initial 一致）
-    var mode by remember { mutableStateOf(ModeStore.get(ctx) ?: ModeStore.initial(ctx)) }
+    // 第 ③ 步选的方式：首帧非阻塞默认值，异步探完 root 再刷新（不挡冷启动主线程）
+    var mode by remember { mutableStateOf(ModeStore.get(ctx) ?: ModeStore.initialFast(ctx)) }
+    LaunchedEffect(Unit) {
+        if (ModeStore.get(ctx) == null) {
+            val resolved = ModeStore.resolveInitial(ctx)
+            if (ModeStore.get(ctx) == null) mode = resolved
+        }
+    }
 
     var probe by remember { mutableStateOf(ProbeResult()) }
     var detecting by remember { mutableStateOf(false) }

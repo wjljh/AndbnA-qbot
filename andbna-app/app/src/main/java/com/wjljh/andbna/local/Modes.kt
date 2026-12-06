@@ -1,7 +1,10 @@
 package com.wjljh.andbna.local
 
 import android.content.Context
+import android.os.Looper
 import android.util.Log
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
  * 三种托管方式。
@@ -54,10 +57,38 @@ object ModeStore {
         RunMode.of(sp(ctx).getString("mode", null))
 
     /**
+     * 非阻塞初值（UI 首帧专用）：存过就用存的，没选过且 root 尚未知时先返 NORMAL，
+     * 绝不在主线程跑 su 阻塞冷启动；真正探测交给 [resolveInitial] 在后台完成再刷新界面。
+     */
+    fun initialFast(ctx: Context): RunMode {
+        val raw = sp(ctx).getString("mode", null)
+        if (raw == LEGACY_MODULE) {
+            Log.w(TAG, "运行模式存的是 module：模块模式已删除，按普通模式运行")
+            return RunMode.NORMAL
+        }
+        RunMode.of(raw)?.let { return it }
+        return if (RootHost.known() == true) RunMode.ROOT else RunMode.NORMAL
+    }
+
+    /**
+     * 异步解析启动模式：存过直接返回，没选过才切到 IO 线程探测 root（不卡主线程）。
+     */
+    suspend fun resolveInitial(ctx: Context): RunMode {
+        val raw = sp(ctx).getString("mode", null)
+        if (raw == LEGACY_MODULE) {
+            Log.w(TAG, "运行模式存的是 module：模块模式已删除，按普通模式运行")
+            return RunMode.NORMAL
+        }
+        RunMode.of(raw)?.let { return it }
+        val hasRoot = withContext(Dispatchers.IO) { RootHost.hasRoot() }
+        return if (hasRoot) RunMode.ROOT else RunMode.NORMAL
+    }
+
+    /**
      * 启动时用的模式。
      *
      * 存过就用存的（旧值 module 按普通模式处理）；没选过就看 root 可不可用 ——
-     * 可用走 root，否则普通模式。想换在「设置 → 运行模式」里改。
+     * 可用走 root，否则普通模式。若被主线程直接调用，兜底走 [initialFast] 绝不阻塞主线程。
      */
     fun initial(ctx: Context): RunMode {
         val raw = sp(ctx).getString("mode", null)
@@ -66,7 +97,10 @@ object ModeStore {
             return RunMode.NORMAL
         }
         RunMode.of(raw)?.let { return it }
-        // root 探测结果在 RootHost 里缓存，一个进程只 su 一次
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return if (RootHost.known() == true) RunMode.ROOT else RunMode.NORMAL
+        }
+        // 后台线程才允许同步探测 root（结果在 RootHost 里缓存，一个进程只 su 一次）
         return if (RootHost.hasRoot()) RunMode.ROOT else RunMode.NORMAL
     }
 
