@@ -1492,7 +1492,7 @@ def verify_reasoning_effort(api, key, model, effort, base_dir=""):
     return _out("fail", "失败：HTTP %d · %s" % (code, head), detail)
 
 
-async def _vision_suffix(appid, conf, images):
+async def _vision_suffix(appid, conf, images, prefetched=None):
     """这一条消息里的图 → 要拼进上下文的一段话；读不出来就返回空串（按纯文本走）。
 
     多图只识第一张：一条消息里连发几张时，后面的只记日志不送模型（省一次调用，
@@ -1505,9 +1505,13 @@ async def _vision_suffix(appid, conf, images):
         ), appid, cat="系统", lv="detail")
     got = []
     for a in images[:1]:
-        part = await asyncio.to_thread(
-            _image_data_url, a.get("url"), appid, a.get("filename") or ""
-        )
+        url = str(a.get("url") or "").strip()
+        if prefetched is not None and url in prefetched:
+            part = prefetched[url]
+        else:
+            part = await asyncio.to_thread(
+                _image_data_url, a.get("url"), appid, a.get("filename") or ""
+            )
         if part:
             got.append(part)
     if not got:
@@ -7996,9 +8000,14 @@ _STICKER_FAIL_SAY = "发不出去：%s"     # 只发图失败时唯一会说的�
 # 以及留给下一轮 system 的一句事实 —— 不然它会顺着自己的话继续声称「发了」。
 _STICKER_LOST = "图上不去了"
 _STICKER_LOST_FACT = "上一轮表情没发出去（%s）。这一轮不要说你发了图，也别再提那张图。"
+# 表情包自识别：收到图片附件时对照本 bot 表情库的内容摘要（sha1），命中则往本轮 system 加一句事实。
+_STICKER_SELF_FACT = "对方发的这张图是你自己的表情包（id=%s，描述=%s），是被人转发了，不是新图。"
+_STICKER_SELF_FACT_MULTI = "对方发的图片里有你自己的表情包（%s），是被人转发了，不是新图。"
+_STICKER_SELF_MAX_IMAGES = 4        # 单条消息最多抽检几张图，避免极端多图拖慢回复
 _STICKER_CMD_GAP_S = 300            # 非主人：#表情 同一会话同一个人 5 分钟最多 1 次
 _STICKER_CMD_BUSY = "歇会儿，5 分钟后再来"
 _sticker_lib_cache = {}             # library.json 路径 -> ((mtime_ns, size), [item])
+_sticker_digest_cache = {}          # library.json 路径 -> ((lib_stamp, file_stamps), {sha1: item}, {(fp, fst): sha1})
 _sticker_conf_cache = {}            # (llm.json, sticker_conf.json) -> (两文件的 stamp, conf)
 _sticker_lock = threading.Lock()
 _sticker_state = {"replies": {}, "sent": {}, "fail": {}}
@@ -8065,6 +8074,177 @@ def _sticker_stamp(path):
     except OSError:
         return None
     return (st.st_mtime_ns, st.st_size)
+
+
+def _sticker_bytes_digest(data):
+    """图片字节的内容摘要（sha1 hex）；空或异常返回 ""。"""
+    if not data or not isinstance(data, (bytes, bytearray)):
+        return ""
+    try:
+        import hashlib
+        return hashlib.sha1(data).hexdigest()
+    except Exception:
+        return ""
+
+
+def _sticker_file_digest(path):
+    """本地表情文件的内容摘要（sha1 hex）；空文件 / 读不到 / 异常返回 ""。"""
+    try:
+        import hashlib
+        h = hashlib.sha1()
+        total = 0
+        with open(path, "rb") as f:
+            while True:
+                chunk = f.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                h.update(chunk)
+        return h.hexdigest() if total > 0 else ""
+    except Exception:
+        return ""
+
+
+def _data_url_bytes(data_url):
+    """从 data:<mime>;base64,<payload> 还原原始字节；格式不对或解码失败返回 None。"""
+    import base64
+    s = str(data_url or "")
+    if not s.startswith("data:") or ";base64," not in s:
+        return None
+    try:
+        return base64.b64decode(s.split(";base64,", 1)[1], validate=False)
+    except Exception:
+        return None
+
+
+def _sticker_digest_index(botdir):
+    """本 bot 表情库的「内容摘要 → 表情条目」索引。
+
+    按 (library.json 的 mtime+size, 各文件 mtime+size) 缓存：
+      · 库与所有文件都没变 → 直接复用上次索引，不重算任何哈希；
+      · 库有增删或单个文件改动 → 没动过的文件复用上次摘要，只哈希新增/改动的文件；
+      · 库为空 / 文件缺失 / 摘要异常 → 跳过坏项，绝不抛异常。
+    """
+    path = os.path.join(str(botdir or ""), "stickers", "library.json")
+    lib_stamp = _sticker_stamp(path)
+    items = _sticker_library(botdir)
+    if not items:
+        stamp = (lib_stamp, ())
+        with _sticker_lock:
+            hit = _sticker_digest_cache.get(path)
+            if hit and hit[0] == stamp:
+                return hit[1]
+            empty = {}
+            _sticker_digest_cache[path] = (stamp, empty, {})
+            return empty
+    file_stamps = tuple((it["path"], _sticker_stamp(it["path"])) for it in items)
+    stamp = (lib_stamp, file_stamps)
+    with _sticker_lock:
+        hit = _sticker_digest_cache.get(path)
+        if hit and hit[0] == stamp:
+            return hit[1]
+        prev_digests = hit[2] if (hit and len(hit) >= 3) else {}
+    idx = {}
+    cur_digests = {}
+    for it, (fp, fst) in zip(items, file_stamps):
+        if fst is None:
+            continue
+        fkey = (fp, fst)
+        dig = prev_digests.get(fkey)
+        if dig is None:
+            try:
+                dig = _sticker_file_digest(fp)
+            except Exception:
+                dig = ""
+        if dig:
+            cur_digests[fkey] = dig
+            if dig not in idx:
+                idx[dig] = it
+    with _sticker_lock:
+        _sticker_digest_cache[path] = (stamp, idx, cur_digests)
+    return idx
+
+
+def _sticker_self_fact(hits):
+    """命中条目 → 注入 system 的事实句（空列表返回 ""）。"""
+    if not hits:
+        return ""
+    if len(hits) == 1:
+        it = hits[0]
+        return _STICKER_SELF_FACT % (it["id"], it["desc"])
+    parts = ["id=%s，描述=%s" % (it["id"], it["desc"]) for it in hits]
+    return _STICKER_SELF_FACT_MULTI % "；".join(parts)
+
+
+def _is_image_attachment(att):
+    """只处理带 url 的图片附件（排除语音/文件/视频，与 _attachments_of 同一口径）。"""
+    if not isinstance(att, dict):
+        return False
+    url = str(att.get("url") or "").strip()
+    if not url:
+        return False
+    low = str(att.get("content_type") or "").strip().lower()
+    if low and "image" not in low and not low.startswith("application/octet-stream"):
+        return False
+    return True
+
+
+async def _sticker_self_identify(appid, botdir, images, prefetched=None):
+    """检查收到的图片附件是否命中本 bot 自己的表情库；命中返回 system 事实句，否则 ""。
+
+    复用 _image_data_url 的下载路径（含 10MB 上限与失败兜底），结果同步写入 prefetched，
+    让紧接着的 _vision_suffix 复用而不重复下载；绝不跳过识图。
+    库为空 / 下载失败 / 摘要异常一律当未命中，不报错、不影响回复。
+    """
+    if not images or not botdir:
+        return ""
+    try:
+        idx = await asyncio.to_thread(_sticker_digest_index, botdir)
+    except Exception as e:
+        log("表情自识别跳过：建索引异常 %r" % e, appid, cat="系统", lv="detail")
+        return ""
+    if not idx:
+        return ""
+    hits = []
+    seen_ids = set()
+    checked = 0
+    for a in images:
+        if not _is_image_attachment(a):
+            continue
+        if checked >= _STICKER_SELF_MAX_IMAGES:
+            break
+        checked += 1
+        url = str(a.get("url") or "").strip()
+        fname = a.get("filename") or ""
+        if prefetched is not None and url in prefetched:
+            part = prefetched[url]
+        else:
+            try:
+                part = await asyncio.to_thread(_image_data_url, url, appid, fname)
+            except Exception as e:
+                log("表情自识别跳过：%s 下载异常 %r" % (fname or "图片", e),
+                    appid, cat="系统", lv="detail")
+                part = None
+            if prefetched is not None:
+                prefetched[url] = part
+        if not part:
+            continue
+        try:
+            raw = _data_url_bytes(part[0])
+            dig = _sticker_bytes_digest(raw) if raw else ""
+        except Exception as e:
+            log("表情自识别跳过：%s 摘要异常 %r" % (fname or "图片", e),
+                appid, cat="系统", lv="detail")
+            dig = ""
+        if not dig:
+            continue
+        item = idx.get(dig)
+        if item and item["id"] not in seen_ids:
+            seen_ids.add(item["id"])
+            hits.append(item)
+            log("表情自识别：命中本库 %s（%s）" % (item["id"], item["desc"][:20]),
+                appid, cat="判定")
+    return _sticker_self_fact(hits)
 
 
 def _sticker_int(v):
@@ -11740,12 +11920,20 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
     if images and not incoming:
         incoming = "（发了张图）"
     conf = _llm_conf(_base_dir) if _base_dir else None
+    self_sticker_fact = ""
     if images:
         if conf is None:
             log("识图跳过：模型配置没填（llm.json 缺 key / 地址），这条按纯文本处理", appid, cat="系统")
         else:
+            prefetched = {}
+            if str(key or "")[:1] in ("g", "p"):
+                self_sticker_fact = await _sticker_self_identify(
+                    appid, botdir, images, prefetched=prefetched
+                )
             # 识图槽位（vision_model，留空 = 主模型）：实际用的就是 conf["model"]
-            extra = await _vision_suffix(appid, _conf_for("vision") or conf, images)
+            extra = await _vision_suffix(
+                appid, _conf_for("vision") or conf, images, prefetched=prefetched
+            )
             if extra:
                 incoming = incoming + extra
     # 「第一句」要在丢进记忆之前判：_remember 之后 key 下就已经有这条了
@@ -11786,6 +11974,9 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
                                   + (_STICKER_LOST_FACT % bad))
             log("表情：上一轮有标记没发出去（%s）→ 本轮 system 里带一句事实" % bad,
                 appid, cat="判定")
+        # 表情自识别：对方发的图命中本 bot 自己的表情库 → 本轮 system 里带一句事实
+        if self_sticker_fact:
+            msgs[0]["content"] = msgs[0]["content"] + chr(10) + chr(10) + self_sticker_fact
         # extra_sys：群内最近消息（带名字标签）/ 收尾提示 —— 插在这一条之前当 system
         if extra_sys:
             msgs.insert(len(msgs) - 1, {"role": "system", "content": extra_sys})

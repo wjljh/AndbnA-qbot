@@ -607,7 +607,7 @@ private class SettingsVm(val ctx: Context, val scope: CoroutineScope) {
         multiReply = on
         persistBotChat(
             { ctx.multiReplyEnabled = on },
-            if (on) "允许多条连发：已开启" else "允许多条连发：已关闭",
+            if (on) "已开启多条连发" else "已关闭多条连发",
         )
     }
 
