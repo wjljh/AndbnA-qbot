@@ -46,7 +46,6 @@ import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.layout.Placeable
 import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -66,12 +65,10 @@ import com.wjljh.andbna.local.ShizukuAuth
 import com.wjljh.andbna.local.ShizukuShell
 import com.wjljh.andbna.local.ShizukuState
 import com.wjljh.andbna.ui.component.AppToast
-import com.wjljh.andbna.ui.component.PanelAnimatedNotice
 import com.wjljh.andbna.ui.component.PanelConfirmDialog
 import com.wjljh.andbna.ui.component.PanelGroupCard
 import com.wjljh.andbna.ui.component.PanelInfoRow
 import com.wjljh.andbna.ui.component.PanelModePill
-import com.wjljh.andbna.ui.component.PanelNotice
 import com.wjljh.andbna.ui.component.PanelPillRow
 import com.wjljh.andbna.ui.component.PanelPrimaryButton
 import com.wjljh.andbna.ui.component.PanelScreen
@@ -247,15 +244,11 @@ private fun LocalStatusContent(
         resumeTick++
         onPauseOrDispose { }
     }
-    var msg by remember { mutableStateOf("") }
-    var msgOk by remember { mutableStateOf(true) }
-
     val askNotif = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (!granted) {
-            msgOk = false
-            msg = "无通知权限：bot 在后台跑，通知栏看不到。可去系统设置里给通知权限"
+            AppToast.show("无通知权限：bot 在后台跑，通知栏看不到。可去系统设置里给通知权限")
         }
     }
 
@@ -375,12 +368,6 @@ private fun LocalStatusContent(
             }
         }
 
-        if (msg.isNotBlank()) item(key = "notice") {
-            PanelAnimatedNotice(visible = true) {
-                PanelNotice(msg, isError = !msgOk)
-            }
-        }
-
         // 双数字卡：两张都可点（浅灰按压，不加 Tilt —— Tilt 只留给 hero），
         // 跳转复用 App 的 pager 通道（底栏第 2/3 项），不新建导航栈
         item(key = "stats") {
@@ -406,7 +393,7 @@ private fun LocalStatusContent(
         // 启动 / 停止：紧跟数字卡（原来压在页面最下方，用户要求上移）。
         // 只剩一个按钮，文案跟着真实状态走：空闲「启动」→ 点了「启动中」（禁用防重复点）
         // → 起完「停止」（= 已运行态）；运行中「停止」→ 点了「正在停止」（禁用）→ 停完「启动」。
-        // 结果不弹 toast，只写 hero 正下方那条提示（见上面的 optip）。
+        // 结果统一走 AppToast（见上面的 reconcileStartStop）。
         item(key = "control") {
             PanelGroupCard {
                 PanelPillRow {
@@ -479,8 +466,7 @@ private fun LocalStatusContent(
                         if (go != null) {
                             go()
                         } else {
-                            msgOk = true
-                            msg = "自动拉回已关闭：可去「设置」打开"
+                            AppToast.show("自动拉回已关闭：可去「设置」打开")
                         }
                     })
                     PullBack.Action.NONE -> null
@@ -523,8 +509,7 @@ private fun LocalStatusContent(
             resumeAsk = false
             scope.launch {
                 withContext(Dispatchers.IO) { PullBack.resumeFromLimit(ctx) }
-                msgOk = true
-                msg = "自动拉回已启用"
+                AppToast.show("自动拉回已启用")
                 // 脚本被 spawn 后才写 pid/state/hb，上岗要一两秒：连读几次，别停在「未启用」上
                 listOf(600L, 1500L, 3000L, 5000L).forEach { wait ->
                     delay(wait)
@@ -702,17 +687,6 @@ private fun CostLineText(candidates: List<String>, modifier: Modifier = Modifier
     }
 }
 
-@Composable
-private fun MonoText(text: String) {
-    Text(
-        text = text,
-        fontSize = PanelTokens.HeroSubtitleSize,
-        fontFamily = FontFamily.Monospace,
-        color = PanelColors.onSurfaceVariantSummary,
-        modifier = Modifier.fillMaxWidth(),
-    )
-}
-
 private fun countText(n: Int): String = if (n < 0) "—" else n.toString()
 
 // ── 成本统计（今日用量）────────────────────────────────────────────────────
@@ -829,7 +803,6 @@ private fun RootCard() {
     val scope = rememberCoroutineScope()
     var rootOk by remember { mutableStateOf<Boolean?>(null) }
     var wlOk by remember { mutableStateOf(false) }
-    var msg by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
@@ -868,8 +841,9 @@ private fun RootCard() {
                 onClick = {
                     busy = true
                     scope.launch {
-                        msg = withContext(Dispatchers.IO) { RootHost.whitelist(ctx.packageName) }.out
+                        val out = withContext(Dispatchers.IO) { RootHost.whitelist(ctx.packageName) }.out
                         wlOk = withContext(Dispatchers.IO) { RootHost.isWhitelisted(ctx.packageName) }
+                        AppToast.show(out)
                         busy = false
                     }
                 },
@@ -883,7 +857,7 @@ private fun RootCard() {
                     scope.launch {
                         withContext(Dispatchers.IO) { RootHost.unwhitelist(ctx.packageName) }
                         wlOk = withContext(Dispatchers.IO) { RootHost.isWhitelisted(ctx.packageName) }
-                        msg = "已移出白名单"
+                        AppToast.show("已移出白名单")
                         busy = false
                     }
                 },
@@ -891,7 +865,6 @@ private fun RootCard() {
                 enabled = !busy,
             )
         }
-        PanelAnimatedNotice(visible = msg.isNotBlank()) { PanelNotice(msg) }
     }
 }
 
@@ -905,7 +878,6 @@ private fun AdbCard() {
     val scope = rememberCoroutineScope()
     var shizukuOk by remember { mutableStateOf(false) }
     var granted by remember { mutableStateOf(false) }
-    var msg by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var tick by remember { mutableIntStateOf(0) }
 
@@ -944,12 +916,12 @@ private fun AdbCard() {
                 onClick = {
                     // 一次走完「申请 → 绑定」：三种结果（未运行 / 已拒绝 / 已授权+bound）都以 ShizukuResult 为准
                     busy = true
-                    msg = "等待 Shizuku 授权…"
+                    AppToast.show("等待 Shizuku 授权…")
                     ShizukuShell.ensureAuthorized(ctx) { r ->
                         busy = false
                         shizukuOk = r.auth != ShizukuAuth.NOT_RUNNING
                         granted = r.auth == ShizukuAuth.GRANTED
-                        msg = if (r.ok) r.text else r.text + "。下一步：" + r.hint
+                        AppToast.show(if (r.ok) r.text else r.text + "。下一步：" + r.hint)
                         tick++
                     }
                 },
@@ -962,9 +934,11 @@ private fun AdbCard() {
                     scope.launch {
                         withContext(Dispatchers.IO) { ShizukuShell.bind(ctx.packageName) }
                         delay(1200)
-                        msg = if (ShizukuShell.bound) "UserService 已连接"
-                        else "UserService 未连接：" +
-                            ShizukuShell.lastError.ifBlank { "Shizuku 13 起且已授权" }
+                        AppToast.show(
+                            if (ShizukuShell.bound) "UserService 已连接"
+                            else "UserService 未连接：" +
+                                ShizukuShell.lastError.ifBlank { "Shizuku 13 起且已授权" }
+                        )
                         busy = false
                         tick++
                     }
@@ -981,9 +955,11 @@ private fun AdbCard() {
                 onClick = {
                     busy = true
                     scope.launch {
-                        msg = withContext(Dispatchers.IO) {
-                            ShizukuShell.whitelist(ctx.packageName)
-                        }.ifBlank { "已执行" }
+                        AppToast.show(
+                            withContext(Dispatchers.IO) {
+                                ShizukuShell.whitelist(ctx.packageName)
+                            }.ifBlank { "已执行" }
+                        )
                         busy = false
                         tick++
                     }
@@ -1011,7 +987,6 @@ private fun AdbCard() {
             color = PanelColors.onSurfaceVariantSummary,
             modifier = Modifier.padding(top = PanelTokens.InfoValueGap),
         )
-        PanelAnimatedNotice(visible = msg.isNotBlank()) { MonoText(msg) }
     }
 }
 

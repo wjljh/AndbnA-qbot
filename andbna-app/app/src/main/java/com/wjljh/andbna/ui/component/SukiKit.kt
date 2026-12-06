@@ -1,14 +1,9 @@
 package com.wjljh.andbna.ui.component
 
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -491,17 +486,5 @@ fun PanelSelectBar(
         IconButton(onClick = { if (count > 0) onDelete() }) {
             Icon(imageVector = PanelIcons.Delete, contentDescription = "删除所选")
         }
-    }
-}
-
-/** 提示条显隐：fadeIn + expandVertically 进、shrinkVertically + fadeOut 出（两种模式一致）。 */
-@Composable
-fun PanelAnimatedNotice(visible: Boolean, content: @Composable () -> Unit) {
-    AnimatedVisibility(
-        visible = visible,
-        enter = fadeIn() + expandVertically(),
-        exit = shrinkVertically() + fadeOut(),
-    ) {
-        content()
     }
 }
