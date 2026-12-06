@@ -10,6 +10,7 @@
 """
 import asyncio
 import base64
+import collections
 import contextvars
 import datetime
 import json
@@ -55,35 +56,18 @@ _AT_LOG_RE = re.compile(r"<@!?([^>]*)>")
 def _log_level():
     """当前详细度：<base_dir>/llm.json 的 log_level，缺项 / 坏值 → simple。
 
-    log() 是每条消息都要过的热路径，所以和 _global_daily_limit 同款吃缓存：
-    mtime + size 没变就不重读盘；改了文件下一条日志立刻按新详细度走。
+    log() 是每条消息都要过的热路径，复用 _load_json_cached：
+    mtime + size + ino 没变就不重读盘；改了文件下一条日志立刻按新详细度走。
     """
     if not _base_dir:
         return _LOG_SIMPLE
     path = os.path.join(str(_base_dir), "llm.json")
-    try:
-        st = os.stat(path)
-        stamp = (st.st_mtime_ns, st.st_size)
-    except OSError:
-        stamp = None
-    with _log_level_lock:
-        hit = _log_level_cache.get(path)
-        if hit and hit[0] == stamp:
-            return hit[1]
-    level = _LOG_SIMPLE
-    if stamp is not None:
-        try:
-            with open(path, encoding="utf-8") as f:
-                raw = json.load(f)
-        except Exception:
-            raw = {}
-        if isinstance(raw, dict):
-            v = str(raw.get("log_level") or "").strip().lower()
-            if v in _LOG_LEVELS:
-                level = v
-    with _log_level_lock:
-        _log_level_cache[path] = (stamp, level)
-    return level
+    raw = _load_json_cached(path, {})
+    if isinstance(raw, dict):
+        v = str(raw.get("log_level") or "").strip().lower()
+        if v in _LOG_LEVELS:
+            return v
+    return _LOG_SIMPLE
 
 
 def _snip(text, maxlen=MSG_SNIP):
@@ -158,6 +142,32 @@ def _bot_display(appid):
     return name
 
 
+_LOG_FILE_MAX_BYTES = 2 * 1024 * 1024   # local_bot.log 单份上限 2MB（2 份共 ≤4MB）
+_LOG_FILE_BACKUPS = 1                   # 保留 1 份旧档 local_bot.log.1
+_log_file_lock = threading.Lock()
+
+
+def _log_append_file(path, line):
+    """写一行到日志文件，超 _LOG_FILE_MAX_BYTES 时滚动轮转（最多 2 份：当前 + .1）。"""
+    if not path:
+        return
+    with _log_file_lock:
+        try:
+            try:
+                sz = os.path.getsize(path)
+            except OSError:
+                sz = 0
+            if sz >= _LOG_FILE_MAX_BYTES:
+                if _LOG_FILE_BACKUPS >= 1:
+                    os.replace(path, path + ".1")
+                else:
+                    os.remove(path)
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except Exception:
+            pass
+
+
 def log(msg, appid="", cat="系统", lv="simple"):
     """记一行日志：[时间] [bot] 类别 · 一句话（[bot] 是显示名，不是 appid）。
 
@@ -176,12 +186,8 @@ def log(msg, appid="", cat="系统", lv="simple"):
             del _state["log"][:400]
     print(line)
     sys.stdout.flush()
-    try:
-        if _log_path:
-            with open(_log_path, "a", encoding="utf-8") as f:
-                f.write(line + "\n")
-    except Exception:
-        pass
+    if _log_path:
+        _log_append_file(_log_path, line)
 
 
 def _bot_dir(base, appid):
@@ -205,8 +211,11 @@ def _load_json(path, default):
         return default
 
 
-_json_cache = {}            # path -> ((mtime_ns, size), 解析结果)：小 JSON 的热路径缓存
+_FILE_CACHE_MAX = 512
+_json_cache = collections.OrderedDict()   # path -> ((mtime_ns, size, ino), 解析结果)：热路径 JSON 缓存
 _json_cache_lock = threading.RLock()
+_text_cache = collections.OrderedDict()   # path -> ((mtime_ns, size, ino), 文本内容)：热路径文本缓存
+_text_cache_lock = threading.RLock()
 
 
 def _json_cache_drop(path):
@@ -215,51 +224,113 @@ def _json_cache_drop(path):
         _json_cache.pop(str(path or ""), None)
 
 
+def _json_cache_put(path, stamp, value):
+    path = str(path or "")
+    if not path:
+        return
+    with _json_cache_lock:
+        if stamp is None:
+            _json_cache.pop(path, None)
+            return
+        _json_cache[path] = (stamp, value)
+        _json_cache.move_to_end(path)
+        while len(_json_cache) > _FILE_CACHE_MAX:
+            _json_cache.popitem(last=False)
+
+
 def _load_json_cached(path, default):
-    """[_load_json] 的带缓存版本：stamp（mtime_ns + size）没变就不重读重解析。
+    """[_load_json] 的带缓存版本：stamp（mtime_ns + size + ino）没变就不重读重解析。
 
     只给每条消息都读的那几份小 JSON 用。返回的是缓存里那一份，**调用方别就地改**：
-    要改先 copy。写侧统一走 [_save_json]（顺带失效），别的进程改了文件 stamp 也会变。
+    要改先 copy。写侧统一走 [_save_json]（顺带失效/更新），别的进程改了文件 stamp 也会变。
     """
     path = str(path or "")
     if not path:
         return default
     stamp = _file_stamp(path)
+    if stamp is None:
+        with _json_cache_lock:
+            _json_cache.pop(path, None)
+        return default
     with _json_cache_lock:
         hit = _json_cache.get(path)
         if hit is not None and hit[0] == stamp:
+            _json_cache.move_to_end(path)
             return hit[1]
-    value = _load_json(path, default) if stamp is not None else default
-    with _json_cache_lock:
-        if stamp is None:
-            _json_cache.pop(path, None)
-        else:
-            _json_cache[path] = (stamp, value)
+    value = _load_json(path, default)
+    _json_cache_put(path, stamp, value)
     return value
 
 
-def _save_json(path, obj):
+def _load_text_cached(path, default=""):
+    """纯文本热路径缓存（persona.txt / persona_name.txt 等）：stamp 没变不重读盘。"""
+    path = str(path or "")
+    if not path:
+        return default
+    stamp = _file_stamp(path)
+    if stamp is None:
+        with _text_cache_lock:
+            _text_cache.pop(path, None)
+        return default
+    with _text_cache_lock:
+        hit = _text_cache.get(path)
+        if hit is not None and hit[0] == stamp:
+            _text_cache.move_to_end(path)
+            return hit[1]
+    try:
+        with open(path, encoding="utf-8") as f:
+            value = f.read()
+    except Exception:
+        return default
+    with _text_cache_lock:
+        _text_cache[path] = (stamp, value)
+        _text_cache.move_to_end(path)
+        while len(_text_cache) > _FILE_CACHE_MAX:
+            _text_cache.popitem(last=False)
+    return value
+
+
+def _save_json(path, obj, compact=False, cache_obj=False):
     try:
         import json
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-            json.dump(obj, f, ensure_ascii=False, indent=1)
+            if compact:
+                json.dump(obj, f, ensure_ascii=False, separators=(",", ":"))
+            else:
+                json.dump(obj, f, ensure_ascii=False, indent=1)
         os.replace(tmp, path)
-        _json_cache_drop(path)
+        if cache_obj:
+            _json_cache_put(path, _file_stamp(path), obj)
+        else:
+            _json_cache_drop(path)
         return True
     except Exception as e:
         log("写文件失败 %s: %r" % (path, e), cat="错误")
         return False
 
 
-def _backup_memory(botdir):
-    """落盘前先留一份备份：memory.bak.0.json 最新，滚动 7 份覆盖最旧的。
+_MEM_BACKUP_GAP = 300.0     # memory.json 滚动备份节流间隔（秒）：避免每条消息整份拷贝
+_mem_backup_ts = {}         # botdir -> 上次备份时间戳（monotonic）
+_mem_backup_lock = threading.Lock()
+
+
+def _backup_memory(botdir, force=False):
+    """落盘前先留一份备份：memory.bak.0.json 最新，滚动 7 份覆盖最旧的（带节流）。
 
     误删可回滚；备份失败只 log，不阻塞主流程（删不掉记忆比备份缺失更严重）。
+    默认每 botdir 至少间隔 _MEM_BACKUP_GAP 秒才做一次全量滚动备份，热路径不再每条消息全盘拷贝。
     备份文件权限 600，属主与源文件一致。
     """
     import shutil
     src = _memory_path(botdir)
+    key = os.path.abspath(str(botdir or ""))
+    now = time.monotonic()
+    if not force:
+        with _mem_backup_lock:
+            last = _mem_backup_ts.get(key)
+            if last is not None and (now - last) < _MEM_BACKUP_GAP:
+                return False
     try:
         if not os.path.exists(src):
             return False
@@ -276,6 +347,8 @@ def _backup_memory(botdir):
             os.chown(names[0], st.st_uid, st.st_gid)
         except Exception:
             pass
+        with _mem_backup_lock:
+            _mem_backup_ts[key] = now
         return True
     except Exception as e:
         log("记忆备份失败 %s: %r" % (src, e), cat="错误")
@@ -287,23 +360,35 @@ def _memory_path(botdir):
 
 
 def _memory(botdir):
-    d = _load_json(_memory_path(botdir), {})
-    return d if isinstance(d, dict) else {}
+    d = _load_json_cached(_memory_path(botdir), {})
+    return dict(d) if isinstance(d, dict) else {}
+
+
+def _remember_many(botdir, key, entries):
+    """一次落盘追加多条记忆行（紧凑 JSON，无 indent=1，备份节流）。"""
+    items = [e for e in (entries or []) if e]
+    if not items:
+        return True
+    h = _memory(botdir)
+    old_rows = h.get(key)
+    rows = list(old_rows) if isinstance(old_rows, list) else []
+    now = int(time.time())
+    for item in items:
+        role = item[0]
+        text = item[1]
+        uid = item[2] if len(item) > 2 else ""
+        rows.append([role, text, now, uid])
+    if len(rows) > 400:
+        del rows[:100]
+    h[key] = rows
+    _backup_memory(botdir)
+    return _save_json(_memory_path(botdir), h, compact=True, cache_obj=True)
 
 
 def _remember(botdir, key, role, text, uid=""):
     """和模块那边的记录格式保持一致：[[role, text, ts, uid], ...]
     这样以后把模块的历史搬过来不用改结构。"""
-    h = _memory(botdir)
-    rows = h.get(key)
-    if not isinstance(rows, list):
-        rows = []
-    rows.append([role, text, int(time.time()), uid])
-    if len(rows) > 400:
-        del rows[:100]
-    h[key] = rows
-    _backup_memory(botdir)
-    return _save_json(_memory_path(botdir), h)
+    return _remember_many(botdir, key, [(role, text, uid)])
 
 
 # Kotlin 侧启动前推过来的模型配置（含明文 Key）。Key 不落盘：llm.json 里只有地址、模型名和识图模型。
@@ -352,7 +437,7 @@ def _llm_conf(base_dir):
     另带几个开关：context_window（压缩阈值基数，默认 131072）、web_search_enabled（联网，
     默认开）与 search_persona_style（#搜/#读 结果用人设口吻转述，默认开）。
     """
-    c = _load_json(os.path.join(base_dir, "llm.json"), {}) or {}
+    c = _load_json_cached(os.path.join(base_dir, "llm.json"), {}) or {}
     key = str(_llm.get("key") or c.get("key") or "").strip()
     api = str(_llm.get("api") or c.get("api") or "").strip()
     model = str(_llm.get("model") or c.get("model") or "").strip() or "deepseek-chat"
@@ -1209,7 +1294,7 @@ _multi_sleep = None         # 可选测试钩子：async def(sec)
 
 def _multi_reply_on(base_dir=""):
     """llm.json 的 multi_reply_enabled：默认开（缺省 / 认不出都按开）。"""
-    c = _load_json(os.path.join(str(base_dir or _base_dir or ""), "llm.json"), {}) or {}
+    c = _load_json_cached(os.path.join(str(base_dir or _base_dir or ""), "llm.json"), {}) or {}
     v = c.get("multi_reply_enabled")
     if isinstance(v, bool):
         return v
@@ -1268,7 +1353,43 @@ def _split_reply_segments(text, limit=120):
 # —— 不另造回复链路。日志只记文件名和字节数，绝不打印 base64（体积会炸）。
 
 _VISION_MAX_BYTES = 10 * 1024 * 1024
+_VISION_DOWNLOAD_MAX_BYTES = 30 * 1024 * 1024
+_VISION_MAX_EDGE = 2048
 _VISION_HINT = "用一两句话说这张图里是什么。"
+_VISION_FAIL_FACT = "（对方发了一张图片，但这次图片没能读到）"
+_VISION_IMG_EXTS = (
+    ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp",
+    ".avif", ".heic", ".heif", ".ico", ".tif", ".tiff", ".jfif", ".apng",
+)
+_VISION_NON_IMG_EXTS = (
+    ".mp4", ".mov", ".avi", ".mkv", ".flv", ".webm", ".m4v",
+    ".mp3", ".wav", ".amr", ".silk", ".ogg", ".m4a", ".flac", ".aac",
+    ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".txt", ".md",
+    ".zip", ".rar", ".7z", ".tar", ".gz", ".apk", ".exe", ".dmg", ".iso", ".img",
+)
+_vision_meta_lock = threading.Lock()
+_vision_url_meta = {}       # url -> {"note": str, "err": str}（最多 64 条）
+
+
+def _vision_meta_set(url, note="", err=""):
+    u = str(url or "").strip()
+    if not u:
+        return
+    with _vision_meta_lock:
+        if len(_vision_url_meta) >= 64 and u not in _vision_url_meta:
+            try:
+                _vision_url_meta.pop(next(iter(_vision_url_meta)), None)
+            except StopIteration:
+                pass
+        _vision_url_meta[u] = {"note": str(note or ""), "err": str(err or "")}
+
+
+def _vision_meta_get(url):
+    u = str(url or "").strip()
+    if not u:
+        return {}
+    with _vision_meta_lock:
+        return dict(_vision_url_meta.get(u) or {})
 
 
 def _vision_model(conf):
@@ -1276,12 +1397,46 @@ def _vision_model(conf):
     return (conf.get("vision_model") or "").strip() or conf["model"]
 
 
-def _attachments_of(message):
-    """消息里的图片附件：botpy 对象和 dict 两种形态都认。
+def _norm_att_url(raw_url):
+    """补全协议头：QQ 附件偶发 //host/... 或无 scheme 的域名路径。"""
+    u = str(raw_url or "").strip()
+    if not u:
+        return ""
+    if u.startswith("//"):
+        return "https:" + u
+    if "://" not in u and not u.startswith("data:") and "/" in u:
+        head = u.split("/", 1)[0]
+        if "." in head and " " not in head:
+            return "https://" + u
+    return u
 
-    返回 [{"url", "filename", "content_type"}]；非图片（语音/文件）不算。
+
+def _is_image_mime_or_name(ctype, filename=""):
+    """判断附件是不是可能为图片/表情包：排除明确的非图片，放行 image/*、octet-stream、表情类型或图片后缀。"""
+    low = str(ctype or "").strip().lower().split(";")[0].strip()
+    fname = str(filename or "").strip().lower()
+    ext = ("." + fname.rsplit(".", 1)[1]) if "." in fname else ""
+    if low:
+        if "image" in low or low in ("sticker", "emoji", "pic", "picture", "photo"):
+            return True
+        if low.startswith(("audio/", "video/", "text/")):
+            return False
+        if low.startswith(("application/octet-stream", "binary/octet-stream", "application/binary")):
+            return ext not in _VISION_NON_IMG_EXTS
+        # QQ 群文件/未知类型：如果文件名明确是图片后缀仍放行（其余如 file+.7z/.pdf 拒掉）
+        if low in ("file", "unknown", "application/unknown", "application/file"):
+            return ext in _VISION_IMG_EXTS
+        return False
+    # content_type 缺省：除非扩展名明确是音视频/文档/压缩包，否则放行交给魔数嗅探
+    return ext not in _VISION_NON_IMG_EXTS
+
+
+def _attachments_of(message):
+    """消息里的图片/表情包附件：botpy 对象和 dict 两种形态都认。
+
+    返回 [{"url", "filename", "content_type"}]；非图片（语音/视频/非图文件）不算。
     """
-    # 三种形态：botpy 对象（.attachments）/ 裸 dict（.attachments）/ 对象上的 .raw 原始推送
+    # 四种形态：botpy 对象（.attachments）/ 裸 dict（.attachments）/ .raw.d.attachments / .raw.d.message.attachments
     if isinstance(message, dict):
         items = _entries(message.get("attachments"))
     else:
@@ -1290,44 +1445,415 @@ def _attachments_of(message):
         raw = message.get("raw") if isinstance(message, dict) else getattr(message, "raw", None)
         if isinstance(raw, dict):
             d = raw.get("d") if isinstance(raw.get("d"), dict) else raw
-            items = _entries(d.get("attachments") if isinstance(d, dict) else None)
+            if isinstance(d, dict):
+                items = _entries(d.get("attachments"))
+                if not items and isinstance(d.get("message"), dict):
+                    items = _entries(d["message"].get("attachments"))
     out = []
     for a in items:
         if isinstance(a, dict):
-            url = str(a.get("url") or "").strip()
-            ctype = str(a.get("content_type") or "").strip()
-            name = str(a.get("filename") or "").strip()
+            url = _norm_att_url(a.get("url") or a.get("image_url") or a.get("src"))
+            ctype = str(a.get("content_type") or a.get("type") or "").strip()
+            name = str(a.get("filename") or a.get("name") or "").strip()
         else:
-            url = str(_attr(a, "url") or "").strip()
-            ctype = str(_attr(a, "content_type") or "").strip()
-            name = str(_attr(a, "filename") or "").strip()
+            url = _norm_att_url(_attr(a, "url", "image_url", "src"))
+            ctype = str(_attr(a, "content_type", "type") or "").strip()
+            name = str(_attr(a, "filename", "name") or "").strip()
         if not url:
             continue
         low = ctype.lower()
-        # 明确不是图片的（语音 / 文件 / 视频）不送视觉模型；类型缺省时靠 sniff 兜底
-        if low and "image" not in low and not low.startswith("application/octet-stream"):
+        if not _is_image_mime_or_name(low, name):
             continue
         out.append({"url": url, "filename": name, "content_type": low})
     return out
 
 
-def _sniff_mime(data):
+def _sniff_mime(data, default="image/jpeg"):
+    """按文件头魔数识别图片格式；未命中返回 default。"""
+    if not data or len(data) < 4:
+        return default
     if data[:3] == b"\xff\xd8\xff":
         return "image/jpeg"
     if data[:8] == b"\x89PNG\r\n\x1a\n":
         return "image/png"
     if data[:6] in (b"GIF87a", b"GIF89a"):
         return "image/gif"
-    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return "image/webp"
-    return "image/jpeg"
+    if data[:2] == b"BM":
+        return "image/bmp"
+    if data[:4] in (b"II*\x00", b"MM\x00*"):
+        return "image/tiff"
+    if data[:4] == b"\x00\x00\x01\x00":
+        return "image/x-icon"
+    if len(data) >= 12 and data[4:8] == b"ftyp":
+        brand = data[8:12]
+        if brand in (b"avif", b"avis"):
+            return "image/avif"
+        if brand in (b"heic", b"heix", b"hevc", b"hevx", b"mif1", b"msf1"):
+            return "image/heic"
+    return default
+
+
+def _png_encode_rgba(w, h, rgba):
+    """纯 Python 编码 RGBA 字节为合法 PNG（零第三方依赖）。"""
+    import struct
+    import zlib
+
+    def _chunk(tag, payload):
+        crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
+
+    stride = w * 4
+    rows = bytearray()
+    for y in range(h):
+        rows.append(0)
+        off = y * stride
+        rows.extend(rgba[off:off + stride])
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", ihdr)
+        + _chunk(b"IDAT", zlib.compress(bytes(rows), 6))
+        + _chunk(b"IEND", b"")
+    )
+
+
+def _gif_lzw_decode(raw, min_code_size, need_pixels):
+    """纯 Python GIF LZW 解码，返回调色板索引 bytearray。"""
+    if min_code_size < 2 or min_code_size > 11:
+        return None
+    clear = 1 << min_code_size
+    eoi = clear + 1
+    code_size = min_code_size + 1
+    mask = (1 << code_size) - 1
+    table = [bytes([i]) for i in range(clear)] + [b"", b""]
+    out = bytearray()
+    bit_buf = 0
+    bit_cnt = 0
+    pos = 0
+    nraw = len(raw)
+    prev = None
+
+    while len(out) < need_pixels:
+        while bit_cnt < code_size and pos < nraw:
+            bit_buf |= raw[pos] << bit_cnt
+            bit_cnt += 8
+            pos += 1
+        if bit_cnt < code_size:
+            break
+        code = bit_buf & mask
+        bit_buf >>= code_size
+        bit_cnt -= code_size
+        if code == clear:
+            code_size = min_code_size + 1
+            mask = (1 << code_size) - 1
+            table = [bytes([i]) for i in range(clear)] + [b"", b""]
+            prev = None
+            continue
+        if code == eoi:
+            break
+        if code < len(table):
+            entry = table[code]
+        elif code == len(table) and prev is not None:
+            entry = prev + prev[:1]
+        else:
+            break
+        out.extend(entry)
+        if prev is not None and len(table) < 4096:
+            table.append(prev + entry[:1])
+            if len(table) == (1 << code_size) and code_size < 12:
+                code_size += 1
+                mask = (1 << code_size) - 1
+        prev = entry
+    return out
+
+
+def _gif_first_frame_to_png(data):
+    """纯 Python 提取 GIF 首帧并编码为 PNG（无 PIL/Android 时的零依赖兜底）。"""
+    import struct
+    if not data or len(data) < 14 or data[:6] not in (b"GIF87a", b"GIF89a"):
+        return None
+    sw, sh, packed, _bg, _aspect = struct.unpack_from("<HHBBB", data, 6)
+    if sw <= 0 or sh <= 0 or sw * sh > 16000000:
+        return None
+    pos = 13
+    gct = None
+    if packed & 0x80:
+        gct_len = 3 * (1 << ((packed & 0x07) + 1))
+        if pos + gct_len > len(data):
+            return None
+        gct = data[pos:pos + gct_len]
+        pos += gct_len
+
+    trans_idx = -1
+    n = len(data)
+    while pos < n:
+        b = data[pos]
+        pos += 1
+        if b == 0x3B:
+            return None
+        if b == 0x21:
+            if pos >= n:
+                return None
+            label = data[pos]
+            pos += 1
+            if label == 0xF9 and pos + 5 <= n and data[pos] == 4:
+                gce_flags = data[pos + 1]
+                trans_idx = data[pos + 4] if (gce_flags & 0x01) else -1
+            # 跳过所有子块
+            while pos < n:
+                sz = data[pos]
+                pos += 1
+                if sz == 0:
+                    break
+                pos += sz
+            continue
+        if b == 0x2C:
+            if pos + 9 > n:
+                return None
+            left, top, iw, ih, iflags = struct.unpack_from("<HHHHB", data, pos)
+            pos += 9
+            if iw <= 0 or ih <= 0 or iw * ih > 16000000:
+                return None
+            palette = gct
+            if iflags & 0x80:
+                lct_len = 3 * (1 << ((iflags & 0x07) + 1))
+                if pos + lct_len > n:
+                    return None
+                palette = data[pos:pos + lct_len]
+                pos += lct_len
+            if not palette or pos >= n:
+                return None
+            min_cs = data[pos]
+            pos += 1
+            chunks = bytearray()
+            while pos < n:
+                sz = data[pos]
+                pos += 1
+                if sz == 0:
+                    break
+                chunks.extend(data[pos:pos + sz])
+                pos += sz
+            indices = _gif_lzw_decode(bytes(chunks), min_cs, iw * ih)
+            if not indices:
+                return None
+            # 反交错（若标记了 interlace）
+            if iflags & 0x40:
+                order = []
+                for start, step in ((0, 8), (4, 8), (2, 4), (1, 2)):
+                    order.extend(range(start, ih, step))
+            else:
+                order = range(ih)
+            # 渲染到完整画布（透明背景）
+            canvas = bytearray(sw * sh * 4)
+            plen = len(palette) // 3
+            idx_pos = 0
+            nidx = len(indices)
+            for row_y in order:
+                dy = top + row_y
+                if dy < 0 or dy >= sh:
+                    idx_pos += iw
+                    continue
+                row_off = dy * sw * 4
+                for x in range(iw):
+                    if idx_pos >= nidx:
+                        break
+                    ci = indices[idx_pos]
+                    idx_pos += 1
+                    dx = left + x
+                    if dx < 0 or dx >= sw or ci == trans_idx or ci >= plen:
+                        continue
+                    po = row_off + dx * 4
+                    co = ci * 3
+                    canvas[po] = palette[co]
+                    canvas[po + 1] = palette[co + 1]
+                    canvas[po + 2] = palette[co + 2]
+                    canvas[po + 3] = 255
+            return _png_encode_rgba(sw, sh, canvas)
+        return None
+    return None
+
+
+def _pil_transcode_image(data, fmt="PNG", max_edge=_VISION_MAX_EDGE, max_bytes=None):
+    """用 Pillow 取首帧/转码/降采样（桌面与单测环境可用；Android 上不存在则返 None）。"""
+    try:
+        import io
+        from PIL import Image
+    except Exception:
+        return None
+    try:
+        with Image.open(io.BytesIO(data)) as im:
+            try:
+                im.seek(0)
+            except Exception:
+                pass
+            if max_edge and max(im.size) > max_edge:
+                im = im.copy()
+                im.thumbnail((max_edge, max_edge))
+            if fmt.upper() == "PNG":
+                buf = io.BytesIO()
+                out_im = im.convert("RGBA") if im.mode not in ("RGB", "RGBA") else im
+                out_im.save(buf, format="PNG", optimize=True)
+                raw = buf.getvalue()
+                if max_bytes is None or len(raw) <= max_bytes:
+                    return (raw, "image/png")
+            # 降采样或 PNG 仍超限 → JPEG 逐档压质量
+            if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+                rgba = im.convert("RGBA")
+                bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                bg.paste(rgba, mask=rgba.split()[-1])
+                rgb = bg
+            else:
+                rgb = im.convert("RGB")
+            cur = rgb
+            for scale in (1.0, 0.75, 0.5):
+                if scale < 1.0:
+                    nw = max(64, int(rgb.width * scale))
+                    nh = max(64, int(rgb.height * scale))
+                    cur = rgb.resize((nw, nh))
+                for q in (85, 72, 58, 45):
+                    buf = io.BytesIO()
+                    cur.save(buf, format="JPEG", quality=q)
+                    raw = buf.getvalue()
+                    if max_bytes is None or len(raw) <= max_bytes:
+                        return (raw, "image/jpeg")
+    except Exception:
+        return None
+    return None
+
+
+def _android_transcode_image(data, fmt="PNG", max_edge=_VISION_MAX_EDGE, max_bytes=None):
+    """Android Chaquopy 走原生 BitmapFactory 解码首帧/降采样/压缩（无需 Pillow）。"""
+    try:
+        from java import jclass
+        BF = jclass("android.graphics.BitmapFactory")
+        Bitmap = jclass("android.graphics.Bitmap")
+        Fmt = jclass("android.graphics.Bitmap$CompressFormat")
+        BAOS = jclass("java.io.ByteArrayOutputStream")
+    except Exception:
+        return None
+    bmp = None
+    scaled = None
+    try:
+        opts = BF.Options()
+        opts.inJustDecodeBounds = True
+        BF.decodeByteArray(data, 0, len(data), opts)
+        ow, oh = int(opts.outWidth), int(opts.outHeight)
+        if ow <= 0 or oh <= 0:
+            return None
+        sample = 1
+        if max_edge:
+            while max(ow // sample, oh // sample) > max_edge * 2:
+                sample *= 2
+        opts2 = BF.Options()
+        opts2.inSampleSize = sample
+        bmp = BF.decodeByteArray(data, 0, len(data), opts2)
+        if bmp is None:
+            return None
+        w, h = int(bmp.getWidth()), int(bmp.getHeight())
+        cur = bmp
+        if max_edge and max(w, h) > max_edge:
+            ratio = float(max_edge) / float(max(w, h))
+            nw, nh = max(1, int(w * ratio)), max(1, int(h * ratio))
+            scaled = Bitmap.createScaledBitmap(bmp, nw, nh, True)
+            if scaled is not None:
+                cur = scaled
+        if fmt.upper() == "PNG":
+            baos = BAOS()
+            cur.compress(Fmt.PNG, 100, baos)
+            raw = bytes(baos.toByteArray())
+            if max_bytes is None or len(raw) <= max_bytes:
+                return (raw, "image/png")
+        for q in (85, 72, 58, 45):
+            baos = BAOS()
+            cur.compress(Fmt.JPEG, q, baos)
+            raw = bytes(baos.toByteArray())
+            if max_bytes is None or len(raw) <= max_bytes:
+                return (raw, "image/jpeg")
+    except Exception:
+        return None
+    finally:
+        try:
+            if scaled is not None and scaled is not bmp:
+                scaled.recycle()
+        except Exception:
+            pass
+        try:
+            if bmp is not None:
+                bmp.recycle()
+        except Exception:
+            pass
+    return None
+
+
+def _transcode_image(data, fmt="PNG", max_edge=_VISION_MAX_EDGE, max_bytes=None):
+    """按运行环境尝试转码/降采样：Pillow → Android BitmapFactory。"""
+    res = _pil_transcode_image(data, fmt=fmt, max_edge=max_edge, max_bytes=max_bytes)
+    if res is not None:
+        return res
+    return _android_transcode_image(data, fmt=fmt, max_edge=max_edge, max_bytes=max_bytes)
+
+
+def _prepare_vision_image(data, ctype="", filename="", max_bytes=_VISION_MAX_BYTES):
+    """把下载到的图片字节整理成视觉模型能稳定读懂的 (bytes, mime, note, err)。
+
+    策略：
+      · GIF：提取首帧转 PNG（Pillow / Android BitmapFactory / 纯 Python LZW→PNG 三级兜底）；
+      · WebP：≤max_bytes 直接原样传；超限降采样为 JPEG 并标明；
+      · PNG / JPEG：≤max_bytes 原样传；超限降采样为 JPEG 并标明；
+      · BMP / TIFF / HEIC / AVIF 等：尝试转码 PNG/JPEG，失败给明确原因；
+      · 非图片字节（HTML/错误页/未知二进制）：拒绝并给明确原因，不伪装成 image/jpeg。
+    """
+    if not data:
+        return (None, "", "", "下载内容为空")
+    sniffed = _sniff_mime(data, default="")
+    clean_ct = str(ctype or "").split(";")[0].strip().lower()
+    mime = sniffed or (clean_ct if clean_ct.startswith("image/") else "")
+    if not mime:
+        return (None, "", "", "不是可识别的图片格式")
+
+    # 1) GIF：取首帧转静态 PNG（若首帧仍超限则再降采样 JPEG）
+    if mime == "image/gif":
+        oversized = len(data) > max_bytes
+        res = _transcode_image(data, fmt="PNG", max_edge=_VISION_MAX_EDGE, max_bytes=max_bytes)
+        if res is None:
+            png = _gif_first_frame_to_png(data)
+            if png and len(png) <= max_bytes:
+                res = (png, "image/png")
+            elif png:
+                res = _transcode_image(png, fmt="JPEG", max_edge=_VISION_MAX_EDGE, max_bytes=max_bytes)
+        if res is None:
+            return (None, "", "", "动图首帧提取失败")
+        out_bytes, out_mime = res
+        note = "动图超限已取首帧降采样" if (oversized or out_mime == "image/jpeg") else "已取动图首帧"
+        return (out_bytes, out_mime, note, "")
+
+    # 2) WebP / PNG / JPEG：≤max_bytes 原样直传（WebP 直接传）；超限降采样并说明
+    if mime in ("image/webp", "image/png", "image/jpeg"):
+        if len(data) <= max_bytes:
+            return (data, mime, "", "")
+        res = _transcode_image(data, fmt="JPEG", max_edge=_VISION_MAX_EDGE, max_bytes=max_bytes)
+        if res is not None and len(res[0]) <= max_bytes:
+            return (res[0], res[1], "原图超限已降采样", "")
+        return (None, "", "", "图片超过 %.0fMB 且无法降采样" % (max_bytes / 1048576.0))
+
+    # 3) 其它图片格式（BMP / TIFF / HEIC / AVIF 等）：尽量转码成 PNG/JPEG
+    res = _transcode_image(data, fmt="PNG", max_edge=_VISION_MAX_EDGE, max_bytes=max_bytes)
+    if res is not None and len(res[0]) <= max_bytes:
+        return (res[0], res[1], "已转码", "")
+    return (None, "", "", "暂不支持该图片格式（%s）" % mime)
 
 
 def _image_data_url(url, appid="", filename=""):
-    """下载一张图 → (data_url, 字节数, 名字)；超 10MB / 下载失败返回 None（只 log，不抛）。"""
+    """下载并预处理一张图 → (data_url, 字节数, 名字)；失败返回 None（只 log，不抛）。
+
+    · ≤10MB 的 PNG/JPEG/WebP 原样传；GIF 取首帧转 PNG；
+    · 10MB~30MB 尝试降采样压进 10MB；>30MB 或无法解码/不支持则记原因并返回 None。
+    """
     import base64
     import urllib.request
-    url = str(url or "").strip()
+    url = _norm_att_url(url)
     if not url:
         return None
     name = filename or "图片"
@@ -1338,87 +1864,113 @@ def _image_data_url(url, appid="", filename=""):
                 declared = int(r.headers.get("Content-Length") or 0)
             except Exception:
                 declared = 0
-            if declared > _VISION_MAX_BYTES:
-                log("识图跳过：%s 有 %.1fMB，超过 10MB 上限" % (name, declared / 1048576.0), appid, cat="系统")
+            if declared > _VISION_DOWNLOAD_MAX_BYTES:
+                msg = "图片过大（%.1fMB，超过 30MB 上限）" % (declared / 1048576.0)
+                _vision_meta_set(url, err=msg)
+                log("识图跳过：%s %s" % (name, msg), appid, cat="系统")
                 return None
-            data = r.read(_VISION_MAX_BYTES + 1)
+            data = r.read(_VISION_DOWNLOAD_MAX_BYTES + 1)
     except Exception as e:
+        _vision_meta_set(url, err="图片下载失败")
         log("识图跳过：%s 下载失败 %r" % (name, e), appid, cat="错误")
         return None
-    if len(data) > _VISION_MAX_BYTES:
-        log("识图跳过：%s 超过 10MB 上限（%d 字节）" % (name, len(data)), appid, cat="系统")
+    if len(data) > _VISION_DOWNLOAD_MAX_BYTES:
+        msg = "图片过大（超过 30MB 上限）"
+        _vision_meta_set(url, err=msg)
+        log("识图跳过：%s %s" % (name, msg), appid, cat="系统")
         return None
     if not data:
+        _vision_meta_set(url, err="图片文件为空")
         log("识图跳过：%s 下下来是空文件" % name, appid, cat="系统")
         return None
-    mime = ctype if ctype.startswith("image/") else _sniff_mime(data)
-    return ("data:%s;base64,%s" % (mime, base64.b64encode(data).decode("ascii")), len(data), name)
+    try:
+        out_bytes, mime, note, err = _prepare_vision_image(data, ctype=ctype, filename=name)
+    except Exception as e:
+        _vision_meta_set(url, err="图片处理异常")
+        log("识图跳过：%s 预处理异常 %r" % (name, e), appid, cat="错误")
+        return None
+    if not out_bytes:
+        _vision_meta_set(url, err=err or "图片格式不支持")
+        log("识图跳过：%s %s（%d 字节）" % (name, err or "无法读取", len(data)), appid, cat="系统")
+        return None
+    _vision_meta_set(url, note=note, err="")
+    if note:
+        log("识图预处理：%s（%s，%d KB → %d KB，%s）" % (
+            name, note, max(1, len(data) // 1024), max(1, len(out_bytes) // 1024), mime),
+            appid, cat="系统", lv="detail")
+    return ("data:%s;base64,%s" % (mime, base64.b64encode(out_bytes).decode("ascii")), len(out_bytes), name)
 
 
 def _describe_image(conf, data_url, appid="", name="图片", nbytes=0):
-    """把一张图交给视觉模型看一眼，返回一句描述；失败返回 ""。
+    """把一张图交给视觉模型看一眼，返回一句描述；失败返回 ""（绝不抛异常）。
 
     失败原因必须写进日志（模型不支持图片时接口一般回 400/422 + 一句 image 相关的话）。
+    max_tokens 给到 1200：思考型模型（deepseek-flash 等）会先消耗 reasoning_content，
+    300 容易在思考中途撞上限导致 content 为空。
     """
     import json
     import urllib.error
     import urllib.request
 
-    model = _vision_model(conf)
-    log("识图：%s（%d KB）交给模型 %s" % (name, max(1, nbytes // 1024), model), appid, cat="系统", lv="detail")
-    content = [
-        {"type": "text", "text": _VISION_HINT},
-        {"type": "image_url", "image_url": {"url": data_url}},
-    ]
-    body_obj = _req_body(conf, model, [{"role": "user", "content": content}], 300, 0.3)
-    _log_body(body_obj)
-    body = json.dumps(body_obj).encode("utf-8")
-    req = urllib.request.Request(conf["api"], data=body, method="POST", headers={
-        "Content-Type": "application/json",
-        "Authorization": "Bearer " + conf["key"],
-    })
     try:
-        with urllib.request.urlopen(req, timeout=40) as r:
-            d = json.loads(r.read().decode("utf-8", "replace"))
-    except urllib.error.HTTPError as e:
-        code = int(getattr(e, "code", 0) or 0)
-        detail = ""
+        model = _vision_model(conf)
+        log("识图：%s（%d KB）交给模型 %s" % (name, max(1, nbytes // 1024), model), appid, cat="系统", lv="detail")
+        content = [
+            {"type": "text", "text": _VISION_HINT},
+            {"type": "image_url", "image_url": {"url": data_url}},
+        ]
+        body_obj = _req_body(conf, model, [{"role": "user", "content": content}], 1200, 0.3)
+        _log_body(body_obj)
+        body = json.dumps(body_obj).encode("utf-8")
+        req = urllib.request.Request(conf["api"], data=body, method="POST", headers={
+            "Content-Type": "application/json",
+            "Authorization": "Bearer " + conf["key"],
+        })
         try:
-            detail = e.read().decode("utf-8", "replace")[:300]
-        except Exception:
-            detail = repr(e)
-        low = detail.lower()
-        if code in (400, 413, 415, 422) or "image" in low or "vision" in low:
-            log("识图失败：模型 %s 不支持图片输入（HTTP %d）：%s"
-                % (model, code, detail.replace(chr(10), " ")[:160]), appid, cat="错误")
-        else:
-            log("识图失败：模型 %s 返回 HTTP %d：%s"
-                % (model, code, detail.replace(chr(10), " ")[:160]), appid, cat="错误")
-        return ""
-    except Exception as e:
-        log("识图失败：%r（模型 %s）" % (e, model), appid, cat="错误")
-        return ""
-    try:
-        desc = _extract_text((d.get("choices") or [{}])[0].get("message") or {})
-    except Exception:
-        desc = ""
-    if not desc:
-        log("识图失败：模型 %s 返回里没有 content" % model, appid, cat="错误")
-        return ""
-    desc = desc.replace(chr(10), " ").strip()
-    # 有的接口对图片只回 200 + 一句「我看不到这张图」：那也是不支持图片输入，得写进日志
-    low = desc.lower()
-    for bad in (
-        "无法查看这张图片", "无法查看图片", "看不到这张图", "无法看到这张图",
-        "不支持图片", "无法识别图片", "无法查看图片内容",
-        "cannot see the image", "cannot view the image", "can't see the image",
-        "unable to view the image", "does not support image", "cannot see this image",
-    ):
-        if bad in low:
-            log("识图失败：模型 %s 不支持图片输入（HTTP 200，模型回答：%s）"
-                % (model, desc[:60]), appid, cat="错误")
+            with urllib.request.urlopen(req, timeout=40) as r:
+                d = json.loads(r.read().decode("utf-8", "replace"))
+        except urllib.error.HTTPError as e:
+            code = int(getattr(e, "code", 0) or 0)
+            detail = ""
+            try:
+                detail = e.read().decode("utf-8", "replace")[:300]
+            except Exception:
+                detail = repr(e)
+            low = detail.lower()
+            if code in (400, 413, 415, 422) or "image" in low or "vision" in low:
+                log("识图失败：模型 %s 不支持图片输入（HTTP %d）：%s"
+                    % (model, code, detail.replace(chr(10), " ")[:160]), appid, cat="错误")
+            else:
+                log("识图失败：模型 %s 返回 HTTP %d：%s"
+                    % (model, code, detail.replace(chr(10), " ")[:160]), appid, cat="错误")
             return ""
-    return desc
+        except Exception as e:
+            log("识图失败：%r（模型 %s）" % (e, model), appid, cat="错误")
+            return ""
+        try:
+            desc = _extract_text((d.get("choices") or [{}])[0].get("message") or {})
+        except Exception:
+            desc = ""
+        if not desc:
+            log("识图失败：模型 %s 返回里没有 content" % model, appid, cat="错误")
+            return ""
+        desc = desc.replace(chr(10), " ").strip()
+        # 有的接口对图片只回 200 + 一句「我看不到这张图」：那也是不支持图片输入，得写进日志
+        low = desc.lower()
+        for bad in (
+            "无法查看这张图片", "无法查看图片", "看不到这张图", "无法看到这张图",
+            "不支持图片", "无法识别图片", "无法查看图片内容",
+            "cannot see the image", "cannot view the image", "can't see the image",
+            "unable to view the image", "does not support image", "cannot see this image",
+        ):
+            if bad in low:
+                log("识图失败：模型 %s 不支持图片输入（HTTP 200，模型回答：%s）"
+                    % (model, desc[:60]), appid, cat="错误")
+                return ""
+        return desc
+    except Exception as e:
+        log("识图异常：%r" % e, appid, cat="错误")
+        return ""
 
 
 def verify_reasoning_effort(api, key, model, effort, base_dir=""):
@@ -1493,65 +2045,82 @@ def verify_reasoning_effort(api, key, model, effort, base_dir=""):
 
 
 async def _vision_suffix(appid, conf, images, prefetched=None):
-    """这一条消息里的图 → 要拼进上下文的一段话；读不出来就返回空串（按纯文本走）。
+    """这一条消息里的图 → 要拼进上下文的一段话；绝不返回空串、绝不抛异常。
 
-    多图只识第一张：一条消息里连发几张时，后面的只记日志不送模型（省一次调用，
-    也不让上下文被同一张桌子的不同角度占满）。
+    · 识图成功 → 「（图里是：…）」；若降采样/取首帧有说明则附在句内。
+    · 下载失败 / 格式不支持 / 识图失败 → 明确事实句「（对方发了一张图片，但这次图片没能读到…）」，
+      避免主模型收到空消息误以为用户发了空白内容。
+    · 多图只识第一张：一条消息里连发几张时，后面的只记日志不送模型。
     """
+    if not images:
+        return ""
     if len(images) > 1:
         log("识图：这一条有 %d 张图，只识第一张，其余忽略：%s" % (
             len(images),
             ", ".join((x.get("filename") or "图片") for x in images[1:4])[:80],
         ), appid, cat="系统", lv="detail")
     got = []
+    fail_reason = ""
     for a in images[:1]:
-        url = str(a.get("url") or "").strip()
-        if prefetched is not None and url in prefetched:
+        url = _norm_att_url(a.get("url"))
+        raw_url = str(a.get("url") or "").strip()
+        if prefetched is not None and raw_url in prefetched:
+            part = prefetched[raw_url]
+        elif prefetched is not None and url in prefetched:
             part = prefetched[url]
         else:
-            part = await asyncio.to_thread(
-                _image_data_url, a.get("url"), appid, a.get("filename") or ""
-            )
+            try:
+                part = await asyncio.to_thread(
+                    _image_data_url, raw_url or url, appid, a.get("filename") or ""
+                )
+            except Exception as e:
+                log("识图跳过：%s 下载异常 %r" % (a.get("filename") or "图片", e), appid, cat="错误")
+                part = None
+                fail_reason = "图片下载失败"
+        meta = _vision_meta_get(url) or _vision_meta_get(raw_url)
         if part:
-            got.append(part)
+            got.append((part, meta.get("note") or ""))
+        elif not fail_reason:
+            fail_reason = meta.get("err") or ""
     if not got:
-        return ""
+        if fail_reason:
+            return chr(10) + "（对方发了一张图片，但这次图片没能读到：%s）" % fail_reason
+        return chr(10) + _VISION_FAIL_FACT
     descs = []
-    for data_url, nbytes, name in got:
+    for (data_url, nbytes, name), note in got:
         t0 = time.time()
-        desc = await asyncio.to_thread(_describe_image, conf, data_url, appid, name, nbytes)
+        try:
+            desc = await asyncio.to_thread(_describe_image, conf, data_url, appid, name, nbytes)
+        except Exception as e:
+            log("识图异常：%r" % e, appid, cat="错误")
+            desc = ""
         if desc:
             log("识图成功（%.1fs）：%s" % (time.time() - t0, desc[:60]), appid, cat="系统")
+            if note and "降采样" in note:
+                desc = "%s（%s）" % (desc, note)
             descs.append(desc)
     if not descs:
-        return ""
+        return chr(10) + _VISION_FAIL_FACT
     return chr(10) + "（图里是：" + "；".join(descs) + "）"
 
 
 def _persona(botdir):
     """人格正文：优先 bot 目录下的 persona.txt（Kotlin 侧选中时写好的那份），
     没有就按 persona_name.txt 去 files/personas/ 找 —— 自定义人格（导入的 md/txt）
-    就落在那里，名字可能带「自定义：」前缀。"""
-    try:
-        with open(os.path.join(botdir, "persona.txt"), encoding="utf-8") as f:
-            text = f.read().strip()
-        if text:
-            return text
-    except Exception:
-        pass
-    try:
-        with open(os.path.join(botdir, "persona_name.txt"), encoding="utf-8") as f:
-            name = f.read().strip().replace(_CUSTOM_PREFIX, "").strip()
-        if name:
-            # botdir = <files>/localbot/<appid>；自定义人格在 <files>/personas/
-            files_dir = os.path.dirname(os.path.dirname(os.path.abspath(botdir)))
-            for base in (files_dir, os.path.dirname(os.path.abspath(botdir))):
-                path = os.path.join(base, "personas", name + ".txt")
-                if os.path.isfile(path):
-                    with open(path, encoding="utf-8") as f:
-                        return f.read().strip()
-    except Exception:
-        pass
+    就落在那里，名字可能带「自定义：」前缀。走 mtime+size+ino 缓存。"""
+    text = _load_text_cached(os.path.join(botdir, "persona.txt"), "").strip()
+    if text:
+        return text
+    raw_name = _load_text_cached(os.path.join(botdir, "persona_name.txt"), "").strip()
+    name = raw_name.replace(_CUSTOM_PREFIX, "").strip()
+    if name:
+        # botdir = <files>/localbot/<appid>；自定义人格在 <files>/personas/
+        files_dir = os.path.dirname(os.path.dirname(os.path.abspath(botdir)))
+        for base in (files_dir, os.path.dirname(os.path.abspath(botdir))):
+            path = os.path.join(base, "personas", name + ".txt")
+            body = _load_text_cached(path, "").strip()
+            if body:
+                return body
     return ""
 
 
@@ -1646,11 +2215,10 @@ def _strip_tier(name):
 
 def _persona_name(botdir):
     """persona_name.txt 里的角色名（去掉「自定义：」前缀与 -完整/-精华/-精简 后缀）。"""
-    try:
-        with open(os.path.join(_bot_root(botdir), "persona_name.txt"), encoding="utf-8") as f:
-            name = f.read().strip().replace(_CUSTOM_PREFIX, "").strip()
-    except Exception:
+    raw = _load_text_cached(os.path.join(_bot_root(botdir), "persona_name.txt"), "").strip()
+    if not raw:
         return ""
+    name = raw.replace(_CUSTOM_PREFIX, "").strip()
     return _strip_tier(name)
 
 
@@ -1662,17 +2230,13 @@ _persona_meta_missing_logged = set()
 
 def _persona_meta(botdir):
     """<botdir>/persona_meta.json 的 dict；文件缺失 / 读坏 / 不是对象 → {}（调用方回退旧行为）。"""
-    d = _load_json(os.path.join(_bot_root(botdir), "persona_meta.json"), {})
+    d = _load_json_cached(os.path.join(_bot_root(botdir), "persona_meta.json"), {})
     return d if isinstance(d, dict) else {}
 
 
 def _persona_name_raw(botdir):
     """persona_name.txt 的原文（只去空白）：「自定义：」前缀本身就是自定义人格的证据。"""
-    try:
-        with open(os.path.join(_bot_root(botdir), "persona_name.txt"), encoding="utf-8") as f:
-            return f.read().strip()
-    except Exception:
-        return ""
+    return _load_text_cached(os.path.join(_bot_root(botdir), "persona_name.txt"), "").strip()
 
 
 # 命中内置预设只记一次（每 bot 每进程）：真机复盘要看得见「命中预设」，
@@ -1850,7 +2414,7 @@ _PRESET_GREETINGS = {
 
 def _aliases(botdir):
     """{"master": …, "others": …}；文件缺失/解析失败/结构不对一律当空。"""
-    d = _load_json(_bot_words_paths(botdir)[0], {})
+    d = _load_json_cached(_bot_words_paths(botdir)[0], {})
     al = d.get("aliases") if isinstance(d, dict) else None
     out = {}
     if isinstance(al, dict):
@@ -2471,7 +3035,7 @@ def _master_guard_on(base_dir=""):
 
     关掉只是不做发送前的文本替换；_words_rules 那条注入规则照样生效。
     """
-    c = _load_json(os.path.join(str(base_dir or _base_dir or ""), "llm.json"), {}) or {}
+    c = _load_json_cached(os.path.join(str(base_dir or _base_dir or ""), "llm.json"), {}) or {}
     v = c.get("master_word_guard")
     if isinstance(v, bool):
         return v
@@ -2550,7 +3114,7 @@ def _est_tokens(text):
 
 def _ctx_window(base_dir=""):
     """context_window：落盘在 llm.json，默认 131072（单位 token，估算阈值基数）。"""
-    c = _load_json(os.path.join(base_dir or _base_dir, "llm.json"), {}) or {}
+    c = _load_json_cached(os.path.join(base_dir or _base_dir, "llm.json"), {}) or {}
     try:
         w = int(c.get("context_window") or _DEFAULT_WINDOW)
     except Exception:
@@ -2565,7 +3129,7 @@ def _summary_path(botdir, key):
 
 
 def _summary_of(botdir, key):
-    d = _load_json(_summary_path(botdir, key), {})
+    d = _load_json_cached(_summary_path(botdir, key), {})
     return d if isinstance(d, dict) else {}
 
 
@@ -3418,14 +3982,25 @@ def _build_messages(botdir, key, who, text, first=False, search_hint=False,
     if summary:
         msgs.append({"role": "system",
                      "content": "（此前对话摘要：%s）" % summary})
-    for r in (_memory(botdir).get(key) or [])[-_SUMMARY_KEEP:]:
+    cur_content = ("%s：%s" % (who, text)) if who else text
+    rows = list(_memory(botdir).get(key) or [])
+    # 记忆末条若已是当前这条 user（例如先 _remember 再 _build_messages），剔掉这一条再取最近 N 条，
+    # 避免把当前用户消息发两遍给模型。
+    if rows:
+        try:
+            last_role, last_content = rows[-1][0], rows[-1][1]
+            if last_role == "user" and isinstance(last_content, str) and last_content == cur_content:
+                rows.pop()
+        except Exception:
+            pass
+    for r in rows[-_SUMMARY_KEEP:]:
         try:
             role, content = r[0], r[1]
         except Exception:
             continue
         if role in ("user", "assistant") and isinstance(content, str):
             msgs.append({"role": role, "content": content})
-    msgs.append({"role": "user", "content": ("%s：%s" % (who, text)) if who else text})
+    msgs.append({"role": "user", "content": cur_content})
     return msgs
 
 
@@ -5187,11 +5762,12 @@ def _video_block(appid, botdir, text):
 
     只有「本 bot 已经决定回这一句」之后才会走到这里（_reply 里调用），
     所以没叫本 bot 的消息带着链接也不会发出任何请求。
+    先做纯内存链接正则匹配，没视频链接就不碰磁盘配置。
     """
-    if not _video_enabled(botdir):
-        return ""
     links = _video_links(text)
     if not links:
+        return ""
+    if not _video_enabled(botdir):
         return ""
     _video_budget.deadline = time.time() + _VIDEO_BUDGET
     blocks = []
@@ -5732,7 +6308,7 @@ class _GroupMsg:
                      d.message.author.member_openid / d.message.author.user_openid
     """
 
-    __slots__ = ("id", "content", "group_openid", "author", "mentions", "_api", "raw")
+    __slots__ = ("id", "content", "group_openid", "author", "mentions", "attachments", "_api", "raw")
 
     class _Author:
         __slots__ = ("member_openid", "user_openid", "id", "bot", "username")
@@ -5775,6 +6351,9 @@ class _GroupMsg:
         # 被 @ 的人（含 bot）在 d.mentions / d.message.mentions；拿不到就是空表
         self.mentions = (_entries(inner.get("mentions")) or _entries(d.get("mentions"))
                          or _entries(p.get("mentions")))
+        # 附件：d.message.attachments → d.attachments → p.attachments
+        self.attachments = (_entries(inner.get("attachments")) or _entries(d.get("attachments"))
+                            or _entries(p.get("attachments")))
 
 
 def _install_group_message_parser():
@@ -5848,7 +6427,7 @@ def _group_conf_path(botdir, gid):
 def _file_stamp(path):
     try:
         st = os.stat(path)
-        return (st.st_mtime_ns, st.st_size)
+        return (st.st_mtime_ns, st.st_size, st.st_ino)
     except OSError:
         return None
 
@@ -6038,9 +6617,8 @@ def _group_quota_take(botdir, gid, limit):
     path = _group_quota_path(botdir)
     today = _day_str()
     with _group_lock:
-        d = _load_json(path, {})
-        if not isinstance(d, dict):
-            d = {}
+        raw_d = _load_json_cached(path, {})
+        d = dict(raw_d) if isinstance(raw_d, dict) else {}
         row = d.get(gid)
         used = 0
         if isinstance(row, dict) and str(row.get("date") or "") == today:
@@ -6055,7 +6633,7 @@ def _group_quota_take(botdir, gid, limit):
         for other in [k for k, v in d.items()
                       if not isinstance(v, dict) or str(v.get("date") or "") < keep]:
             d.pop(other, None)
-        _save_json(path, d)
+        _save_json(path, d, cache_obj=True)
     return True, used + 1
 
 
@@ -6177,7 +6755,7 @@ def _own_ids_path(botdir):
 
 
 def _own_ids(botdir):
-    d = _load_json(_own_ids_path(botdir), {})
+    d = _load_json_cached(_own_ids_path(botdir), {})
     rows = d.get("ids") if isinstance(d, dict) else None
     return set(str(x) for x in rows) if isinstance(rows, list) else set()
 
@@ -6310,7 +6888,7 @@ def _known_bots_path(botdir):
 
 
 def _known_bots(botdir):
-    d = _load_json(_known_bots_path(botdir), {})
+    d = _load_json_cached(_known_bots_path(botdir), {})
     rows = d.get("bots") if isinstance(d, dict) else None
     return set(str(x) for x in rows) if isinstance(rows, list) else set()
 
@@ -6330,7 +6908,7 @@ def _own_author_path(botdir):
 
 
 def _own_author(botdir):
-    d = _load_json(_own_author_path(botdir), {})
+    d = _load_json_cached(_own_author_path(botdir), {})
     rows = d.get("ids") if isinstance(d, dict) else None
     return set(str(x) for x in rows) if isinstance(rows, list) else set()
 
@@ -7076,9 +7654,9 @@ def _int_or(v, default, lo=0, hi=10 ** 6):
 def _gate_conf(base_dir=""):
     """群聊总模型的全局开关（llm.json 的 6 个键，键名由 Kotlin 侧写）。
 
-    每条消息现读、不缓存：启停 bot、改开关之后，下一条消息就要按新配置走。
+    走 _load_json_cached（mtime+size+ino 失效）：启停 bot、改开关之后下一条消息立刻生效。
     """
-    c = _load_json(os.path.join(str(base_dir or _base_dir or ""), "llm.json"), {}) or {}
+    c = _load_json_cached(os.path.join(str(base_dir or _base_dir or ""), "llm.json"), {}) or {}
     out = dict(_GATE_DEFAULTS)
     v = c.get("gate_enabled")
     if isinstance(v, bool):
@@ -7534,16 +8112,32 @@ def _gate_level(gid, gconf, base_level=""):
     return lv, n
 
 
+_GATE_SPOKEN_MAX = 500      # _gate_state["spoken"] 常驻上限，防长跑内存增长
+_GATE_SPOKEN_TTL = 600.0    # 超过 10 分钟的互斥记录可安全淘汰（互斥窗口仅 3 秒）
+
+
 def _speech_mark(skey, appid, name, text=""):
     """本轮最后一次 bot 发言成功（延迟期间的「抢先」判断用它）。
 
     skey = 本轮的会话键（_session_key，与 gid 无关）：两个 bot 的 group_openid 不同，
     按 gid 存就永不命中 —— 1.0.9 的群级互斥正是这么失效的。
     """
+    now = time.time()
     with _gate_lock:
-        _gate_state["spoken"][skey] = {
+        spoken = _gate_state["spoken"]
+        spoken[skey] = {
             "appid": str(appid or ""), "name": str(name or ""),
-            "text": str(text or ""), "ts": time.time()}
+            "text": str(text or ""), "ts": now}
+        if len(spoken) > _GATE_SPOKEN_MAX:
+            stale = [k for k, v in spoken.items()
+                     if now - float((v or {}).get("ts") or 0.0) > _GATE_SPOKEN_TTL]
+            for k in stale:
+                spoken.pop(k, None)
+            if len(spoken) > _GATE_SPOKEN_MAX:
+                excess = len(spoken) - _GATE_SPOKEN_MAX
+                oldest = sorted(spoken.items(), key=lambda kv: float((kv[1] or {}).get("ts") or 0.0))
+                for k, _v in oldest[:excess]:
+                    spoken.pop(k, None)
 
 
 _GROUP_MUTEX_SEC = 3.0      # 群级互斥：本群 3 秒内已经有本机别的 bot 发言成功 → 本轮放弃
@@ -8177,16 +8771,14 @@ def _sticker_self_fact(hits):
 
 
 def _is_image_attachment(att):
-    """只处理带 url 的图片附件（排除语音/文件/视频，与 _attachments_of 同一口径）。"""
+    """只处理带 url 的图片/表情包附件（排除语音/视频/非图文件，与 _attachments_of 同一口径）。"""
     if not isinstance(att, dict):
         return False
-    url = str(att.get("url") or "").strip()
+    url = _norm_att_url(att.get("url") or att.get("image_url") or att.get("src"))
     if not url:
         return False
-    low = str(att.get("content_type") or "").strip().lower()
-    if low and "image" not in low and not low.startswith("application/octet-stream"):
-        return False
-    return True
+    return _is_image_mime_or_name(att.get("content_type") or att.get("type") or "",
+                                  att.get("filename") or att.get("name") or "")
 
 
 async def _sticker_self_identify(appid, botdir, images, prefetched=None):
@@ -9166,7 +9758,8 @@ _GM_MSG_IDX_MINE = "mine:"
 _GM_SKIP_ADDR = "群管理：#%s 不是叫本 bot，跳过"
 
 _gm_lock = threading.RLock()
-_gm_conf_cache = {}       # (path, stamp) -> 归一后的规则
+_GM_CONF_CACHE_MAX = 256
+_gm_conf_cache = collections.OrderedDict()  # cache_key -> ((gid_stamp, def_stamp), 归一后的规则)
 _gm_names = {}            # (botdir, gid) -> 群名
 _gm_claims = {}           # (正文哈希前16, 30 秒桶) -> {"owner","name","ts"}
 _gm_sent = {}             # appid -> {gid: 本 bot 刚发出的 msg_id}（#撤回 用）
@@ -9248,11 +9841,30 @@ def _gm_conf_of(raw, base_welcome=None):
     }
 
 
+def _gm_default_path(botdir):
+    return os.path.join(_bot_root(botdir), _GM_DIR, "_default.json")
+
+
 def _gm_default_welcome(botdir):
     """<botdir>/group_admin/_default.json 的 welcome（界面写的 bot 级进群欢迎）；没有 → None。"""
-    d = _load_json(os.path.join(_bot_root(botdir), _GM_DIR, "_default.json"), {})
+    d = _load_json_cached(_gm_default_path(botdir), {})
     w = d.get("welcome") if isinstance(d, dict) else None
     return w if isinstance(w, dict) else None
+
+
+def _gm_conf_cache_put(cache_key, stamp_pair, conf):
+    with _gm_lock:
+        _gm_conf_cache[cache_key] = (stamp_pair, conf)
+        if hasattr(_gm_conf_cache, "move_to_end"):
+            _gm_conf_cache.move_to_end(cache_key)
+        while len(_gm_conf_cache) > _GM_CONF_CACHE_MAX:
+            if hasattr(_gm_conf_cache, "popitem"):
+                try:
+                    _gm_conf_cache.popitem(last=False)
+                except TypeError:
+                    _gm_conf_cache.pop(next(iter(_gm_conf_cache)), None)
+            else:
+                _gm_conf_cache.pop(next(iter(_gm_conf_cache)), None)
 
 
 def group_admin_conf(botdir, gid):
@@ -9260,25 +9872,42 @@ def group_admin_conf(botdir, gid):
 
     全量 gid 找不到时再试前 8 位（与 _group_owner 的同一套兼容写法）。
     群文件里没有 welcome → 用 _default.json 的 bot 级默认（欢迎语是 bot 级配置）。
+    群文件与 _default.json 均按 (mtime_ns, size, ino) 联合缓存，任一改动立刻失效，
+    缓存总量受 _GM_CONF_CACHE_MAX 封顶。
     """
-    for name in (str(gid or "").strip(), str(gid or "").strip()[:8]):
+    def_path = _gm_default_path(botdir)
+    def_stamp = _file_stamp(def_path)
+    gid_s = str(gid or "").strip()
+    names = (gid_s, gid_s[:8]) if len(gid_s) > 8 else (gid_s,)
+    for name in names:
         path = _gm_conf_path(botdir, name)
         if not path:
             continue
         stamp = _file_stamp(path)
         if stamp is None:
             continue
-        key = (path, stamp)
+        stamp_pair = (stamp, def_stamp)
         with _gm_lock:
-            hit = _gm_conf_cache.get(key)
-        if hit is not None:
-            return hit
-        # bot 级默认只在 miss 时读盘：缓存命中不付这次 open+parse（每条群消息都走这里）
-        conf = _gm_conf_of(_load_json(path, None), _gm_default_welcome(botdir))
-        with _gm_lock:
-            _gm_conf_cache[key] = conf
+            hit = _gm_conf_cache.get(path)
+            if hit is not None and hit[0] == stamp_pair:
+                if hasattr(_gm_conf_cache, "move_to_end"):
+                    _gm_conf_cache.move_to_end(path)
+                return hit[1]
+        conf = _gm_conf_of(_load_json_cached(path, None), _gm_default_welcome(botdir))
+        _gm_conf_cache_put(path, stamp_pair, conf)
         return conf
-    return _gm_conf_of(None, _gm_default_welcome(botdir))
+    # 无独立群规则文件时，按 _default.json 缓存默认规则，避免每条群消息重复解析
+    miss_key = ("_default", def_path)
+    stamp_pair = (None, def_stamp)
+    with _gm_lock:
+        hit = _gm_conf_cache.get(miss_key)
+        if hit is not None and hit[0] == stamp_pair:
+            if hasattr(_gm_conf_cache, "move_to_end"):
+                _gm_conf_cache.move_to_end(miss_key)
+            return hit[1]
+    conf = _gm_conf_of(None, _gm_default_welcome(botdir))
+    _gm_conf_cache_put(miss_key, stamp_pair, conf)
+    return conf
 
 
 # ── 关键词初筛（归一化）─────────────────────────────
@@ -11431,9 +12060,10 @@ async def _handle_group(appid, botdir, message, tag):
         return
 
     # ── 群内互相可见：先把这一条记进群上下文（真人 [作者 名字]，bot [名字]）
+    _ctx_body = body or ("（发了一张图片）" if _attachments_of(message) else "")
     _ctx_note(appid, gid,
               ("[%s]" % from_name) if from_bot else ("[作者 %s]" % _author_label(botdir, author_oid)),
-              body, bot=from_bot)
+              _ctx_body, bot=from_bot)
     echo = _is_echo(appid, gid, text)
     if echo:
         # 自己刚说的话被推回来：这是「自己的 author id」唯一可靠的来源。
@@ -11699,8 +12329,9 @@ async def _handle_group(appid, botdir, message, tag):
     _arc_put(botdir, "group", gid, (author_oid or ""), body)
     try:
         _note_chat(botdir, "group", gid)
-        for _id in _author_ids(message):
-            _note_sender(botdir, _id, gid)
+        _sids = _author_ids(message)
+        if _sids:
+            _note_sender(botdir, _sids[0], gid)
     except Exception as e:
         log("采集 openid 失败（忽略）：%r" % e, appid, cat="错误")
     # 图片附件：这一条消息可能同时带图（QQ 把图放在 attachments 里带 url）
@@ -11936,12 +12567,14 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
             )
             if extra:
                 incoming = incoming + extra
-    # 「第一句」要在丢进记忆之前判：_remember 之后 key 下就已经有这条了
+    # 「第一句」要在写进记忆之前判；本轮 user 与 assistant 合并成一次紧凑落盘（去掉两次全量 indent=1 dump）
     first = not (_memory(botdir).get(key) or [])
-    if incoming:
-        _remember(botdir, key, "user", ("%s：%s" % (who, incoming)) if who else incoming, who)
+    user_entry = ("user", ("%s：%s" % (who, incoming)) if who else incoming, who) if incoming else None
     if conf is None:
+        if user_entry:
+            _remember_many(botdir, key, [user_entry])
         return "（本机模式连通测试）收到：%s" % (incoming or "")[:40]
+    user_saved = False
     try:
         # 上下文压缩：达到窗口 75% 才压一次（压完这次不再压，见 _maybe_compress）
         await _maybe_compress(botdir, key, appid)
@@ -12087,7 +12720,9 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
             if not parts:
                 if pick:
                     _sticker_pending.set(pick)
-                    _sticker_remember(botdir, key)
+                    _remember_many(botdir, key, ([user_entry] if user_entry else []) + [("assistant", "（发了个表情）", "")])
+                    _arc_reply_by_key(botdir, key, "（发了个表情）")
+                    user_saved = True
                     log("表情：正文只剩标记，只发图（%s）" % pick["id"], appid, cat="回复", lv="detail")
                     return ""
                 log("出站清洗：内容为空，丢弃", appid, cat="回复")
@@ -12124,7 +12759,9 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
                 if pick:
                     # 正文只剩标记：只发图。记忆里留一句占位，下一轮才知道它「说过话」。
                     _sticker_pending.set(pick)
-                    _sticker_remember(botdir, key)
+                    _remember_many(botdir, key, ([user_entry] if user_entry else []) + [("assistant", "（发了个表情）", "")])
+                    _arc_reply_by_key(botdir, key, "（发了个表情）")
+                    user_saved = True
                     log("表情：正文只剩标记，只发图（%s）" % pick["id"], appid, cat="回复", lv="detail")
                     return ""
                 log("出站清洗：内容为空，丢弃", appid, cat="回复")
@@ -12145,13 +12782,17 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
                     text = fixed
         if pick:
             _sticker_pending.set(pick)      # 交给发送方：文字先发，图后发
-        _remember(botdir, key, "assistant", text)
+        _remember_many(botdir, key, ([user_entry] if user_entry else []) + [("assistant", text, "")])
+        user_saved = True
         # 存档：把这一轮发出去的话补到「刚收到那条」的 reply_text 上（一行 = 原文 ⇢ 回复）
         _arc_reply_by_key(botdir, key, text)
         return text
     except Exception as e:
         log("调模型失败：%r" % e, appid, cat="错误")
         return "（模型调用失败：%s）" % str(e)[:60]
+    finally:
+        if user_entry and not user_saved:
+            _remember_many(botdir, key, [user_entry])
 
 
 
