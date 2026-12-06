@@ -428,6 +428,21 @@ object BotStore {
         }
 
     /**
+     * 允许多条连发（默认开）：一次回复可拆成几条发送，由 bot 自行决定。
+     *
+     * 与 [masterWordGuard] 同一套写法：缺键 → true（别让 getString 的默认值盖掉用户显式关闭）。
+     * prefs 存一份给界面读，llm.json 里再写一份 multi_reply_enabled（Python 侧每条消息现读文件，不用重启）。
+     */
+    var Context.multiReplyEnabled: Boolean
+        get() = sp(this).let {
+            !it.contains("multi_reply_enabled") ||
+                it.getString("multi_reply_enabled", "1").orEmpty().trim() != "0"
+        }
+        set(v) {
+            sp(this).edit().putString("multi_reply_enabled", if (v) "1" else "0").apply()
+        }
+
+    /**
      * 允许 bot 自己发表情（默认开）：二级页「表情 / 图片库」顶部那个开关。
      *
      * 与 [masterWordGuard] 同一套写法：缺键 → true（别让 getString 的默认值盖掉用户显式关闭）。
@@ -686,6 +701,8 @@ object BotStore {
             .put("reply_delay_max_ms", ctx.replyDelayMaxMs)
             // 非主人不称呼主人（默认 true）：false = 只注入规则、不替换「主人」
             .put("master_word_guard", ctx.masterWordGuard)
+            // 允许多条连发（默认 true）：开启时允许一次回复拆成最多 3 条发送
+            .put("multi_reply_enabled", ctx.multiReplyEnabled)
             // 允许 bot 自己发表情（默认 true）：图片库本身在 <botdir>/stickers/
             .put("sticker_enabled", ctx.stickerEnabled)
             // 发图节奏：隔几条回复发一张（-1 = 模型判断）/ 同一张图冷却多少分钟

@@ -90,6 +90,7 @@ async def fake_reply(appid, botdir, key, who, incoming, images=None, extra_sys="
 
 br._gate_model = fake_gate_model
 br._reply = fake_reply
+br._TURN_SILENCE_SEC = 0.0  # 本脚本逐条串行调用 _handle_group 测总模型与 41 条上限，不测静默等待
 
 
 def write_llm(**over):

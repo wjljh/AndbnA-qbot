@@ -52,6 +52,7 @@ import com.wjljh.andbna.local.BotStore.dailyLimit
 import com.wjljh.andbna.local.BotStore.humanHourlyLimit
 import com.wjljh.andbna.local.BotStore.llmJudgeLevel
 import com.wjljh.andbna.local.BotStore.masterWordGuard
+import com.wjljh.andbna.local.BotStore.multiReplyEnabled
 import com.wjljh.andbna.local.BotStore.nameHitAsCall
 import com.wjljh.andbna.local.BotStore.replyDelayMaxMs
 import com.wjljh.andbna.local.BotStore.replyDelayMinMs
@@ -535,6 +536,9 @@ private class SettingsVm(val ctx: Context, val scope: CoroutineScope) {
     /** 非主人不称呼主人（默认开）：false = 只注入规则，不把「主人」换成配置的称呼 */
     var masterGuard by mutableStateOf(ctx.masterWordGuard)
 
+    /** 允许多条连发（默认开）：一次回复可拆成最多 3 条发送，间隔 1~2 秒 */
+    var multiReply by mutableStateOf(ctx.multiReplyEnabled)
+
     val turnValues = listOf(3, 6, 10, 20)
     val turnLabels = listOf("3", "6", "10", "20")
     val silenceValues = listOf(5, 10, 30, 60)
@@ -593,6 +597,17 @@ private class SettingsVm(val ctx: Context, val scope: CoroutineScope) {
             { ctx.masterWordGuard = on },
             if (on) "非主人不称呼主人：开启，「主人」换成你配的称呼"
             else "非主人不称呼主人：关闭，只提示不改字",
+        )
+    }
+
+    /**
+     * 切「允许多条连发」：prefs + llm.json 各一份，Python 侧每条消息重读文件 —— 不用重启 bot。
+     */
+    fun switchMultiReply(on: Boolean) {
+        multiReply = on
+        persistBotChat(
+            { ctx.multiReplyEnabled = on },
+            if (on) "允许多条连发：已开启" else "允许多条连发：已关闭",
         )
     }
 
@@ -839,6 +854,13 @@ private fun MiuixSettingsBody(
                 )
             }
             SettingsMiuixGroup {
+                SwitchPreference(
+                    title = "允许多条连发",
+                    summary = "一次回复可拆成几条发送，由 bot 自行决定",
+                    startAction = { SettingsRowIcon(Icons.Filled.Forum) },
+                    checked = vm.multiReply,
+                    onCheckedChange = { vm.switchMultiReply(it) },
+                )
                 SwitchPreference(
                     title = "非主人不称呼主人",
                     summary = "对方不是主人时，「主人」换成你配的称呼",

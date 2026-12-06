@@ -390,6 +390,10 @@ def _llm_conf(base_dir):
     s_fields = str(c.get("search_fields") or "").strip() or "results[].title,url,summary"
     # 余额接口地址只在特殊场景手填（中转站 / 验收时造坏地址）；留空按 api 推导
     balance_api = str(c.get("balance_api") or "").strip()
+    mr = c.get("multi_reply_enabled")
+    if isinstance(mr, str):
+        mr = mr.strip().lower() not in ("", "0", "false", "no", "off")
+    multi_reply_enabled = True if mr is None else bool(mr)
     if not api or not key:
         return None
     if not api.endswith("/chat/completions"):
@@ -403,7 +407,8 @@ def _llm_conf(base_dir):
             "search_auto_decide": auto_decide,
             "search_provider": provider, "search_base": s_base,
             "search_auth": s_auth, "search_fields": s_fields,
-            "balance_api": balance_api}
+            "balance_api": balance_api,
+            "multi_reply_enabled": multi_reply_enabled}
 
 
 # 槽位 → 取值字段：reply 就是主模型本身，其余四个留空即回落主模型。
@@ -893,6 +898,367 @@ async def _should_reply(conf, text, level=""):
         hit = lv != "conservative"
         log("判定失败（%s 档按「%s」处理）：%r" % (lv, "接" if hit else "不接", e), cat="错误")
         return hit
+
+
+# ── 说话完整度判断 + 同人攒批（常开，无用户开关）──────────────────────
+#
+# 同群同发送者收到消息后不立刻回复：先起一个短静默窗口（_TURN_SILENCE_SEC），
+# 窗口内同人继续补充就重置静默窗口、不重复调模型；窗口到期才把该发送者本批最近 N 条
+# 交给主模型（判断槽位）判「是否已经把话说完（YES/NO）」：
+#   · YES / 不可解析 / 失败 → 判定说完，把拼接后的完整内容送入后续回复流程
+#   · NO → 继续等待新消息补充，但受 _TURN_MAX_WAIT_SEC (60s) 硬上限约束（从首条起算），
+#          超时一律按「说完」处理，绝不因持续补充或长期静默而永不回复。
+# 其它人插话按 (appid, gid, sender) 独立计数，互不干扰。
+
+_TURN_SILENCE_SEC = 2.5     # 短静默窗口（秒）
+_TURN_MAX_WAIT_SEC = 60.0   # 单批最长等待硬上限（秒，从首条消息起算）
+_TURN_RECENT_MAX = 8        # 交给判断模型的该发送者最近 N 条消息上限
+
+_TURN_BASIS = (
+    "判断下面这位群成员刚才发的话，是不是已经把要说的话说完了，还是大概率马上还会继续补充下一句。\n\n"
+    "【判断依据】\n"
+    "· 已经说完（回 YES）：完整的问句、陈述、感叹、打招呼、指令、吐槽、给出了结论或明确在等对方回应。\n"
+    "· 还没说完（回 NO）：话只说了一半、明显起头引出下文（「我跟你说个事」「刚才」「对了」「就是」「等等」）、"
+    "只发了个称呼或 @ 还没说正事、明显在分段打字还没讲完重点。\n"
+    "· 拿不准时回 YES（宁可先回，不要干等）。\n\n"
+    "【示例】\n"
+    "「1. 晚上吃啥」→ YES\n"
+    "「1. 我跟你说个事」→ NO\n"
+    "「1. 刚才我出门\\n2. 忘记带钥匙了，怎么办」→ YES\n"
+    "「1. 帮我看看\\n2. 那个」→ NO\n"
+    "「1. 你好呀」→ YES"
+)
+
+# 先判否定词（"没说完" 含 "说完"），拉丁词按词边界匹配；不把裸 "0"/"1" 当 YES/NO
+_TURN_NO_WORDS = ("还没说完", "还没讲完", "没说完", "未说完", "没讲完", "还在说", "未完", "未结束", "不完整")
+_TURN_YES_WORDS = ("说完了", "已说完", "讲完了", "说完", "完整", "结束了")
+_TURN_NO_ASCII = ("no", "false", "n")
+_TURN_YES_ASCII = ("yes", "true", "y")
+
+_turn_lock = threading.Lock()
+_turn_batches = {}          # (appid, gid, sender_key) -> batch dict
+_turn_clock = time.monotonic
+_turn_wait_fn = None        # 可选测试钩子：async def(ev, timeout) -> bool
+
+
+def _turn_prompt(messages):
+    """完整度判断提示词：输入该发送者本批最近 N 条消息，只要求回 YES 或 NO。"""
+    lines = []
+    for i, m in enumerate((messages or [])[-_TURN_RECENT_MAX:], 1):
+        s = str(m or "").strip()[:200]
+        if s:
+            lines.append("%d. %s" % (i, s))
+    joined = "\n".join(lines) if lines else "1. （空）"
+    return "%s\n\n只回 YES 或 NO，不要解释。\n\n该成员刚才发的内容：\n%s" % (_TURN_BASIS, joined)
+
+
+def _parse_turn_complete(raw):
+    """完整度判定输出 → True（说完）/ False（没说完）/ None（不可解析）。"""
+    s = str(raw or "").strip().lower()
+    s = s.strip(" \t\r\n.:：,，。！!？?；;、\"'“”‘’()（）[]【】")
+    if not s:
+        return None
+    hits = []
+    for words, val in ((_TURN_NO_WORDS, False), (_TURN_YES_WORDS, True)):
+        for w in words:
+            i = s.find(w)
+            if i >= 0:
+                hits.append((i, -len(w), val))
+    for words, val in ((_TURN_NO_ASCII, False), (_TURN_YES_ASCII, True)):
+        for w in words:
+            m = re.search(r"(?<![a-z])" + w + r"(?![a-z])", s)
+            if m:
+                hits.append((m.start(), -len(w), val))
+    if hits:
+        hits.sort()
+        return hits[0][2]
+    return None
+
+
+async def _turn_is_complete(appid, conf, messages):
+    """请主模型（判断槽位）判断该发送者是否已经把话说完。
+
+    无法判断（无配置 / 返回不可解析 / 异常）一律按 True（说完）处理，绝不抛异常。
+    """
+    jconf = _conf_for("judge") or conf
+    if not jconf:
+        return True
+    prompt = _turn_prompt(messages)
+    try:
+        raw = await asyncio.to_thread(
+            _call_llm_sync, jconf, [{"role": "user", "content": prompt}], 60, 0.1,
+        )
+        brief = (str(raw or "").strip() or "(空)").replace(chr(10), " ")[:80]
+        verdict = _parse_turn_complete(raw)
+        if verdict is None:
+            log("完整度判断（模型 %s）：解析不出 YES/NO，原文：%s → 按「说完」处理"
+                % (jconf["model"], brief), appid, cat="判定")
+            return True
+        log("完整度判断（模型 %s）：%s → %s（%d 条）"
+            % (jconf["model"], brief, "已说完" if verdict else "还没说完", len(messages or [])),
+            appid, cat="判定")
+        return verdict
+    except Exception as e:
+        log("完整度判断失败（按「说完」处理）：%r" % e, appid, cat="判定", lv="detail")
+        return True
+
+
+def _turn_signal(batch):
+    """唤醒正在等待该批次的 owner 协程（同 loop 直接 set，跨线程用 call_soon_threadsafe）。"""
+    ev = batch.get("ev")
+    loop = batch.get("loop")
+    if ev is None:
+        return
+    try:
+        cur_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        cur_loop = None
+    if loop is not None and loop is not cur_loop and loop.is_running():
+        loop.call_soon_threadsafe(ev.set)
+    else:
+        ev.set()
+
+
+async def _turn_wait(ev, timeout):
+    """等待唤醒或超时；返回 True = 被新消息唤醒，False = 超时。"""
+    if timeout <= 0:
+        return False
+    if _turn_wait_fn is not None:
+        return await _turn_wait_fn(ev, timeout)
+    try:
+        await asyncio.wait_for(ev.wait(), timeout=timeout)
+        return True
+    except asyncio.TimeoutError:
+        return False
+
+
+def _turn_has_active(appid, gid, sender_key):
+    """该 (appid, gid, sender_key) 当前是否有进行中的攒批。"""
+    bkey = (str(appid), str(gid), str(sender_key))
+    with _turn_lock:
+        cur = _turn_batches.get(bkey)
+        return bool(cur is not None and not cur["done"])
+
+
+async def _turn_collect(appid, gid, sender_key, item, conf):
+    """同群同发送者攒批 + 完整度判断。
+
+    返回 (items, is_owner)：
+      · 若已有进行中的批次：把 item 并入、重置静默窗口并唤醒 owner，返回 ([], False)。
+      · 否则成为 owner：静默窗口到期才调判断模型（同一批不每条都判），
+        判 NO 继续等但严格受 60 秒总上限钳制。返回 (items, True)。
+    """
+    now = _turn_clock()
+    bkey = (str(appid), str(gid), str(sender_key))
+    with _turn_lock:
+        cur = _turn_batches.get(bkey)
+        if cur is not None and not cur["done"]:
+            cur["items"].append(item)
+            cur["last_ts"] = now
+            _turn_signal(cur)
+            log("攒批：同人补充第 %d 条，重置静默窗口（群=%s｜人=%s）"
+                % (len(cur["items"]), _oid8(gid), _oid8(sender_key)),
+                appid, cat="判定", lv="detail")
+            return [], False
+        batch = {
+            "first_ts": now,
+            "last_ts": now,
+            "items": [item],
+            "ev": asyncio.Event(),
+            "loop": asyncio.get_running_loop(),
+            "done": False,
+        }
+        _turn_batches[bkey] = batch
+
+    judged_count = 0
+    try:
+        while True:
+            now = _turn_clock()
+            hard_rem = _TURN_MAX_WAIT_SEC - (now - batch["first_ts"])
+            if hard_rem <= 0:
+                with _turn_lock:
+                    cnt = len(batch["items"])
+                log("完整度判断：达到 %d 秒上限，按「说完」处理（共 %d 条）"
+                    % (int(_TURN_MAX_WAIT_SEC), cnt), appid, cat="判定")
+                break
+
+            with _turn_lock:
+                cur_len = len(batch["items"])
+                last_ts = batch["last_ts"]
+                need_judge = judged_count < cur_len
+                if need_judge:
+                    quiet_rem = _TURN_SILENCE_SEC - (now - last_ts)
+                    wait_s = min(max(0.0, quiet_rem), hard_rem)
+                    if wait_s > 0:
+                        batch["ev"].clear()
+                else:
+                    wait_s = hard_rem
+                    batch["ev"].clear()
+
+            if need_judge:
+                if wait_s > 0:
+                    woken = await _turn_wait(batch["ev"], wait_s)
+                    if woken:
+                        continue
+                now2 = _turn_clock()
+                if now2 - batch["first_ts"] >= _TURN_MAX_WAIT_SEC:
+                    with _turn_lock:
+                        cnt = len(batch["items"])
+                    log("完整度判断：达到 %d 秒上限，按「说完」处理（共 %d 条）"
+                        % (int(_TURN_MAX_WAIT_SEC), cnt), appid, cat="判定")
+                    break
+                with _turn_lock:
+                    if _TURN_SILENCE_SEC > 0 and (now2 - batch["last_ts"]) < _TURN_SILENCE_SEC:
+                        continue
+                    snap_items = list(batch["items"])
+                snap_len = len(snap_items)
+                recent = [(x["body"] or x["text"]) for x in snap_items[-_TURN_RECENT_MAX:]]
+                complete = await _turn_is_complete(appid, conf, recent)
+                judged_count = snap_len
+                with _turn_lock:
+                    grew = len(batch["items"]) > snap_len
+                if grew and (_turn_clock() - batch["first_ts"]) < _TURN_MAX_WAIT_SEC:
+                    continue
+                if complete:
+                    break
+                log("完整度判断：对方还没说完，继续等待（已攒 %d 条，剩 %.0f 秒硬上限）"
+                    % (snap_len, max(0.0, _TURN_MAX_WAIT_SEC - (_turn_clock() - batch["first_ts"]))),
+                    appid, cat="判定")
+            else:
+                await _turn_wait(batch["ev"], wait_s)
+    finally:
+        with _turn_lock:
+            batch["done"] = True
+            if _turn_batches.get(bkey) is batch:
+                _turn_batches.pop(bkey, None)
+            out_items = list(batch["items"])
+    return out_items, True
+
+
+class _MergedMsg(object):
+    """把同一发送者攒批的多条消息合成一条：id/api/author 取末条，正文/mentions/附件取并集。"""
+
+    def __init__(self, base, content, mentions, attachments):
+        self._base = base
+        self.id = getattr(base, "id", "")
+        self.group_openid = getattr(base, "group_openid", "")
+        self.author = getattr(base, "author", None)
+        self._api = getattr(base, "_api", None)
+        self.raw = getattr(base, "raw", {})
+        self.content = content
+        self.mentions = mentions
+        self.attachments = attachments
+
+    def __getattr__(self, name):
+        return getattr(self._base, name)
+
+
+def _merge_turn_items(items):
+    """1 条原样返回；多条拼成合并消息（保留所有正文、mentions 与图片附件）。"""
+    if len(items) == 1:
+        x = items[0]
+        return x["message"], x["tag"], x["mid"], x["text"], x["body"], x["trusted_at"]
+    last = items[-1]
+    merged_text = "\n".join(x["text"] for x in items if x["text"])
+    merged_body = "\n".join(x["body"] for x in items if x["body"])
+    merged_trusted = any(x["trusted_at"] for x in items)
+    merged_tag = "群@" if merged_trusted else last["tag"]
+    # mentions 并集：同一 id 若任一条带 is_you=True，优先保留那一条
+    by_id = {}
+    order = []
+    for x in items:
+        for e in _mentions_of(x["message"]):
+            mid_k = _mention_id(e).upper()
+            if not mid_k:
+                order.append(e)
+                continue
+            is_y = (e.get("is_you") if isinstance(e, dict) else getattr(e, "is_you", None)) is True
+            if mid_k not in by_id:
+                by_id[mid_k] = e
+                order.append(mid_k)
+            elif is_y:
+                by_id[mid_k] = e
+    merged_mentions = [by_id[k] if isinstance(k, str) else k for k in order]
+    merged_atts = []
+    for x in items:
+        merged_atts.extend(_attachments_of(x["message"]))
+    msg = _MergedMsg(last["message"], merged_text, merged_mentions, merged_atts)
+    return msg, merged_tag, last["mid"], merged_text, merged_body, merged_trusted
+
+
+# ── 多条连发（唯一新开关：llm.json 的 multi_reply_enabled，默认开）──────────
+#
+# 开启时在 system prompt 注入分段提示，允许模型用 <split> 把一次回复拆成最多 3 条短消息，
+# 每段各自走 sanitize_reply / _clean_reply / _master_word_fix，逐条发送、段间随机停 1~2 秒。
+# 关闭时不注入提示、也不做任何分段解析，行为与单条完全一致。
+
+_MULTI_REPLY_MAX = 3
+_MULTI_GAP_MIN = 1.0
+_MULTI_GAP_MAX = 2.0
+_MULTI_SPLIT_MARK = "<split>"
+_MULTI_SPLIT_RE = re.compile(r"\s*<\s*split\s*/?\s*>\s*", re.I)
+_MULTI_REPLY_HINT = (
+    "需要像真人一样连发几句时，可以用 <split> 把回复拆成 2~3 条短消息（最多 3 条）；"
+    "一句话能说完就不要拆。不要解释 <split>。"
+)
+
+_reply_parts_ctx = contextvars.ContextVar("andbna_reply_parts", default=None)
+_multi_rand = random.uniform
+_multi_sleep = None         # 可选测试钩子：async def(sec)
+
+
+def _multi_reply_on(base_dir=""):
+    """llm.json 的 multi_reply_enabled：默认开（缺省 / 认不出都按开）。"""
+    c = _load_json(os.path.join(str(base_dir or _base_dir or ""), "llm.json"), {}) or {}
+    v = c.get("multi_reply_enabled")
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, str):
+        return v.strip().lower() not in ("", "0", "false", "no", "off")
+    if isinstance(v, (int, float)):
+        return bool(v)
+    return True
+
+
+def _reply_parts_take():
+    """取走本轮 _reply 产出的多段列表（取完清零，避免串到下一轮）。"""
+    parts = _reply_parts_ctx.get()
+    _reply_parts_ctx.set(None)
+    return list(parts) if parts else None
+
+
+def _multi_gap():
+    """多条连发段间间隔（1~2 秒随机）。"""
+    return float(_multi_rand(_MULTI_GAP_MIN, _MULTI_GAP_MAX))
+
+
+async def _multi_wait(sec):
+    """等待段间间隔（单测可打桩 _multi_sleep，不真等）。"""
+    if sec <= 0:
+        return
+    if _multi_sleep is not None:
+        await _multi_sleep(sec)
+    else:
+        await asyncio.sleep(sec)
+
+
+def _split_reply_segments(text, limit=120):
+    """把含 <split> 的模型回复拆成最多 _MULTI_REPLY_MAX 段，并逐段走 sanitize_reply / _clean_reply。
+
+    只在 multi_reply_enabled=True 时调用；关闭时绝不调用本函数，无任何解析副作用。
+    """
+    raw_parts = [p.strip() for p in _MULTI_SPLIT_RE.split(str(text or "")) if p and p.strip()]
+    if len(raw_parts) > _MULTI_REPLY_MAX:
+        raw_parts = raw_parts[:_MULTI_REPLY_MAX - 1] + [" ".join(raw_parts[_MULTI_REPLY_MAX - 1:])]
+    out = []
+    for seg in raw_parts:
+        s = sanitize_reply(seg)
+        if not s:
+            continue
+        s = _clean_reply(s, limit=limit)
+        if s:
+            out.append(s)
+    return out
 
 
 # ── 识图 ────────────────────────────────────────────────
@@ -8343,15 +8709,15 @@ async def _group_send(appid, botdir, message, gid, who, model_in, images=None,
         finally:
             _member_openid_ctx.reset(tok)
         pend = _sticker_take()      # _reply 挑好的表情；正文为空 = 只发图
+        parts = _reply_parts_take() # _reply 产出的多段列表（多条连发开且模型拆分时非空）
+        segments = parts if parts else ([reply] if reply else [])
         lost = "id 不在候选" if (not pend and _sticker_lost.get()) else ""
-        if not reply and not pend:
+        if not segments and not pend:
             if lost:
                 # 正文和标记都空了：至少让它说一句图没发出去，别整轮无声
                 await _sticker_lost_say(appid, message._api, botdir, "g" + gid, gid,
                                         _unique_msg_id(message)[1], lost)
             return ""          # 出站清洗判空：这条不发（_reply 里已记「丢弃」日志）
-        plain, at_ids = (_resolve_at_tags(reply, _mentions_of(message)) if reply
-                         else ("", []))
         # 群级互斥：总模型的决定是按「同一条消息」共享的（_gate_decide 的 8 秒窗口 key 带
         # 正文哈希），两条不同消息同时进来会各自被判 reply → 两个 bot 同时说话。
         # 所以在发送前再卡一道：本群这一轮已经有别的 bot 发出去了 → 本轮放弃。
@@ -8363,20 +8729,37 @@ async def _group_send(appid, botdir, message, gid, who, model_in, images=None,
                 _sticker_unmark(botdir, pend)     # 图没发出去，别白占冷却窗口
             return ""
         mid = _unique_msg_id(message)[1]
-        if plain:
-            _note_sent(appid, gid, plain)
-        if plain and at_ids:
-            log("@ 发出：%d 个（群聊 markdown 消息）" % len(at_ids), appid, cat="回复")
-            try:
-                ok = await _post_group(message._api, appid, gid, mid,
-                                       markdown={"content": _at_markdown(plain, at_ids)})
-            except Exception as e_at:
-                log("@ 消息发送失败（%r）→ 退回纯文本" % e_at, appid, cat="错误")
-                ok = await _post_group(message._api, appid, gid, mid, content=plain)
-        elif plain:
-            ok = await _post_group(message._api, appid, gid, mid, content=plain)
-        else:
-            ok = True           # 只发图：没有文字要发
+        sent_plains = []
+        ok = True
+        for idx, seg in enumerate(segments):
+            seg_plain, seg_at = _resolve_at_tags(seg, _mentions_of(message))
+            if not seg_plain:
+                continue
+            if sent_plains:
+                gap = _multi_gap()
+                log("多条连发：第 %d/%d 条等待 %.2f 秒" % (idx + 1, len(segments), gap),
+                    appid, cat="回复", lv="detail")
+                await _multi_wait(gap)
+            _note_sent(appid, gid, seg_plain)
+            if seg_at:
+                log("@ 发出：%d 个（群聊 markdown 消息）" % len(seg_at), appid, cat="回复")
+                try:
+                    seg_ok = await _post_group(message._api, appid, gid, mid,
+                                               markdown={"content": _at_markdown(seg_plain, seg_at)})
+                except Exception as e_at:
+                    log("@ 消息发送失败（%r）→ 退回纯文本" % e_at, appid, cat="错误")
+                    seg_ok = await _post_group(message._api, appid, gid, mid, content=seg_plain)
+            else:
+                seg_ok = await _post_group(message._api, appid, gid, mid, content=seg_plain)
+            if not seg_ok:
+                ok = bool(sent_plains)
+                break
+            sent_plains.append(seg_plain)
+            if len(sent_plains) == 1:
+                _speech_mark(skey, appid, _my_name(appid), seg_plain)
+        plain = "\n".join(sent_plains)
+        if segments and not sent_plains:
+            ok = False
         if not ok:
             if pend:
                 _sticker_unmark(botdir, pend)
@@ -10941,12 +11324,69 @@ async def _handle_group(appid, botdir, message, tag):
     except Exception as e:
         log("群管理异常（忽略，不影响回复）：%r" % e, appid, cat="错误")
 
-    # 闸 3 · @ 判定（fail-closed）+ 总模型
-    level = _gate_level(gid, gconf, _level_override(appid, roster))[0]
+    # ── 说话完整度判断 + 同人攒批（常开，无用户开关）──────────────────
+    # 1) 本地廉价前置闸先挡掉明显不该触发新批次的消息（判不出 @ / @ 别人 / 自动接话关闭且未叫我），
+    #    避免无关群聊空耗判断模型；但若该发送者已有进行中的攒批，同人后续补充照常并入（除非明确 @ 别人）。
     if trusted_at:
         at_state, why_at = "yes", "平台 @ 事件"
     else:
         at_state, why_at = _at_me(appid, botdir, message)
+    sender_key = str(author_oid or (_author_ids(message) or [""])[0] or from_name or mid)
+    active_batch = _turn_has_active(appid, gid, sender_key)
+    if at_state == "no" and _at_others(appid, botdir, message):
+        if gate_on:
+            if not _mentions_of(message) and _MENTION_RE.search(text):
+                log("总模型跳过：正文 @ 了别人（mentions 为空）｜%s" % brief, appid, cat="判定")
+            else:
+                log("总模型跳过：本条 @ 的是别人（由被 @ 的 bot 回）｜%s" % brief, appid, cat="判定")
+        else:
+            if not _mentions_of(message) and _MENTION_RE.search(text):
+                log("跳过：正文 @ 了别人（mentions 为空），本条不回｜%s" % brief, appid, cat="判定")
+            else:
+                log("跳过：本条 @ 的是别人（由被 @ 的 bot 回）｜%s" % brief, appid, cat="判定")
+        return
+    if not active_batch:
+        if at_state == "unknown":
+            log("跳过：判不出是否 @ 本 bot（%s｜%s）" % (why_at, brief), appid, cat="判定")
+            return
+        if not gate_on and not trusted_at and at_state == "no":
+            conf_pre = _llm_conf(_base_dir) if _base_dir else None
+            called_pre = _name_hit(botdir, text) if (
+                conf_pre is None or conf_pre.get("name_hit_as_call", True)) else ""
+            if not called_pre:
+                auto_on_pre, auto_src_pre = _group_autochat_state(appid, gc)
+                if not auto_on_pre:
+                    log("跳过：未 @ 本 bot（%s），且「群里自动接话」关闭（判定来源：%s）"
+                        "→ 默认只回 @（%s）" % (why_at, auto_src_pre, brief), appid, cat="判定")
+                    return
+    conf_turn = _llm_conf(_base_dir) if _base_dir else None
+    if conf_turn is not None:
+        batch_item = {
+            "message": message, "tag": tag, "mid": mid,
+            "text": text, "body": body, "trusted_at": trusted_at,
+        }
+        items, is_owner = await _turn_collect(appid, gid, sender_key, batch_item, conf_turn)
+        if not is_owner:
+            return
+        if len(items) > 1:
+            message, tag, mid, text, body, trusted_at = _merge_turn_items(items)
+            brief = "%s｜id=%s｜群=%s｜内容=%s" % (
+                tag, mid[:12], gid[:8], _msg_summary(text, _my_id_set(appid, botdir)))
+            log("攒批合并：%d 条消息合成一轮回复（人=%s｜%s）"
+                % (len(items), _oid8(sender_key), brief), appid, cat="判定")
+            gconf = _gate_conf(_base_dir)
+            roster = _enabled_roster(_base_dir)
+            gc = _group_conf(botdir, gid)
+            cand = _gate_candidates(_base_dir, gid, appid, gc)
+            gate_on = bool(gconf["gate_enabled"] and len(cand) >= 2)
+            cand_names = set(r["name"] for r in cand)
+            if trusted_at:
+                at_state, why_at = "yes", "平台 @ 事件"
+            else:
+                at_state, why_at = _at_me(appid, botdir, message)
+
+    # 闸 3 · @ 判定（fail-closed）+ 总模型
+    level = _gate_level(gid, gconf, _level_override(appid, roster))[0]
     extra_sys = _ctx_system(appid, gid)
     closing = None
     if gate_on:
@@ -11250,18 +11690,23 @@ def _make_client(appid, secret, botdir, gen=None):
                 say = await _reply(appid, botdir,
                                    "p" + str(message.author.user_openid), "", text,
                                    images=images)
+                parts = _reply_parts_take()
                 pend = _sticker_take()
                 pkey = "p" + str(message.author.user_openid)
                 lost = "id 不在候选" if (not pend and _sticker_lost.get()) else ""
-                if not say and not pend:
+                segs = parts if parts else ([say] if say else [])
+                if not segs and not pend:
                     if lost:
                         await _sticker_lost_say(appid, message._api, botdir, pkey, "",
                                                 str(message.id), lost)
                     return         # 出站清洗判空：这条不发（_reply 里已记「丢弃」日志）
-                if say:
+                for idx, seg in enumerate(segs):
+                    if idx > 0:
+                        await _multi_wait(_multi_gap())
                     await message._api.post_c2c_message(
                         openid=message.author.user_openid, msg_type=0,
-                        msg_id=message.id, content=say,
+                        msg_id=message.id, msg_seq=_next_msg_seq(appid, str(message.id)),
+                        content=seg,
                     )
                 lost_why = ""
                 if pend:
@@ -11291,6 +11736,7 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
     _usage_appid.set(appid)          # 这条链路里的模型调用（含判定/识图/摘要/搜索合成）记到该 bot 账上
     _sticker_pending.set(None)       # 每轮重新决定，上一轮挑的图绝不许漏到这一轮
     _sticker_lost.set(False)         # 本轮写下的标记到底发没发出去，由发送方收尾
+    _reply_parts_ctx.set(None)       # 多条连发的分段结果（每轮独立）
     if images and not incoming:
         incoming = "（发了张图）"
     conf = _llm_conf(_base_dir) if _base_dir else None
@@ -11321,6 +11767,11 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
         auto_decide = web_on and bool(conf.get("search_auto_decide", True))
         msgs = _build_messages(botdir, key, who, incoming, first=first, search_hint=auto_decide,
                                member_oid=_member_openid_ctx.get())
+        # 多条连发：只在开关开启且群/私聊下注入提示；关闭时不注入、也不做任何分段解析。
+        # 放在表情候选之前，保持表情候选仍在 system 末尾（与既有约束一致）。
+        multi_on = _multi_reply_on(_base_dir) and str(key or "")[:1] in ("g", "p")
+        if multi_on:
+            msgs[0]["content"] = msgs[0]["content"] + chr(10) + chr(10) + _MULTI_REPLY_HINT
         # 表情候选：只给「正常回复」注入（#搜 / #读 / 回时间 / 命令在 _reply 之前就分流了），
         # 频道的会话键是 c 开头、平台也没给频道侧的上传口子 → 只对群 g 和私聊 p 注入。
         hint, cands = _sticker_hint(botdir) if str(key or "")[:1] in ("g", "p") else ("", [])
@@ -11439,34 +11890,68 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
                 if pick is None and sk_why == "id":
                     _sticker_lost.set(True)     # 欠用户一句「图上不去了」
         raw_len = len(text)
-        # ① 出站清洗：模型把自己的指令 / 思考 / 收尾标记一起抄出来时，这里只留正文
-        before = text
-        text = sanitize_reply(text)
-        if text != before.strip():
-            log("出站清洗：删掉指令/思考片段（%d → %d 字）" % (len(before), len(text)), appid, cat="回复")
-        if not text:
-            if pick:
-                # 正文只剩标记：只发图。记忆里留一句占位，下一轮才知道它「说过话」。
-                _sticker_pending.set(pick)
-                _sticker_remember(botdir, key)
-                log("表情：正文只剩标记，只发图（%s）" % pick["id"], appid, cat="回复", lv="detail")
+        # ① 出站清洗（多条连发开启且含 <split> 时按段拆分并逐段清洗；关闭时绝不做分段解析）
+        if multi_on and _MULTI_SPLIT_RE.search(text or ""):
+            parts = _split_reply_segments(text)
+            if not parts:
+                if pick:
+                    _sticker_pending.set(pick)
+                    _sticker_remember(botdir, key)
+                    log("表情：正文只剩标记，只发图（%s）" % pick["id"], appid, cat="回复", lv="detail")
+                    return ""
+                log("出站清洗：内容为空，丢弃", appid, cat="回复")
                 return ""
-            log("出站清洗：内容为空，丢弃", appid, cat="回复")
-            return ""
-        text = _clean_reply(text)
-        log("回复清洗：原 %d 字 → 现 %d 字" % (raw_len, len(text)), appid, cat="回复", lv="detail")
-        # ② 称呼兜底：对方不是主人时，「主人」不许发出去（master_word_guard 默认开）
-        if _master_guard_on(_base_dir):
-            fixed, n_fix, others = _master_word_fix(
-                botdir, key, text, _member_openid_ctx.get())
-            if n_fix:
-                if others:
-                    log("称呼兜底：替换 %d 处「主人」→「%s」（对方非主人）"
-                        % (n_fix, others), appid, cat="回复")
-                else:
-                    log("称呼兜底：删除 %d 处「主人」→「你」（对方非主人，未配置称呼）"
-                        % n_fix, appid, cat="回复")
-                text = fixed
+            if _master_guard_on(_base_dir):
+                fixed_parts = []
+                for seg in parts:
+                    fixed, n_fix, others = _master_word_fix(
+                        botdir, key, seg, _member_openid_ctx.get())
+                    if n_fix:
+                        if others:
+                            log("称呼兜底：替换 %d 处「主人」→「%s」（对方非主人）"
+                                % (n_fix, others), appid, cat="回复")
+                        else:
+                            log("称呼兜底：删除 %d 处「主人」→「你」（对方非主人，未配置称呼）"
+                                % n_fix, appid, cat="回复")
+                        seg = fixed
+                    fixed_parts.append(seg)
+                parts = fixed_parts
+            if len(parts) >= 2:
+                _reply_parts_ctx.set(parts)
+                text = "\n".join(parts)
+                log("多条连发：拆为 %d 条（原 %d 字 → 现 %d 字）"
+                    % (len(parts), raw_len, len(text)), appid, cat="回复", lv="detail")
+            else:
+                text = parts[0]
+                log("回复清洗：原 %d 字 → 现 %d 字" % (raw_len, len(text)), appid, cat="回复", lv="detail")
+        else:
+            before = text
+            text = sanitize_reply(text)
+            if text != before.strip():
+                log("出站清洗：删掉指令/思考片段（%d → %d 字）" % (len(before), len(text)), appid, cat="回复")
+            if not text:
+                if pick:
+                    # 正文只剩标记：只发图。记忆里留一句占位，下一轮才知道它「说过话」。
+                    _sticker_pending.set(pick)
+                    _sticker_remember(botdir, key)
+                    log("表情：正文只剩标记，只发图（%s）" % pick["id"], appid, cat="回复", lv="detail")
+                    return ""
+                log("出站清洗：内容为空，丢弃", appid, cat="回复")
+                return ""
+            text = _clean_reply(text)
+            log("回复清洗：原 %d 字 → 现 %d 字" % (raw_len, len(text)), appid, cat="回复", lv="detail")
+            # ② 称呼兜底：对方不是主人时，「主人」不许发出去（master_word_guard 默认开）
+            if _master_guard_on(_base_dir):
+                fixed, n_fix, others = _master_word_fix(
+                    botdir, key, text, _member_openid_ctx.get())
+                if n_fix:
+                    if others:
+                        log("称呼兜底：替换 %d 处「主人」→「%s」（对方非主人）"
+                            % (n_fix, others), appid, cat="回复")
+                    else:
+                        log("称呼兜底：删除 %d 处「主人」→「你」（对方非主人，未配置称呼）"
+                            % n_fix, appid, cat="回复")
+                    text = fixed
         if pick:
             _sticker_pending.set(pick)      # 交给发送方：文字先发，图后发
         _remember(botdir, key, "assistant", text)
