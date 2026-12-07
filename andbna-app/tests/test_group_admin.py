@@ -2576,11 +2576,11 @@ def case_self_mute():
                        mentions=[{"id": SELF_OID, "member_openid": SELF_OID, "is_you": True}])
         ok9, info9 = asyncio.run(br._gm_exec_bot_punish(
             BOT_A, d, msg9, GID_A, {"action": "unmute", "target": "查无此人"}, mid="sm9"))
-        said9 = [str(k.get("content") or "") for k in API.sent]
-        check("SM9 目标认不准 → 不发请求，并在群里说一句「@ 一下再说一遍」",
+        note9 = br._gm_self_note_take(GID_A)
+        check("SM9 目标认不准 → 不发请求，只留一条事实让她用自己的语气说（不另发冷文案）",
               ok9 is False and info9.get("reason") == "unresolved"
-              and any("没认出来" in s and "@" in s for s in said9),
-              "info=%s said=%s" % (info9, said9))
+              and not API.sent and "没认清要解禁谁" in note9 and "@" in note9,
+              "info=%s sent=%d note=%r" % (info9, len(API.sent), note9))
 
         # SM10 冷启动按昵称认人：昵称表落盘后，不用 @ 也能「给小红解禁」
         reset()
@@ -2659,10 +2659,10 @@ def case_self_mute():
         msg13 = FakeMsg("sm13", "@我 给他解禁", FakeAuthor(MASTER, "主人"), GID_A, role="member",
                         mentions=[{"id": SELF_OID, "member_openid": SELF_OID, "is_you": True}])
         done13 = asyncio.run(br._gm_unmute_request(BOT_A, d, msg13, GID_A, msg13.content))
-        said13 = [str(k.get("content") or "") for k in API.sent]
-        check("SM14 认不出解禁谁 → 不猜，回一句让他 @ / 引用",
-              done13 is True and any("没认出来要解禁谁" in s for s in said13),
-              "said=%s" % (said13,))
+        note13 = br._gm_self_note_take(GID_A)
+        check("SM14 认不出解禁谁 → 不猜、不另发冷文案，只把事实交给她说",
+              done13 is True and not API.sent and "没认清要解禁谁" in note13,
+              "sent=%d note=%r" % (len(API.sent), note13))
 
         # SM15 普通成员 @ 别人让禁言他 → 不执行；管理员同样的话 → 执行
         reset()

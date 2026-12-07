@@ -11546,11 +11546,8 @@ async def _gm_mute_ex(api, appid, gid, member_oid, minutes, now=None,
         body=body, group_openid=str(gid))
     if ok:
         # 记「本群最近被禁言的人」：「给他解禁」这种没点名的请求靠它落地
-        gkey = str(gid or "")
-        if int(minutes or 0) > 0:
-            _GM_LAST_PUNISHED[gkey] = str(member_oid or "")
-        else:
-            _GM_LAST_PUNISHED.pop(gkey, None)
+        _gm_last_punished_set(botdir, gid,
+                              str(member_oid or "") if int(minutes or 0) > 0 else "")
         return True, {}
     info = dict(info or {})
     info["reason"] = _gm_mute_reason(info, denied)
@@ -12670,6 +12667,48 @@ _GM_SELF_DONE = {}      # (gid, oid) -> (ts, mid)：同一轮消息里兜底规�
 _GM_LAST_PUNISHED = {}  # gid -> oid：本群最近被禁言的人（「给他解禁」没点名时用它）
 
 
+def _gm_last_punished_path(botdir, gid):
+    return os.path.join(str(botdir or ""), "group_members", str(gid or "") + ".last.json")
+
+
+def _gm_last_punished_set(botdir, gid, oid):
+    """记 / 清「本群最近被禁言的人」：内存 + 落盘（重启一次就忘会让「给他解禁」认不出人）。"""
+    gkey = str(gid or "").strip()
+    if not gkey:
+        return
+    oid = str(oid or "").strip()
+    if oid:
+        _GM_LAST_PUNISHED[gkey] = oid
+    else:
+        _GM_LAST_PUNISHED.pop(gkey, None)
+    b = str(botdir or "").strip()
+    if not b:
+        return
+    try:
+        path = _gm_last_punished_path(b, gkey)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        _save_json(path, {"oid": oid})
+    except Exception:
+        pass
+
+
+def _gm_last_punished_get(botdir, gid):
+    gkey = str(gid or "").strip()
+    if not gkey:
+        return ""
+    hit = str(_GM_LAST_PUNISHED.get(gkey) or "").strip()
+    if hit:
+        return hit
+    b = str(botdir or "").strip()
+    if not b:
+        return ""
+    d = _load_json_cached(_gm_last_punished_path(b, gkey), {})
+    oid = str((d or {}).get("oid") or "").strip() if isinstance(d, dict) else ""
+    if oid:
+        _GM_LAST_PUNISHED[gkey] = oid
+    return oid
+
+
 def _gm_self_mute_minutes(text):
     """「禁言我 / 给我禁言 10 分钟」→ 分钟数；不是自请求 → 0。"""
     s = _strip_mentions(str(text or "")).strip()
@@ -12718,7 +12757,7 @@ async def _gm_unmute_request(appid, botdir, message, gid, text, trusted_at=False
     oid, nick, src, why = _gm_resolve_punish_target(appid, botdir, gid, message, "",
                                                     reply_text=str(text or ""))
     if not oid:
-        fallback = str(_GM_LAST_PUNISHED.get(str(gid)) or "")
+        fallback = _gm_last_punished_get(botdir, gid)
         if fallback:
             oid, nick, src, why = fallback, "", "last_punished", "ok"
     glabel = _group_label(botdir, gid)
@@ -12727,7 +12766,11 @@ async def _gm_unmute_request(appid, botdir, message, gid, text, trusted_at=False
     if not oid:
         log("群管理：%s解禁未执行（认不出解禁谁）" % glabel, appid, cat="判定",
             detail="群管理：解禁跳过（%s｜原因=%s）→ 未发请求" % (glabel, why))
-        await _gm_say(api, appid, gid, mid, "没认出来要解禁谁，@ 一下他（或引用他的消息）再说一遍")
+        # 不另发冷文案：把「没认出来」当事实交给她，用她自己的语气说一句（否则群里两条消息）
+        _GM_SELF_NOTE[str(gid)] = (
+            "【群管理事实】这次没认清要解禁谁，你什么都没做。"
+            "用你自己的语气让对方 @ 一下那个人、或引用他的消息再说一遍；别说自己已经解禁了。",
+            time.time())
         return True
     who = _person_label(botdir, oid, message=message, nick=nick, gid=gid)
     ok, info = await _gm_mute_ex(api, appid, gid, oid, 0, botdir=botdir, target_name=who)
@@ -13763,10 +13806,13 @@ async def _gm_exec_bot_punish(appid, botdir, message, gid, cmd, mid="", reply_te
             appid, cat="判定",
             detail="群管理：bot 自主处置跳过（%s｜action=%s｜target=%r｜minutes=%r｜原因=%s）→ 未发请求"
             % (glabel, action, raw_target, raw_min, resolve_why))
-        # 认不准就别猜：当场说一句怎么再来一次，否则用户只看到「她没动」
-        await _gm_say(getattr(message, "_api", None), appid, gid,
-                      str(mid or (_unique_msg_id(message)[1] if message is not None else "") or ""),
-                      "没认出来要%s谁，@ 一下他（或引用他的消息）再说一遍" % verb)
+        # 认不准就别猜。这一轮她的回复已经发出去了：只在「这轮压根没说话」时才留事实，
+        # 免得这条提示串到下一轮，变成群里多出来的一句。
+        if not str(reply_text or "").strip():
+            _GM_SELF_NOTE[str(gid)] = (
+                "【群管理事实】这次没认清要%s谁，你什么都没做。"
+                "用你自己的语气让对方 @ 一下那个人、或引用他的消息再说一遍；别说自己已经%s了。"
+                % (verb, verb), time.time())
         return False, {"reason": "unresolved", "why": resolve_why}
 
     # 谁能要求处置谁：普通成员只能要求处置他自己；处置别人 / 解禁 / 踢出一律要群主·管理员
