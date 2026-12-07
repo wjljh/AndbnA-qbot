@@ -5,6 +5,7 @@ import android.content.pm.ApplicationInfo
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.os.Build
+import android.widget.Toast
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -82,11 +83,12 @@ fun AboutScreen(metrics: Metrics, onBack: () -> Unit) {
     // 「立即检查」：无视 30 分钟节流（Updater.checkNow 仍写 last_check_at）
     var checking by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
-    // 点「立即检查」：查到新版本 → 弹共享窗（UpdateRuntime.foundNow）；已是最新 / 没查成 → 一条 toast。
-    // 三种结果都有反馈，不会点完没动静。
+    // 点「立即检查」：进行中弹系统 Toast；查到新版本 → 弹共享窗（UpdateRuntime.foundNow）；
+    // 已是最新 / 没查成 → 一条 AppToast。三种结果都有反馈，不会点完没动静。
     val onCheck: () -> Unit = {
         if (!checking) {
             checking = true
+            Toast.makeText(ctx, "检查中…", Toast.LENGTH_SHORT).show()
             scope.launch {
                 val c = Updater.checkNow(ctx, BuildConfig.VERSION_NAME)
                 when (val r = c.result) {
@@ -155,7 +157,6 @@ fun AboutScreen(metrics: Metrics, onBack: () -> Unit) {
                     SuperRow(
                         icon = Icons.Filled.Refresh,
                         title = if (checking) "检查中…" else "立即检查",
-                        subtitle = "不管 30 分钟节流，马上查一次",
                         // 检查中不给点击（SuperRow 没有 enabled；onClick = null 就是点不动）
                         onClick = if (checking) null else onCheck,
                     )
