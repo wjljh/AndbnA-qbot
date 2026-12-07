@@ -93,7 +93,7 @@ fun AboutScreen(metrics: Metrics, onBack: () -> Unit) {
                 val c = Updater.checkNow(ctx, BuildConfig.VERSION_NAME)
                 when (val r = c.result) {
                     is Updater.Result.Newer -> UpdateRuntime.foundNow(r.release)
-                    Updater.Result.Latest -> AppToast.show("已是最新版本")
+                    Updater.Result.Latest -> Toast.makeText(ctx, "已是最新版本", Toast.LENGTH_SHORT).show()
                     Updater.Result.Failed -> AppToast.show("没查成：" + c.note + "，过会儿再点一次")
                 }
                 checking = false
