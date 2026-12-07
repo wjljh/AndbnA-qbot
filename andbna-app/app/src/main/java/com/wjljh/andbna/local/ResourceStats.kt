@@ -134,14 +134,12 @@ object ResourceStats {
         val sb = StringBuilder(PREFIX)
         when {
             snap.cpuPct == null -> sb.append("CPU —")
-            snap.cpuIsApp -> sb.append("本应用 CPU ").append(snap.cpuPct)
-                .append("%（/proc/self/stat）")
-            else -> sb.append("整机 CPU ").append(snap.cpuPct).append("%（/proc/stat")
-                .append(if (cpuVia == null) "" else " · " + cpuVia).append("）")
+            snap.cpuIsApp -> sb.append("应用 CPU ").append(snap.cpuPct).append("%")
+            else -> sb.append("整机 CPU ").append(snap.cpuPct).append("%")
         }
         sb.append(" 内存 ").append(pctText(snap.memPct))
         if (snap.memTotalMb > 0L) {
-            sb.append("（已用 ").append(snap.memUsedMb).append("/")
+            sb.append("（").append(snap.memUsedMb).append("/")
                 .append(snap.memTotalMb).append(" MB）")
         }
         sb.append(" 机器人 ").append(mbText(snap.botPssMb))

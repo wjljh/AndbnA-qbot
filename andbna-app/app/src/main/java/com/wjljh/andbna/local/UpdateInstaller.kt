@@ -242,7 +242,7 @@ object UpdateInstaller {
             val pending = PendingIntent.getBroadcast(ctx, id, report, flags)
             session.commit(pending.intentSender)
         }
-        Log.i(TAG, "更新：PackageInstaller 已提交（session=" + id + "）")
+        Log.i(TAG, "更新：已提交系统安装")
         return true
     }
 
@@ -326,9 +326,9 @@ class UpdateInstallReceiver : BroadcastReceiver() {
         val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, -999)
         val msg = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE).orEmpty()
         if (status == PackageInstaller.STATUS_SUCCESS) {
-            Log.i("更新", "更新：系统安装器已装好（status=$status）")
+            Log.i("更新", "更新：系统安装完成")
         } else {
-            Log.w("更新", "更新：系统安装器未装成（status=$status，" + msg + "）")
+            Log.w("更新", "更新：系统安装未完成（" + msg.ifBlank { "状态码 $status" } + "）")
             UpdateInstaller.notify(context, "更新失败", "系统安装器：$msg".ifBlank { "安装被取消" })
         }
     }

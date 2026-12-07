@@ -86,7 +86,7 @@ object BiliAuth {
     fun fetchName(ctx: Context): String? {
         val jar = readCookies(ctx)
         if (!jar.containsKey("SESSDATA")) {
-            Log.w(TAG, "nav: 没有 SESSDATA，不取昵称")
+            Log.w(TAG, "B站登录：未登录，跳过拉取昵称")
             return null
         }
         val cookie = KEEP.mapNotNull { k -> jar[k]?.let { k + "=" + it } }.joinToString("; ")
@@ -97,32 +97,32 @@ object BiliAuth {
         val body = try {
             readText(conn)
         } catch (e: Exception) {
-            Log.w(TAG, "nav: 请求失败 " + e.javaClass.simpleName)
+            Log.w(TAG, "B站登录：拉取昵称请求失败（" + e.javaClass.simpleName + "）")
             return null
         } finally {
             conn.disconnect()
         }
         val root = runCatching { JSONObject(body) }.getOrNull()
         if (root == null) {
-            Log.w(TAG, "nav: 返回不是 JSON")
+            Log.w(TAG, "B站登录：拉取昵称返回格式异常")
             return null
         }
         val code = root.optInt("code", -1)
         if (code != 0) {
-            Log.w(TAG, "nav: code=" + code)
+            Log.w(TAG, "B站登录：拉取昵称失败（错误码 " + code + "）")
             return null
         }
         val data = root.optJSONObject("data")
         if (data == null || !data.optBoolean("isLogin", false)) {
-            Log.w(TAG, "nav: isLogin=false（cookie 过期了？）")
+            Log.w(TAG, "B站登录：登录状态已过期，请重新扫码")
             return null
         }
         val name = data.optString("uname").trim()
         if (name.isBlank()) {
-            Log.w(TAG, "nav: uname 是空的")
+            Log.w(TAG, "B站登录：接口未返回昵称")
             return null
         }
-        Log.i(TAG, "nav: 拿到昵称，vipStatus=" + data.optInt("vipStatus", -1))
+        Log.i(TAG, "B站登录：已获取昵称")
         return if (saveName(ctx, name)) name else null
     }
 

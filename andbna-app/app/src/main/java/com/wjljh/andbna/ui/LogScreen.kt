@@ -237,7 +237,7 @@ private fun LogBodyMiuix(
         PanelDropdown(
             insideMargin = prefInside,
             title = "详细程度",
-            summary = "简洁只留结论，详细带判定和出错细节",
+            summary = "简洁：白话结论与去重；详细：保留完整技术信息",
             startAction = { RowIcon(Icons.Rounded.Speed, iconTint) },
             items = LOG_LEVEL_LABELS,
             selectedIndex = levelIndex,

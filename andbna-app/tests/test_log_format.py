@@ -316,8 +316,8 @@ def test_readable_names():
     got = logs()
     check("8a 消息行带群名「安卓搞机」与昵称「陆嘉静」",
           got and "群「安卓搞机」 陆嘉静：今天天气不错" in got[0], got[:2])
-    check("8b 判定行带群名与昵称，不留 ROBOT1.0_ / 32 位 openid",
-          any("判定 · " in x and "群「安卓搞机」" in x and "陆嘉静" in x for x in got)
+    check("8b 简洁档判定行一句说清，不重复消息/群/昵称，不留 ROBOT1.0_ / 32 位 openid",
+          any("判定 · " in x and "未 @ 本 bot" in x and "今天天气不错" not in x for x in got)
           and all("ROBOT1.0_" not in x and oid not in x and gid not in x for x in got), got)
 
     # 8c 回复行带群名
@@ -340,6 +340,77 @@ def test_readable_names():
           br._person_label(botdir, oid))
 
 
+# ── 9 · 简洁易懂改造：白话 / 100 字上限 / 5 只 bot 去重 / detail 保留 ──
+def test_simple_overhaul():
+    print("[9] 简洁易懂改造（白话 / 100 字上限 / 多 bot 去重 / detail 保留）")
+    base, botdir = setup("simple")
+    br._log_dedup.clear()
+    log_file = os.path.join(base, "local_bot.log")
+    old_log_path = br._log_path
+    br._log_path = log_file
+    try:
+        # 9a 长度上限：简洁档严格 ≤ 100 字且以 … 自然截断；detail 档不截断
+        clear()
+        long_reason = "最新消息只是感叹消耗，并非明确提问或点名角色，且视频读取方法已有其他机器人回答，本轮确实不需要再重复接话了，这里故意写得很长超过一百字用来验证自然截断。"
+        br._gate_log({"action": "skip", "bot": "", "why": long_reason}, APPID)
+        s_line = logs()[-1]
+        check("9a 简洁档总模型 skip 改白话「不接：」且单行 ≤ 100 字",
+              "判定 · 不接：" in s_line and "skip(" not in s_line
+              and len(s_line) <= 100 and s_line.endswith("…"), (len(s_line), s_line))
+
+        write_level(base, "detail")
+        clear()
+        br._gate_log({"action": "skip", "bot": "", "why": long_reason}, APPID)
+        d_line = logs()[-1]
+        check("9b detail 档保留完整总模型：skip(…) 且不截断",
+              "总模型：skip(" in d_line and "验证自然截断" in d_line, d_line)
+
+        # 9c 内部标识安全网：简洁档不出现 ROBOT1.0_ / 32 位 openid / msg_id= / seq= / sha1=
+        write_level(base, "simple")
+        clear()
+        br.log("收到异常 id=ROBOT1.0_abc123｜msg_id=m9｜seq=3｜sha1=abcd｜0123456789ABCDEF0123456789ABCDEF",
+               APPID, cat="系统")
+        c_line = logs()[-1]
+        check("9c 简洁档剔除 ROBOT1.0_ / 32 位 openid / msg_id / seq / sha1",
+              all(k not in c_line for k in ("ROBOT1.0_", "msg_id=", "seq=", "sha1=", "0123456789ABCDEF0123456789ABCDEF")),
+              c_line)
+
+        # 9d QQ 原生表情标签归一化成 [表情]
+        check("9d <faceType=6,faceId=...> 归一化成 [表情]",
+              br._msg_summary('<faceType=6,faceId="277",ext="abc"> 哈哈') == "[表情] 哈哈",
+              br._msg_summary('<faceType=6,faceId="277",ext="abc"> 哈哈'))
+
+        # 9e 5 只 bot 收到同一条消息 → 简洁档合并成一行并标「5 只 bot 都收到」（内存 + 磁盘一致）
+        write_bots(base, [
+            {"appid": "b1", "name": "桑多涅", "enabled": True},
+            {"appid": "b2", "name": "沃雅妮莎", "enabled": True},
+            {"appid": "b3", "name": "DeepSeek", "enabled": True},
+            {"appid": "b4", "name": "哥伦比娅", "enabled": True},
+            {"appid": "b5", "name": "奥黛塔", "enabled": True},
+        ])
+        clear()
+        br._log_dedup.clear()
+        for bid in ("b1", "b2", "b3", "b4", "b5"):
+            br.log("群「安卓搞机」 陆嘉静：今天有空吗", appid=bid, cat="消息")
+        got_m = [x for x in logs() if "今天有空吗" in x]
+        disk = open(log_file, encoding="utf-8").read().splitlines()
+        disk_m = [x for x in disk if "今天有空吗" in x]
+        check("9e 5 只 bot 同消息合并成 1 行且标「5 只 bot 都收到」",
+              len(got_m) == 1 and "（5 只 bot 都收到）" in got_m[0] and len(got_m[0]) <= 100
+              and len(disk_m) == 1 and "（5 只 bot 都收到）" in disk_m[0],
+              (got_m, disk_m))
+
+        # 9f detail 档不合并，保留 5 只 bot 各自日志
+        write_level(base, "detail")
+        clear()
+        for bid in ("b1", "b2", "b3", "b4", "b5"):
+            br.log("群「安卓搞机」 陆嘉静：详细模式测试", appid=bid, cat="消息")
+        got_d = [x for x in logs() if "详细模式测试" in x]
+        check("9f detail 档不做多 bot 合并（保留全部 5 行）", len(got_d) == 5, len(got_d))
+    finally:
+        br._log_path = old_log_path
+
+
 def main():
     test_cats()
     test_levels()
@@ -349,6 +420,7 @@ def main():
     test_no_bot_tag()
     test_display_name()
     test_readable_names()
+    test_simple_overhaul()
     bad = [n for n, ok in RESULT if not ok]
     print("\n==== 日志格式：%d/%d 通过 ====" % (len(RESULT) - len(bad), len(RESULT)))
     if bad:

@@ -211,6 +211,8 @@ def plan_of(bot, date_s, slot_name, appid="botG"):
 def test_greet():
     print("[3] 随机问候（owner 目标）")
     base = tempfile.mkdtemp(prefix="andbna-words-")
+    br._base_dir = base
+    write(os.path.join(base, "llm.json"), {"log_level": "detail"})
     bot = mkbot(base, "botG")
     write(os.path.join(bot, "owner.json"), {"member_openid": "OWNER1234", "user_openid": "OWNER1234"})
     write(os.path.join(bot, "greetings.json"),
@@ -305,6 +307,8 @@ def test_greet():
 def test_targets():
     print("[4] 发送目标 owner / groups")
     base = tempfile.mkdtemp(prefix="andbna-words-")
+    br._base_dir = base
+    write(os.path.join(base, "llm.json"), {"log_level": "detail"})
     bot = mkbot(base, "botT")
     write(os.path.join(bot, "owner.json"), {"member_openid": "OWNER1234", "user_openid": "OWNER1234"})
     write(os.path.join(bot, "known_chats.json"), {"chats": [

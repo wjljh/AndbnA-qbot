@@ -354,16 +354,16 @@ private fun AdminRuleScreen(
                     // 选中后必须立刻落到草稿：草稿为 null（页面还在加载）时忽略，不许静默丢用户操作。
                     // 这里只记日志、绝不抛异常 —— 这是线上代码，check 会让用户直接崩。
                     if (i !in MODE_VALUES.indices) {
-                        Log.e("GroupAdminScreen", "mode pick out of bounds: idx=$i labels=${MODE_LABELS.size}")
+                        Log.w("群管理", "判定模式选择越界：第 ${i + 1} 项")
                     } else {
                         val next = MODE_VALUES[i]
                         val prev = rule?.mode
                         edit { it.copy(mode = next) }
                         val now = rule?.mode
                         if (now != next) {
-                            Log.e("GroupAdminScreen", "mode pick dropped: idx=$i expect=$next actual=$now prev=$prev rule=${rule != null}")
+                            Log.w("群管理", "判定模式保存未生效：预期 $next，实际 $now")
                         } else {
-                            Log.d("GroupAdminScreen", "mode pick: gid=${gid.take(8)} idx=$i $prev -> $now")
+                            Log.d("群管理", "切换判定模式：$prev → $now")
                         }
                     }
                 },

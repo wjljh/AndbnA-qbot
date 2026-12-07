@@ -38,6 +38,11 @@ object SecureStore {
     @Volatile
     private var cachedKey: SecretKey? = null
     private val keyLock = Any()
+    private const val ERR_LOG_GAP_MS = 10L * 60L * 1000L
+    @Volatile
+    private var lastEncryptErrAt = 0L
+    @Volatile
+    private var lastDecryptErrAt = 0L
 
     private fun key(): SecretKey {
         cachedKey?.let { return it }
@@ -79,7 +84,11 @@ object SecureStore {
             PREFIX + Base64.encodeToString(all, Base64.NO_WRAP)
         } catch (e: Throwable) {
             // 密钥库不可用（个别机型/被清理过）。不假装加密成功：原样返回，下次写入再试。
-            Log.e(TAG, "encrypt failed, keep plaintext", e)
+            val now = System.currentTimeMillis()
+            if (now - lastEncryptErrAt >= ERR_LOG_GAP_MS) {
+                lastEncryptErrAt = now
+                Log.w(TAG, "密钥库不可用，暂按明文保存（${e.javaClass.simpleName}）")
+            }
             plain
         }
     }
@@ -94,7 +103,11 @@ object SecureStore {
             cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(TAG_BITS, all, 0, IV_LEN))
             String(cipher.doFinal(all, IV_LEN, all.size - IV_LEN), Charsets.UTF_8)
         } catch (e: Throwable) {
-            Log.e(TAG, "decrypt failed", e)
+            val now = System.currentTimeMillis()
+            if (now - lastDecryptErrAt >= ERR_LOG_GAP_MS) {
+                lastDecryptErrAt = now
+                Log.w(TAG, "密钥库解密失败（${e.javaClass.simpleName}）")
+            }
             ""
         }
     }

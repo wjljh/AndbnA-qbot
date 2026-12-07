@@ -141,7 +141,8 @@ def write_json(path, obj):
 def reset(own_ids=None):
     """每个场景开始时：清掉进程级缓存（真实部署里 5 只 bot 是 5 个进程，这里模拟）。"""
     br._base_dir = BASE
-    write_json(os.path.join(BASE, "llm.json"), {"log_level": "simple"})
+    # 判据技术行（mentions / own_ids / called）与多 bot 逐条原始日志在 detail 档
+    write_json(os.path.join(BASE, "llm.json"), {"log_level": "detail"})
     br._log_level_cache.clear()
     del br._state["log"][:]
     br._seen_set.clear()
