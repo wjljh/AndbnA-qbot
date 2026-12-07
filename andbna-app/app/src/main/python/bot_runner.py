@@ -13404,6 +13404,41 @@ def _gm_parse_punish_tag(text):
     return clean, cmd
 
 
+def _gm_known_member_oids(botdir, gid):
+    """本群见过的真人 openid（内存角色缓存 + msg_idx.json 里的 author:* 记录）。
+
+    进程重启后 _gm_recent_senders 是空的，模型手里可能只有日志里那 8 位前缀 —— 这条
+    回退保证「给 A55490EF 解禁」这种输入仍能唯一命中同一个成员。
+    """
+    gid = str(gid or "").strip()
+    out, seen = [], set()
+    if gid:
+        with _member_roles_lock:
+            pairs = list(_member_roles.keys())
+        for (rg, ro) in pairs:
+            if str(rg) != gid or not str(ro).strip():
+                continue
+            if ro.upper() in seen:
+                continue
+            seen.add(ro.upper())
+            out.append(str(ro).upper())
+    bdir = str(botdir or "").strip()
+    if bdir:
+        try:
+            table = _gm_msg_idx_table(bdir)
+        except Exception:
+            table = {}
+        for k, v in (table or {}).items():
+            if not str(k).startswith(_GM_MSG_IDX_AUTHOR):
+                continue
+            o = str(v or "").strip()
+            if not o or o.upper() in seen:
+                continue
+            seen.add(o.upper())
+            out.append(o.upper())
+    return out
+
+
 def _gm_resolve_punish_target(appid, botdir, gid, message, target, reply_text=""):
     """解析 bot 自主处置目标 → (oid, display_nick, source, reason)。
 
@@ -13530,6 +13565,15 @@ def _gm_resolve_punish_target(appid, botdir, gid, message, target, reply_text=""
             prev_n = recent.get(aoid.upper(), (aoid, ""))[1]
             recent[aoid.upper()] = (aoid, anick or prev_n)
 
+    # 重启后 recent 是空的：把持久化索引里的成员补进来（昵称未知，只按 oid 前缀命中）
+    for _ko in _gm_known_member_oids(botdir, gid):
+        _ku = _ko.upper()
+        if _ku in recent:
+            continue
+        _koid = _usable(_ko)
+        if _koid:
+            recent[_ku] = (_koid, "")
+
     nick_hits = [(o, n) for (o, n) in recent.values()
                  if n and n.strip().lower() == clean_target.lower()]
     if len(nick_hits) == 1:
@@ -13586,6 +13630,10 @@ async def _gm_exec_bot_punish(appid, botdir, message, gid, cmd, mid="", reply_te
             appid, cat="判定",
             detail="群管理：bot 自主处置跳过（%s｜action=%s｜target=%r｜minutes=%r｜原因=%s）→ 未发请求"
             % (glabel, action, raw_target, raw_min, resolve_why))
+        # 认不准就别猜：当场说一句怎么再来一次，否则用户只看到「她没动」
+        await _gm_say(getattr(message, "_api", None), appid, gid,
+                      str(mid or (_unique_msg_id(message)[1] if message is not None else "") or ""),
+                      "没认出来要%s谁，@ 一下他（或引用他的消息）再说一遍" % verb)
         return False, {"reason": "unresolved", "why": resolve_why}
 
     mentions = _mentions_of(message) if message is not None else []

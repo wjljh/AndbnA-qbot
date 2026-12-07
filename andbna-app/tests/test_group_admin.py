@@ -2545,6 +2545,42 @@ def case_self_mute():
         check("SM7 bot 自己的 admin 身份不外溢：缓存过 bot_state=admin 后，普通成员目标照常执行",
               role7 == "" and ok7 is True and len(posts7) == 1,
               "role7=%r ok=%s posts=%d" % (role7, ok7, len(posts7)))
+
+        # SM8 重启后 recent 为空：靠 msg_idx 里的 author:* 记录仍能按 openid 前缀认出成员
+        reset()
+        write_owner(d)
+        write_admin(d, GID_A)
+        write_names(d, GID_A)
+        br._member_roles.clear()
+        br._gm_recent_senders.clear()
+        br._msg_idx_put(d, br._GM_MSG_IDX_AUTHOR + "idx_sm8", TARGET, BOT_A, force=True)
+        msg8 = FakeMsg("sm8", "给他解禁", FakeAuthor(MASTER, "主人"), GID_A, role="member",
+                       mentions=[{"id": SELF_OID, "member_openid": SELF_OID, "is_you": True}])
+        oid8, _n8, src8, why8 = br._gm_resolve_punish_target(
+            BOT_A, d, GID_A, msg8, TARGET[:8].upper())
+        tbl = br._gm_msg_idx_table(d)
+        check("SM8 冷启动也能按 openid 前缀认出成员（msg_idx 的 author:* 持久化索引）",
+              oid8.upper() == TARGET.upper() and why8 == "ok" and src8 in ("recent_id", "recent_nick"),
+              "oid=%r src=%s why=%s known=%s tblkeys=%s" % (
+                  oid8, src8, why8, br._gm_known_member_oids(d, GID_A)[:4],
+                  [k for k in list(tbl)[:6]]))
+
+        # SM9 目标认不准时当场说一句怎么重来，别静默
+        reset()
+        write_owner(d)
+        write_admin(d, GID_A)
+        write_names(d, GID_A)
+        br._member_roles.clear()
+        br._gm_recent_senders.clear()
+        msg9 = FakeMsg("sm9", "解禁他", FakeAuthor(MASTER, "主人"), GID_A, role="member",
+                       mentions=[{"id": SELF_OID, "member_openid": SELF_OID, "is_you": True}])
+        ok9, info9 = asyncio.run(br._gm_exec_bot_punish(
+            BOT_A, d, msg9, GID_A, {"action": "unmute", "target": "查无此人"}, mid="sm9"))
+        said9 = [str(k.get("content") or "") for k in API.sent]
+        check("SM9 目标认不准 → 不发请求，并在群里说一句「@ 一下再说一遍」",
+              ok9 is False and info9.get("reason") == "unresolved"
+              and any("没认出来" in s and "@" in s for s in said9),
+              "info=%s said=%s" % (info9, said9))
     finally:
         br._GM_SELF_NOTE.clear()
         br._GM_SELF_DONE.clear()
