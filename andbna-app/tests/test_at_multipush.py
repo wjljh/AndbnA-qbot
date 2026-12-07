@@ -208,8 +208,8 @@ def case_single_at():
     check("1b 另外 4 只：0 条消息、0 次 DELETE",
           all(v == (0, 0) for v in others.values()), others)
     check("1c 消息行的 @ 标记：只有那只打「@ 我」，其余「@别人」",
-          has("%s @ 我：@我 #撤回" % author8(), APPIDS[0])
-          and all(has("%s @ 别人：@别人 #撤回" % author8(), a) for a in APPIDS[1:]),
+          has("群 %s 主人 @ 我：@我 #撤回" % GROUP[:8], APPIDS[0])
+          and all(has("群 %s 主人 @ 别人：@别人 #撤回" % GROUP[:8], a) for a in APPIDS[1:]),
           [x for x in logs() if "#撤回" in x][:6])
     check("1d 判据日志：那只 called=True，其余 called=False",
           has("→ called=True", APPIDS[0])

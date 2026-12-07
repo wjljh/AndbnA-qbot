@@ -254,9 +254,9 @@ def test_one_message():
     botdir_global = botdir
     lines = run_group("他说的是 DeepSeek", [{"id": MYID}])
     check("5a simple：被 @ 的一条消息 2~3 行", 2 <= len(lines) <= 3, lines)
-    check("5b 第一行是「消息」：作者 + @ 我 + 摘要",
-          lines and " 消息 · " in lines[0] and "7F0E6FB8" in lines[0]
-          and "@ 我：" in lines[0], lines[:1])
+    check("5b 第一行是「消息」：群 + 作者兜底 + @ 我 + 摘要",
+          lines and " 消息 · " in lines[0] and "某人(7F0E)" in lines[0]
+          and "群 group_op" in lines[0] and "@ 我：" in lines[0], lines[:1])
     check("5c 有「回复」行（发出去什么）",
           any(" 回复 · " in x for x in lines), lines)
     check("5d simple 下没有 detail 技术行",
@@ -294,6 +294,52 @@ def test_no_bot_tag():
     check("6b 有 bot 的行带 [bot]", "[ABC123]" in logs()[-1], logs()[-1])
 
 
+# ── 8 · 可读性：群名 / 昵称 / 兜底（不留 32 位 openid 与 ROBOT1.0_） ──
+def test_readable_names():
+    print("[8] 可读性（群名 / 昵称 / 兜底）")
+    global botdir_global
+    base, botdir = setup("simple")
+    botdir_global = botdir
+    write_bots(base, [{"appid": APPID, "name": "惜月", "enabled": True}])
+    gid = "8EC01109ABCDEF0123456789ABCDEF01"
+    oid = "32933F5951E59C1D8899AABBCCDDEEFF"
+    with open(os.path.join(botdir, "group_names.json"), "w", encoding="utf-8") as f:
+        json.dump({gid: {"name": "安卓搞机", "members": 99, "ts": 1}}, f, ensure_ascii=False)
+
+    # 8a 有群名 + 有昵称 → 消息 / 判定 / 回复都不出现 32 位 openid 或 ROBOT1.0_
+    clear()
+    author = FakeAuthor(oid)
+    author.username = "陆嘉静"
+    msg = FakeMsg("ROBOT1.0_deadbeef1234", "今天天气不错", author, [])
+    msg.group_openid = gid
+    asyncio.run(br._handle_group(APPID, botdir, msg, "群消息(新事件)"))
+    got = logs()
+    check("8a 消息行带群名「安卓搞机」与昵称「陆嘉静」",
+          got and "群「安卓搞机」 陆嘉静：今天天气不错" in got[0], got[:2])
+    check("8b 判定行带群名与昵称，不留 ROBOT1.0_ / 32 位 openid",
+          any("判定 · " in x and "群「安卓搞机」" in x and "陆嘉静" in x for x in got)
+          and all("ROBOT1.0_" not in x and oid not in x and gid not in x for x in got), got)
+
+    # 8c 回复行带群名
+    clear()
+    msg2 = FakeMsg("ROBOT1.0_deadbeef5678", "<@%s> 在吗" % MYID, author, [{"id": MYID}])
+    msg2.group_openid = gid
+    asyncio.run(br._handle_group(APPID, botdir, msg2, "群@"))
+    got2 = logs()
+    check("8c 回复行带群「安卓搞机」，不留 ROBOT1.0_",
+          any("回复 · 发到群「安卓搞机」：" in x for x in got2)
+          and all("ROBOT1.0_" not in x and "\n" not in x for x in got2), got2)
+
+    # 8d 拿不到群名 / 昵称 → 兜底「群 8EC01109」「某人(3293)」，绝不留 32 位 openid
+    gid_miss = "99AA1122ABCDEF0123456789ABCDEF01"
+    check("8d 群名兜底「群 99AA1122」",
+          br._group_label(botdir, gid_miss) == "群 99AA1122",
+          br._group_label(botdir, gid_miss))
+    check("8e 人名兜底「某人(3293)」",
+          br._person_label(botdir, oid) == "某人(3293)",
+          br._person_label(botdir, oid))
+
+
 def main():
     test_cats()
     test_levels()
@@ -302,6 +348,7 @@ def main():
     test_one_message()
     test_no_bot_tag()
     test_display_name()
+    test_readable_names()
     bad = [n for n, ok in RESULT if not ok]
     print("\n==== 日志格式：%d/%d 通过 ====" % (len(RESULT) - len(bad), len(RESULT)))
     if bad:

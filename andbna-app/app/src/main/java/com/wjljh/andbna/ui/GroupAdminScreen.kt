@@ -1,5 +1,6 @@
 package com.wjljh.andbna.ui
 
+import android.util.Log
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -340,23 +341,41 @@ private fun AdminRuleScreen(
                 thickness = PanelTokens.Divider,
                 color = PanelColors.dividerLine,
             )
+            val modeIdx = modeIndex(r.mode)
+            val emptyKeywords = r.keywords.isEmpty() && r.mode != GroupAdmin.MODE_MODEL
             PanelDropdown(
                 insideMargin = PanelTokens.PrefInside,
                 title = "怎么判定违规",
-                summary = MODE_SUMMARIES[modeIndex(r.mode)],
+                summary = MODE_SUMMARIES[modeIdx],
                 startAction = { RowIcon(Icons.Filled.Forum, PanelColors.onSurfaceVariantSummary) },
                 items = MODE_LABELS,
-                selectedIndex = modeIndex(r.mode),
-                onSelectedIndexChange = { i -> edit { it.copy(mode = MODE_VALUES[i]) } },
+                selectedIndex = modeIdx,
+                onSelectedIndexChange = { i ->
+                    // 选中后必须立刻落到草稿：草稿为 null（页面还在加载）时忽略，不许静默丢用户操作。
+                    // 这里只记日志、绝不抛异常 —— 这是线上代码，check 会让用户直接崩。
+                    if (i !in MODE_VALUES.indices) {
+                        Log.e("GroupAdminScreen", "mode pick out of bounds: idx=$i labels=${MODE_LABELS.size}")
+                    } else {
+                        val next = MODE_VALUES[i]
+                        val prev = rule?.mode
+                        edit { it.copy(mode = next) }
+                        val now = rule?.mode
+                        if (now != next) {
+                            Log.e("GroupAdminScreen", "mode pick dropped: idx=$i expect=$next actual=$now prev=$prev rule=${rule != null}")
+                        } else {
+                            Log.d("GroupAdminScreen", "mode pick: gid=${gid.take(8)} idx=$i $prev -> $now")
+                        }
+                    }
+                },
             )
             Text(
-                text = if (r.keywords.isEmpty() && r.mode != GroupAdmin.MODE_MODEL) {
+                text = if (emptyKeywords) {
                     "词库为空：添加关键词或改用「只用模型」"
                 } else {
-                    "复核在命中后多问一次模型，杀错更少"
+                    MODE_HINTS[modeIdx]
                 },
                 fontSize = 13.sp,
-                color = if (r.keywords.isEmpty() && r.mode != GroupAdmin.MODE_MODEL) PanelColors.error
+                color = if (emptyKeywords) PanelColors.error
                 else PanelColors.onSurfaceVariantSummary,
                 modifier = Modifier.padding(start = 4.dp),
             )
@@ -690,6 +709,12 @@ private val MODE_SUMMARIES = listOf(
     "只比对词库，最快，可能误杀",
     "先命中词库再让模型确认，更稳",
     "不看词库，每条都问模型，最花钱",
+)
+
+private val MODE_HINTS = listOf(
+    "命中词库直接处罚，不问模型、不花钱",
+    "复核在命中后多问一次模型，杀错更少",
+    "每条群消息都问模型，下面词库不生效",
 )
 
 private fun modeIndex(mode: String): Int =

@@ -477,9 +477,10 @@ def case_punish():
         mutes = [(a, b) for (m, p, a, b) in API.http.calls
                  if m == "POST" and p.endswith("restrict_chat_setting")]
         check("D1 判定 yes → 违规处置（n=1，禁言 10 分钟）",
-              ok is True and rec.get("count") == 1 and has("群管理：违规 n=1（关键词=开挂，模型=yes）→ 禁言 10 分钟"),
+              ok is True and rec.get("count") == 1
+              and has("群管理：群「%s」的「苏」命中关键词「开挂」（第 1 次，模型=yes）→ 禁言 10 分钟" % GROUP_NAME),
               "count=%s logs=%s" % (rec.get("count"),
-                                    [x for x in logs() if "群管理：违规" in x][:1]))
+                                    [x for x in logs() if "命中关键词" in x][:1]))
         check("D2 撤回走 DELETE /messages/{id}", len(recalls) == 1 and "m1" in recalls[0],
               "recalls=%s" % recalls)
         exp = expire_ts(mutes[0][1] if mutes else None)
@@ -552,7 +553,7 @@ def case_kick():
         recalls = [p for (m, p, _a, _b) in API.http.calls if m == "DELETE" and "/messages/" in p]
         check("E4 kick_at=1 且踢出成功 → 不再禁言，撤回/警告沿用阶梯语义",
               len(mutes) == 0 and len(recalls) == 1 and len(API.sent) == 1
-              and has("违规 n=1（关键词=开挂，模型=yes）→ 踢出"),
+              and has("群「%s」的「苏」命中关键词「开挂」（第 1 次，模型=yes）→ 踢出" % GROUP_NAME),
               "mutes=%d recalls=%d sent=%d" % (len(mutes), len(recalls), len(API.sent)))
 
         # E5 错误码 40103011：机器人管理端未开「移除群成员」
@@ -711,8 +712,9 @@ def case_denied():
         msg = FakeMsg("h1", "卖挂啦", FakeAuthor(HUMAN, "苏"), GID_A)
         ok = tick(msg, GID_A, msg.content)       # 不许抛
         check("H1 无群管理权限：撤回 / 禁言都失败但不抛，计数照记",
-              ok is True and has("群管理：违规 n=1") and has("撤回=失败") and has("禁言 10 分钟（失败）"),
-              [x for x in logs() if "群管理：违规 n=1" in x][:1])
+              ok is True and has("群管理：群「%s」的「苏」命中关键词「卖挂」（第 1 次" % GROUP_NAME)
+              and has("撤回=失败") and has("禁言 10 分钟（失败）"),
+              [x for x in logs() if "命中关键词" in x][:1])
         check("H2 失败日志点明「没有群管理权限」",
               has("没有群管理权限 → 继续后面几步") and has("没有群管理权限 → 已优雅降级"),
               [x for x in logs() if "群管理权限" in x][:2])
@@ -858,8 +860,8 @@ def case_welcome():
               and '<qqbot-at-user id="M_NEW"/>' in API.sent[-1]["markdown"]["content"]
               and "欢迎加入" in API.sent[-1]["markdown"]["content"],
               "sent=%s" % ([{k: v for k, v in s.items() if k != "markdown"} for s in API.sent],))
-        check("J6 日志：进群欢迎 → 已发（群=xxxx｜成员前 8 位）",
-              has("群管理：进群欢迎 → 已发（群=%s｜成员=M_NEW" % GID_A[:8]),
+        check("J6 日志：进群欢迎 → 已发（群名 + 新成员可读标识）",
+              has("群管理：进群欢迎 → 已发（群「%s」｜新成员 某人(M_NE)）" % GROUP_NAME),
               [x for x in logs() if "进群欢迎" in x][:1])
         n0 = len(API.sent)
         asyncio.run(br.group_admin_member_add(BOT_A, d, ev))
@@ -1689,7 +1691,9 @@ def case_wired():
         asyncio.run(br._handle_group(BOT_A, d, msg, "群消息(新事件)"))
         recs = [p for (m, p, _a, _b) in API.http.calls if m == "DELETE" and "/messages/" in p]
         check("Z1 群消息进 _handle_group → 违规被撤回 + 阶梯禁言（钩子接在实际链路上）",
-              len(recs) == 1 and "z1" in recs[0] and has("群管理：违规 n=1"), "recalls=%s" % recs)
+              len(recs) == 1 and "z1" in recs[0]
+              and has("群管理：群「%s」的「苏」命中关键词「开挂」（第 1 次" % GROUP_NAME),
+              "recalls=%s" % recs)
         check("Z2 违规这条不再走正常回复（处置完就 return：只发出那一条警告）",
               len(API.sent) == 1 and has("警告=已发")
               and "<qqbot-at-user" in str(API.sent[0].get("markdown") or {}),

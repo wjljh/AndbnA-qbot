@@ -51,6 +51,7 @@ MSG_SNIP = 20               # 消息 / 回复摘要超过 20 字截断加 …
 _log_level_cache = {}       # llm.json 路径 -> ((mtime_ns, size), level)
 _log_level_lock = threading.Lock()
 _AT_LOG_RE = re.compile(r"<@!?([^>]*)>")
+_QQBOT_AT_LOG_RE = re.compile(r'<qqbot-at-user\s+id="([^"]+)"\s*/?>')
 
 
 def _log_level():
@@ -89,12 +90,126 @@ def _msg_summary(text, own_ids=(), maxlen=MSG_SNIP):
     return _snip(_AT_LOG_RE.sub(_one, text), maxlen)
 
 
-def _msg_line(who, text, at="", own_ids=(), maxlen=MSG_SNIP):
-    """「消息」结论行：谁说的 + 有没有 @ 我 + 正文摘要。"""
+def _msg_line(who, text, at="", own_ids=(), maxlen=MSG_SNIP, group=""):
+    """「消息」结论行：[群] 谁说的 + 有没有 @ 我 + 正文摘要。"""
     head = str(who or "").strip() or "(未知)"
     if at:
         head += " " + ("@ " + at[1:] if at.startswith("@") else at)
+    if group:
+        head = "%s %s" % (str(group).strip(), head)
     return "%s：%s" % (head, _msg_summary(text, own_ids, maxlen))
+
+
+def _botdir_ro(appid="", botdir=""):
+    """只读定位 bot 目录（不建目录、不写盘），供日志格式化复用已有缓存。"""
+    if botdir:
+        return str(botdir)
+    if _base_dir and appid:
+        return os.path.join(str(_base_dir), str(appid))
+    return ""
+
+
+def _group_name_fast(botdir, gid):
+    """零网络、复用已有缓存取群名：内存 _gm_names → group_names.json → known_chats.json；没有 → ""。"""
+    gid = str(gid or "").strip()
+    if not gid or not botdir:
+        return ""
+    key = (os.path.abspath(str(botdir)), gid)
+    with _gm_lock:
+        hit = _gm_names.get(key)
+    if hit:
+        return hit
+    name = _gm_name_cached(botdir, gid)
+    if name:
+        return name
+    d = _load_json_cached(os.path.join(_bot_root(botdir), "known_chats.json"), {})
+    chats = d.get("chats") if isinstance(d, dict) else None
+    if isinstance(chats, list):
+        for c in chats:
+            if isinstance(c, dict) and str(c.get("openid") or "").strip() == gid:
+                nm = str(c.get("name") or "").strip()
+                if nm:
+                    return nm
+    return ""
+
+
+def _group_label(botdir, gid, appid=""):
+    """日志里的群显示：有群名 → 群「xxx」；拿不到 → 群 8EC01109；空 → 未知群。"""
+    gid = str(gid or "").strip()
+    if not gid:
+        return "未知群"
+    name = _group_name_fast(_botdir_ro(appid, botdir), gid)
+    if name:
+        return "群「%s」" % name
+    return "群 %s" % _oid8(gid)
+
+
+def _mention_name(mentions, oid):
+    """从 mentions 里按 openid 找昵称（username/nickname/name/nick），找不到 → ""。"""
+    target = str(oid or "").strip().upper()
+    if not target or not mentions:
+        return ""
+    for e in mentions:
+        if _mention_id(e).upper() != target:
+            continue
+        for k in ("username", "nickname", "name", "nick"):
+            v = e.get(k) if isinstance(e, dict) else getattr(e, k, None)
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+    return ""
+
+
+def _person_label(botdir, oid="", message=None, nick="", appid="", gid="",
+                  mentions=None, roster=None):
+    """日志里的人显示：QQ 昵称 > 同机 bot 名 > known_chats 昵称 > 主人 > 某人(前4位)。
+
+    只复用已有消息字段与 mtime 缓存（known_bots / bot_ids / known_chats / owner），
+    绝不发网络请求、不建新缓存、不留 32 位 openid。
+    """
+    n = str(nick or "").strip()
+    if n:
+        return n
+    oid = str(oid or "").strip()
+    if message is not None:
+        m_oid = _member_openid_of(message) or (_author_ids(message) or [""])[0]
+        if not oid or (m_oid and oid.upper() == str(m_oid).upper()):
+            n = _gm_nickname(message)
+            if n:
+                return n
+        n = _mention_name(_mentions_of(message), oid)
+        if n:
+            return n
+    if mentions:
+        n = _mention_name(mentions, oid)
+        if n:
+            return n
+    bdir = _botdir_ro(appid, botdir)
+    if bdir and oid:
+        table = _bot_ids(bdir)
+        target_app = table.get(oid) if isinstance(table, dict) else ""
+        if target_app:
+            if roster is not None:
+                for r in roster:
+                    if r.get("appid") == target_app and r.get("name"):
+                        return str(r["name"]).strip()
+            disp = _bot_display(target_app)
+            if disp and disp != target_app:
+                return disp
+        d = _load_json_cached(os.path.join(_bot_root(bdir), "known_chats.json"), {})
+        chats = d.get("chats") if isinstance(d, dict) else None
+        if isinstance(chats, list):
+            for c in chats:
+                if isinstance(c, dict) and str(c.get("openid") or "").strip() == oid:
+                    nm = str(c.get("name") or c.get("nick") or c.get("nickname") or "").strip()
+                    if nm:
+                        return nm
+        if _owner_openid(bdir) == oid or (gid and _group_owner(bdir, gid) == oid):
+            return "主人"
+        if oid in _known_bots(bdir):
+            return "其他bot(%s)" % oid[:4]
+    if oid:
+        return "某人(%s)" % oid[:4]
+    return "某人"
 
 
 _log_name_cache = {}        # (base_dir, appid) -> (localbots.json 的 stamp, 显示名)
@@ -1141,8 +1256,10 @@ async def _turn_collect(appid, gid, sender_key, item, conf):
             cur["items"].append(item)
             cur["last_ts"] = now
             _turn_signal(cur)
-            log("攒批：同人补充第 %d 条，重置静默窗口（群=%s｜人=%s）"
-                % (len(cur["items"]), _oid8(gid), _oid8(sender_key)),
+            log("攒批：同人补充第 %d 条，重置静默窗口（%s｜%s）"
+                % (len(cur["items"]),
+                   _group_label(_botdir_ro(appid), gid),
+                   _person_label(_botdir_ro(appid), sender_key, message=item.get("message"), gid=gid)),
                 appid, cat="判定", lv="detail")
             return [], False
         batch = {
@@ -2892,17 +3009,22 @@ async def _maybe_greet(client, appid, botdir, now=None):
                 if key in sent:
                     continue
                 if not _group_conf(botdir, gid)["enabled"]:
-                    log("随机问候跳过：群 %s 已静音（groups/%s.json enabled=false）"
-                        % (_oid8(gid), _oid8(gid)), appid, cat="系统")
+                    log("随机问候跳过：%s已静音（enabled=false）"
+                        % _group_label(botdir, gid), appid, cat="系统")
                     continue
+                gname_hit = _group_name_fast(botdir, gid)
                 try:
                     await client.api.post_group_message(group_openid=gid, msg_type=0, content=line)
                     _greet_mark(botdir, date_s, key)
-                    log("随机问候：发群 %s… 成功（时段 %s｜窗口 %s）" % (
-                        _oid8(gid), slot["name"], label), appid, cat="系统")
+                    if gname_hit:
+                        log("随机问候：发群「%s」成功（时段 %s｜窗口 %s）" % (
+                            gname_hit, slot["name"], label), appid, cat="系统")
+                    else:
+                        log("随机问候：发群 %s… 成功（时段 %s｜窗口 %s）" % (
+                            _oid8(gid), slot["name"], label), appid, cat="系统")
                     did = did or slot["name"]
                 except Exception as e:
-                    log("随机问候：发群 %s… 失败：%r" % (_oid8(gid), e), appid, cat="错误")
+                    log("随机问候：发%s 失败：%r" % (_group_label(botdir, gid), e), appid, cat="错误")
                 await asyncio.sleep(_GROUP_SEND_GAP)
         if did:
             return did
@@ -4858,8 +4980,8 @@ async def _local_web_cmd(appid, message, text, key="", group_openid="", botdir="
         return True
     if not _group_web_on(botdir, group_openid):
         # 主人也不行：群配置里显式关了联网，这条指令一个请求都不发
-        log("联网指令 #%s 被拒：该群已关闭联网（groups/%s.json web_search=false，主人也不行）"
-            % ("搜" if kind == "search" else "读", _oid8(group_openid)), appid, cat="系统")
+        log("联网指令 #%s 被拒：该群已关闭联网（%s，主人也不行）"
+            % ("搜" if kind == "search" else "读", _group_label(botdir, group_openid)), appid, cat="系统")
         await _send("这个群关掉了联网，去「bot 详情 → 群配置」里打开再问我吧。")
         return True
     style_on = bool(conf.get("search_persona_style", True))
@@ -5884,15 +6006,15 @@ async def _send_all_groups(client, t, botdir=""):
     failed = 0
     for oid in groups:
         if not _group_conf(botdir, oid)["enabled"]:
-            log("定时消息跳过：群 %s 已静音（groups/%s.json enabled=false）"
-                % (_oid8(oid), _oid8(oid)), appid, cat="系统")
+            log("定时消息跳过：%s已静音（enabled=false）"
+                % _group_label(botdir, oid), appid, cat="系统")
             continue
         try:
             await client.api.post_group_message(group_openid=oid, msg_type=0, content=text)
             sent += 1
         except Exception as e:
             failed += 1
-            log("群发失败（%s）：%r" % (str(oid)[:12], e), appid, cat="错误")
+            log("群发失败（%s）：%r" % (_group_label(botdir, oid), e), appid, cat="错误")
         await asyncio.sleep(_GROUP_SEND_GAP)
     log("定时消息群发：%d/%d 个群成功" % (sent, len(groups)), appid, cat="系统")
     return sent > 0
@@ -7297,7 +7419,7 @@ def _at_me(appid, botdir, message):
             return "yes", "正文 <@%s> 命中本 bot（id 兜底）" % t
     if toks:
         # 有 @ 但 id 不在候选集合：不能当「不是我」，也不能当「是我」→ 判不出
-        return "unknown", "正文里的提及 %s 不在候选集合" % ",".join(sorted(set(toks)))[:40]
+        return "unknown", "正文里的提及 %s 不在候选集合" % ",".join(sorted(set(_oid8(t) for t in toks)))[:40]
     if any(mids):
         return "unknown", "mentions 里的 id %s 不在候选集合" % ",".join(sorted(set(m for m in mids if m)))[:40]
     if mentions:
@@ -7934,8 +8056,9 @@ def _sender_of(botdir, message, roster=None):
         if left > 0:
             _gate_state["who_log"] = left - 1
     if left > 0:
-        log("发言人识别：author=%s → %s" % (
-            _oid8(oid) or "(无)",
+        who_id = _person_label(botdir, oid, message=message, roster=roster) if oid else "(无)"
+        log("发言人识别：%s → %s" % (
+            who_id,
             ("bot(%s)" % out[0]) if out[3] else "真人"), "", cat="系统", lv="detail")
     return out
 
@@ -8092,8 +8215,8 @@ def _downgrade_note(gid, n, limit, appid=""):
         if last == bucket:
             return False
         _gate_state["downgrade"][gid] = bucket
-    log("真人本小时已 %d 条 > 软上限 %d → 本群判定降为 conservative（groups/%s，不硬拒）"
-        % (n, limit, _oid8(gid)), appid, cat="判定")
+    log("真人本小时已 %d 条 > 软上限 %d → %s判定降为 conservative（不硬拒）"
+        % (n, limit, _group_label(_botdir_ro(appid), gid)), appid, cat="判定")
     return True
 
 
@@ -8415,8 +8538,9 @@ def _gate_claim(appid, gid, text):
             rec = {"owner": str(appid), "done": False, "ev": threading.Event(),
                    "dec": None, "ts": now, "used": {str(appid)}}
             _gate_rec[key] = rec
-    log("总模型共享键：%s%s（群里=%s）"
-        % (_session_log(hit), "" if mine else " 复用先到者的决定", _oid8(gid) or "?"), appid, cat="判定", lv="detail")
+    log("总模型共享键：%s%s（%s）"
+        % (_session_log(hit), "" if mine else " 复用先到者的决定",
+           _group_label(_botdir_ro(appid), gid)), appid, cat="判定", lv="detail")
     return rec, mine
 
 
@@ -9296,7 +9420,7 @@ async def sticker_cmd(appid, botdir, message, key, text, gid="", mid=""):
     if not _is_master_msg(botdir, gid, message):
         gate = _sticker_cmd_gate(key, _member_openid_of(message))
         if gate != "ok":
-            who = _gm_nickname(message) or _oid8(_member_openid_of(message)) or "某个人"
+            who = _person_label(botdir, _member_openid_of(message), message=message, gid=gid)
             log("表情：%s 请求过频，已拒绝（非主人，%d 秒 1 次）" % (who, _STICKER_CMD_GAP_S),
                 appid, cat="判定", lv="detail")
             if gate == "deny":
@@ -9393,7 +9517,7 @@ async def sticker_nl(appid, botdir, message, key, text, gid="", mid=""):
     if not _is_master_msg(botdir, gid, message):
         gate = _sticker_cmd_gate(key, _member_openid_of(message))
         if gate != "ok":
-            who = _gm_nickname(message) or _oid8(_member_openid_of(message)) or "某个人"
+            who = _person_label(botdir, _member_openid_of(message), message=message, gid=gid)
             log("表情：%s 请求过频，已拒绝（非主人，%d 秒 1 次）" % (who, _STICKER_CMD_GAP_S),
                 appid, cat="判定", lv="detail")
             if gate == "deny":
@@ -9417,7 +9541,7 @@ async def sticker_nl(appid, botdir, message, key, text, gid="", mid=""):
     return True
 
 
-async def _post_group(api, appid, gid, mid, content="", markdown=None):
+async def _post_group(api, appid, gid, mid, content="", markdown=None, at_names=None):
     """发一条群消息：msg_seq 由 _next_msg_seq 分配，冲突就换序号重试一次。
 
     → True 发成功 / False 放弃（已经记过日志）。非 msgseq 的异常原样抛出，
@@ -9432,14 +9556,15 @@ async def _post_group(api, appid, gid, mid, content="", markdown=None):
     else:
         kw["content"] = content
         body_len = len(str(content or ""))
+    glabel = _group_label(_botdir_ro(appid), gid)
     try:
         resp = await api.post_group_message(**kw)
     except Exception as e:
         if not _is_msgseq_dup(e):
             raise
         new = _next_msg_seq(appid, mid)
-        log("发送重试：msgseq 冲突，换 seq 重试（%d → %d｜msg_id=%s）"
-            % (seq, new, (str(mid or "") or "无")[-8:]), appid, cat="回复")
+        log("发送重试：msgseq 冲突，换 seq 重试（%s｜%d → %d）"
+            % (glabel, seq, new), appid, cat="回复")
         kw["msg_seq"] = new
         try:
             resp = await api.post_group_message(**kw)
@@ -9448,9 +9573,17 @@ async def _post_group(api, appid, gid, mid, content="", markdown=None):
             return False
         seq = new
     _gm_note_sent(appid, gid, _gm_resp_id(resp), _msg_idx_botdir(appid))
-    shown = _snip((markdown or {}).get("content") if markdown is not None else content)
-    log("发送：%s（msg_id=%s｜seq=%d｜%d 字）"
-        % (shown, (str(mid or "") or "无")[-8:], seq, body_len), appid, cat="回复")
+    raw_shown = (markdown or {}).get("content") if markdown is not None else content
+    if markdown is not None and raw_shown:
+        bdir_post = _botdir_ro(appid)
+        name_map = at_names or {}
+        raw_shown = _QQBOT_AT_LOG_RE.sub(
+            lambda m: "@" + (name_map.get(m.group(1))
+                             or _person_label(bdir_post, m.group(1), gid=gid)),
+            str(raw_shown))
+    shown = _snip(raw_shown)
+    log("发到%s：%s（%d 字）"
+        % (glabel, shown, body_len), appid, cat="回复")
     return True
 
 
@@ -9623,7 +9756,7 @@ async def _gated_turn(appid, botdir, message, gid, from_name, text, gconf, roste
         return
     ok, why_rate = _gate_rate(appid, gid)
     if not ok:
-        log("%s（群=%s｜作者=%s）" % (why_rate, _oid8(gid), from_name), appid, cat="判定")
+        log("%s（%s｜%s）" % (why_rate, _group_label(botdir, gid), from_name), appid, cat="判定")
         return
     extra, closing = "", None
     if act == "end_topic":
@@ -10001,7 +10134,7 @@ async def _gm_model_ask(appid, botdir, gid, hit, text):
 
 def _gm_name_cached(botdir, gid):
     """<botdir>/group_names.json（界面侧 7 天缓存）里的群名；没有 → ""。"""
-    d = _load_json(os.path.join(_bot_root(botdir), "group_names.json"), {})
+    d = _load_json_cached(os.path.join(_bot_root(botdir), "group_names.json"), {})
     e = d.get(str(gid or "").strip()) if isinstance(d, dict) else None
     if isinstance(e, dict):
         return str(e.get("name") or "").strip()
@@ -10630,10 +10763,10 @@ async def _gm_recall(api, appid, gid, mid, botdir="", from_idx=False):
         return False, {"code": "", "msg": "缺少 group_openid / message_id", "http": "",
                        "mine": False, "reason": "denied"}
     age = _gm_recall_expired(botdir, mid)
+    glabel = _group_label(botdir, gid, appid)
     if age is not None:
-        log("群管理：撤回跳过（本地记的接收时刻已过 %.0f 秒，官方上限 %d 秒）"
-            "｜group=%s｜target=%s → 不打平台"
-            % (age, int(_GM_RECALL_WINDOW), str(gid)[:8], str(mid)[:12]), appid, cat="错误")
+        log("群管理：撤回跳过（%s｜已过 %.0f 秒，官方上限 %d 秒）→ 不打平台"
+            % (glabel, age, int(_GM_RECALL_WINDOW)), appid, cat="错误")
         return False, {"code": "", "msg": "本地判定已超过 2 分钟", "http": "",
                        "mine": _gm_own_sent(appid, botdir, gid, mid), "reason": "expired"}
     ok, data, denied, info = await _gm_call(
@@ -10656,9 +10789,9 @@ async def _gm_recall(api, appid, gid, mid, botdir="", from_idx=False):
     hint = (_gm_recall_fail_text(info, mine)
             if str(info.get("code") or "") in _GM_RECALL_CODES else "")
     state = ("｜bot_state=%s" % (info["role"] or "unknown")) if "role" in info else ""
-    log("群管理：撤回失败 code=%s msg=%s｜group=%s｜target=%s｜http=%s｜reason=%s%s%s%s"
-        % (info.get("code") or "无", info.get("msg") or "无", str(gid or "")[:8],
-           str(mid)[:12], info.get("http") or "无", info["reason"], state,
+    log("群管理：撤回失败 code=%s msg=%s｜%s｜http=%s｜reason=%s%s%s%s"
+        % (info.get("code") or "无", info.get("msg") or "无", glabel,
+           info.get("http") or "无", info["reason"], state,
            "｜没有群管理权限 → 继续后面几步"
            if denied and info["reason"] != "too_old" else "",
            ("｜人话=%s" % hint) if hint else ""), appid, cat="错误")
@@ -10727,7 +10860,8 @@ def _gm_mute_fail_text(info, verb="禁言"):
     return "%s失败（可能没有群管理权限）" % verb
 
 
-async def _gm_mute_ex(api, appid, gid, member_oid, minutes, now=None):
+async def _gm_mute_ex(api, appid, gid, member_oid, minutes, now=None,
+                      botdir="", target_name=""):
     """禁言 / 解禁（minutes<=0 = 解禁）→ (成功?, {"code","msg","http","reason"})，绝不抛。"""
     verb = "禁言" if int(minutes or 0) > 0 else "解禁"
     if not (str(gid or "") and str(member_oid or "")):
@@ -10747,16 +10881,21 @@ async def _gm_mute_ex(api, appid, gid, member_oid, minutes, now=None):
         state_ok, st = await _gm_bot_state(api, appid, gid)
         info["role"] = str((st or {}).get("role") or "") if state_ok else ""
     state = ("｜bot_state=%s" % (info["role"] or "unknown")) if "role" in info else ""
-    log("群管理：%s失败 code=%s msg=%s｜http=%s｜reason=%s%s｜body=%s%s"
-        % (verb, info.get("code") or "无", info.get("msg") or "无", info.get("http") or "无",
-           info["reason"], state, json.dumps(body, ensure_ascii=False)[:120],
+    bdir = _botdir_ro(appid, botdir)
+    glabel = _group_label(bdir, gid)
+    ulabel = target_name or _person_label(bdir, member_oid, gid=gid)
+    log("群管理：%s失败（%s｜对象=%s）code=%s msg=%s｜http=%s｜reason=%s%s%s"
+        % (verb, glabel, ulabel, info.get("code") or "无", info.get("msg") or "无",
+           info.get("http") or "无", info["reason"], state,
            "｜没有群管理权限 → 已优雅降级" if denied else ""), appid, cat="错误")
     return False, info
 
 
-async def _gm_mute(api, appid, gid, member_oid, minutes, now=None):
+async def _gm_mute(api, appid, gid, member_oid, minutes, now=None,
+                   botdir="", target_name=""):
     """禁言 / 解禁 → 成功?（老签名：只要一个布尔值；要失败原因用 _gm_mute_ex）。"""
-    ok, _info = await _gm_mute_ex(api, appid, gid, member_oid, minutes, now)
+    ok, _info = await _gm_mute_ex(api, appid, gid, member_oid, minutes, now,
+                                  botdir=botdir, target_name=target_name)
     return ok
 
 
@@ -10786,8 +10925,8 @@ async def _gm_restrict_state(api, appid, gid):
             appid, cat="错误")
         return ok, data
     mode, members = _gm_restrict_summary(data)
-    log("群管理：禁言状态 mode=%s｜成员级禁言 %d 人"
-        % (mode or "无", len(members)), appid, cat="系统")
+    log("群管理：禁言状态（%s）mode=%s｜成员级禁言 %d 人"
+        % (_group_label(_botdir_ro(appid), gid), mode or "无", len(members)), appid, cat="系统")
     return ok, data
 
 
@@ -10844,13 +10983,14 @@ async def _gm_bot_state(api, appid, gid):
         log("群管理：群内身份自检没有 member_role → 跳过（不硬编身份）",
             appid, cat="系统", lv="detail")
         return False, {}
+    glabel = _group_label(_botdir_ro(appid), gid)
     if text:
         scope_part = ("｜recv_msg_setting=%s" % recv) if recv else ""
-        log("群管理：群内身份=%s（member_role=%s%s｜group=%s）"
-            % (text, role, scope_part, str(gid or "")[:8]), appid, cat="系统")
+        log("群管理：群内身份=%s（member_role=%s%s｜%s）"
+            % (text, role, scope_part, glabel), appid, cat="系统")
     else:
-        log("群管理：群消息范围=%s（recv_msg_setting=%s｜group=%s）"
-            % (recv_text, recv, str(gid or "")[:8]), appid, cat="系统")
+        log("群管理：群消息范围=%s（recv_msg_setting=%s｜%s）"
+            % (recv_text, recv, glabel), appid, cat="系统")
     return True, {"role": role.strip().lower(), "role_text": text,
                   "recv_msg_setting": recv, "recv_text": recv_text}
 
@@ -10951,7 +11091,7 @@ def _gm_kick_fail_text(info):
     return "踢出失败（可能没有移除群成员权限）"
 
 
-async def _gm_kick_ex(api, appid, gid, member_oid):
+async def _gm_kick_ex(api, appid, gid, member_oid, botdir="", target_name=""):
     """移除群成员（官方 POST /v2/groups/{group_openid}/batch_remove_members）→ (成功?, info)。"""
     body = _gm_kick_body(member_oid)
     if not (str(gid or "") and body["member_openids"]):
@@ -10970,17 +11110,21 @@ async def _gm_kick_ex(api, appid, gid, member_oid):
     code = str(info.get("code") or "").strip()
     hint = _GM_KICK_CODES.get(code, "")
     no_perm = denied or code in _GM_KICK_CODES
-    log("群管理：踢出失败 code=%s msg=%s｜http=%s%s%s"
-        % (code or "无", info.get("msg") or "无", info.get("http") or "无",
+    bdir = _botdir_ro(appid, botdir)
+    glabel = _group_label(bdir, gid)
+    ulabel = target_name or _person_label(bdir, body["member_openids"][0], gid=gid)
+    log("群管理：踢出失败（%s｜对象=%s）code=%s msg=%s｜http=%s%s%s"
+        % (glabel, ulabel, code or "无", info.get("msg") or "无", info.get("http") or "无",
            ("｜%s" % hint) if hint else "",
            "｜没有群管理权限 → 退化为最长时长禁言" if no_perm else "｜退化为最长时长禁言"),
         appid, cat="错误")
     return False, info
 
 
-async def _gm_kick(api, appid, gid, member_oid):
+async def _gm_kick(api, appid, gid, member_oid, botdir="", target_name=""):
     """移除群成员 → 成功?（老签名：只返布尔值；要详细失败码用 _gm_kick_ex）。"""
-    ok, _info = await _gm_kick_ex(api, appid, gid, member_oid)
+    ok, _info = await _gm_kick_ex(api, appid, gid, member_oid,
+                                  botdir=botdir, target_name=target_name)
     return ok
 
 
@@ -11066,7 +11210,7 @@ def _gm_own_sent(appid, botdir, gid, mid):
     return _msg_idx_find(botdir, _GM_MSG_IDX_MINE + mid) == mid
 
 
-async def _gm_say(api, appid, gid, mid, content, at_oid=""):
+async def _gm_say(api, appid, gid, mid, content, at_oid="", at_name=""):
     """群管理回一句话：at_oid 有值 → markdown + qqbot-at-user；mid 为空 = 主动消息。"""
     content = str(content or "").strip()
     if not content:
@@ -11084,13 +11228,16 @@ async def _gm_say(api, appid, gid, mid, content, at_oid=""):
             log("群管理：主动消息发送失败 %r" % e, appid, cat="错误")
             return False
         _gm_note_sent(appid, gid, _gm_resp_id(resp), _msg_idx_botdir(appid))
-        log("群管理：主动消息已发（群=%s｜%d 字）" % (str(gid or "")[:8], len(content)),
+        log("群管理：主动消息已发（%s｜%d 字）"
+            % (_group_label(_botdir_ro(appid), gid), len(content)),
             appid, cat="回复", lv="detail")
         _gm_sys_note_sent(_base_dir, content, at_oid)
         return True
     try:
         if md:
-            ok = await _post_group(api, appid, str(gid), str(mid), markdown={"content": md})
+            at_map = {str(at_oid): str(at_name)} if (at_oid and at_name) else None
+            ok = await _post_group(api, appid, str(gid), str(mid),
+                                   markdown={"content": md}, at_names=at_map)
         else:
             ok = await _post_group(api, appid, str(gid), str(mid), content=content)
     except Exception as e:
@@ -11713,8 +11860,10 @@ async def group_admin_cmd(appid, botdir, message, gid, text, mid="", trusted_at=
             log("群管理：#%s 未授权，且本条还叫了别的 bot → 静默（%s）" % (cmd, why_multi),
                 appid, cat="判定", lv="detail")
             return True
-        log("群管理：#%s 被拒（不是主人 / 群管理员，member_role=%s）→ 回「%s」"
-            % (cmd, _gm_member_role(message) or "未知", _GM_NO_PERM), appid, cat="判定")
+        log("群管理：#%s 被拒（%s｜操作者=%s，不是主人 / 群管理员，member_role=%s）→ 回「%s」"
+            % (cmd, _group_label(botdir, gid),
+               _person_label(botdir, _member_openid_of(message), message=message, gid=gid),
+               _gm_member_role(message) or "未知", _GM_NO_PERM), appid, cat="判定")
         await _gm_say(api, appid, gid, mid, _GM_NO_PERM)
         return True
     if cmd == "撤回":
@@ -11769,8 +11918,8 @@ async def group_admin_cmd(appid, botdir, message, gid, text, mid="", trusted_at=
                     await _gm_say(api, appid, gid, mid, _GM_RECALL_ASK)
                 return True
         ok, info = await _gm_recall(api, appid, gid, target, botdir, from_idx)
-        log("群管理：#撤回（%s｜id=%s｜code=%s｜reason=%s）→ %s"
-            % (how, str(target)[:12], (info or {}).get("code") or "无",
+        log("群管理：#撤回（%s｜%s｜code=%s｜reason=%s）→ %s"
+            % (_group_label(botdir, gid), how, (info or {}).get("code") or "无",
                (info or {}).get("reason") or "无", "成功" if ok else "失败"),
             appid, cat="判定")
         if ok:
@@ -11833,19 +11982,23 @@ async def group_admin_cmd(appid, botdir, message, gid, text, mid="", trusted_at=
                 "要%s谁？@ 对方再发一次（如 @某人 #%s 10）；已 @ 仍认不出就检查本群是否开了「全部消息」"
                 % (cmd, cmd))
         return True
+    target_name = _person_label(botdir, oid, message=message, nick=nick_hint, gid=gid)
+    glabel_cmd = _group_label(botdir, gid)
     if cmd == "禁言":
-        ok, minfo = await _gm_mute_ex(api, appid, gid, oid, minutes)
+        ok, minfo = await _gm_mute_ex(api, appid, gid, oid, minutes,
+                                      botdir=botdir, target_name=target_name)
         state_ok, _state = await _gm_restrict_state(api, appid, gid)
-        log("群管理：#禁言 %d 分钟（对象=%s）→ %s｜查询禁言状态=%s"
-            % (minutes, _oid8(oid), "成功" if ok else "失败",
+        log("群管理：#禁言 %d 分钟（%s｜对象=%s）→ %s｜查询禁言状态=%s"
+            % (minutes, glabel_cmd, target_name, "成功" if ok else "失败",
                "成功" if state_ok else "失败"), appid, cat="判定")
         if not ok:
             await _gm_say(api, appid, gid, mid,
                           await _gm_deny_reply(api, appid, gid, _gm_mute_fail_text(minfo),
                                                (minfo or {}).get("role")))
         return True
-    ok, minfo = await _gm_mute_ex(api, appid, gid, oid, 0)
-    log("群管理：#解禁（对象=%s）→ %s" % (_oid8(oid), "成功" if ok else "失败"),
+    ok, minfo = await _gm_mute_ex(api, appid, gid, oid, 0,
+                                  botdir=botdir, target_name=target_name)
+    log("群管理：#解禁（%s｜对象=%s）→ %s" % (glabel_cmd, target_name, "成功" if ok else "失败"),
         appid, cat="判定")
     if not ok:
         await _gm_say(api, appid, gid, mid,
@@ -11944,15 +12097,17 @@ async def _gm_welcome_member_add(appid, botdir, api, gid, member_oid, ts=None):
     member_oid = str(member_oid or "")
     conf = group_admin_conf(botdir, gid)
     if not (conf.get("welcome") or {}).get("enabled"):
-        log("群管理：成员进群（群=%s｜成员=%s），但该群欢迎语关着 → 不发"
-            % (gid[:8] or "?", _oid8(member_oid)), appid, cat="系统", lv="detail")
+        log("群管理：成员进群（%s｜%s），但该群欢迎语关着 → 不发"
+            % (_group_label(botdir, gid), _person_label(botdir, member_oid, gid=gid)),
+            appid, cat="系统", lv="detail")
         return False
     if not gid or not member_oid:
         log("群管理：成员进群事件缺 group_openid / member_openid → 跳过", appid, cat="系统")
         return False
     if _gm_welcome_recent(appid, gid, member_oid):
-        log("群管理：成员进群（群=%s｜成员=%s）5 分钟内已欢迎过 → 跳过（事件重复下发）"
-            % (gid[:8], _oid8(member_oid)), appid, cat="判定", lv="detail")
+        log("群管理：成员进群（%s｜%s）5 分钟内已欢迎过 → 跳过（事件重复下发）"
+            % (_group_label(botdir, gid), _person_label(botdir, member_oid, gid=gid)),
+            appid, cat="判定", lv="detail")
         return False
     mine, claim_key = await _gm_claim_join(appid, botdir, api, gid, member_oid, ts)
     if not mine:
@@ -11969,8 +12124,9 @@ async def _gm_welcome_member_add(appid, botdir, api, gid, member_oid, ts=None):
         # 抢到了却没发出去：释放认领，事件重放时换一只 bot 补，别让这次进群没人欢迎
         if _gm_claim_release(_gm_base(botdir), claim_key, appid):
             log("群管理：进群欢迎没发出去 → 释放认领（键=%s）" % claim_key, appid, cat="系统")
-    log("群管理：进群欢迎 → %s（群=%s｜成员=%s）"
-        % ("已发" if ok else "失败", gid[:8], _oid8(member_oid)), appid, cat="系统")
+    log("群管理：进群欢迎 → %s（%s｜新成员 %s）"
+        % ("已发" if ok else "失败", _group_label(botdir, gid),
+           _person_label(botdir, member_oid, gid=gid)), appid, cat="系统")
     return ok
 
 
@@ -11996,8 +12152,9 @@ async def _gm_claim_join(appid, botdir, api, gid, member_oid, ts):
     mine, owner = _gm_claim_take(_gm_base(botdir), key, appid, _my_name(appid))
     if mine:
         return True, key
-    log("群管理：进群欢迎由 %s 发，本 bot 不动（群=%s｜成员=%s）"
-        % (owner, str(gid or "")[:8], _oid8(member_oid)), appid, cat="判定")
+    log("群管理：进群欢迎由 %s 发，本 bot 不动（%s｜新成员 %s）"
+        % (owner, _group_label(botdir, gid), _person_label(botdir, member_oid, gid=gid)),
+        appid, cat="判定")
     return False, key
 
 
@@ -12077,12 +12234,12 @@ async def group_add_robot(appid, botdir, api, gid):
     gid = str(gid or "")
     conf = group_admin_conf(botdir, gid)
     if not (conf.get("welcome") or {}).get("enabled"):
-        log("群管理：本 bot 被拉进群（群=%s），该群欢迎语关着 → 不发" % (gid[:8] or "?"),
+        log("群管理：本 bot 被拉进%s，该群欢迎语关着 → 不发" % _group_label(botdir, gid),
             appid, cat="系统", lv="detail")
         return False
     ok = await _gm_say(api, appid, gid, "", _gm_welcome_text(conf, botdir, appid))
-    log("群管理：本 bot 进群欢迎 → %s（群=%s｜触发=GROUP_ADD_ROBOT，at 无效不 @）"
-        % ("已发" if ok else "失败", gid[:8] or "?"), appid, cat="系统")
+    log("群管理：本 bot 进群欢迎 → %s（%s｜触发=GROUP_ADD_ROBOT，at 无效不 @）"
+        % ("已发" if ok else "失败", _group_label(botdir, gid)), appid, cat="系统")
     return ok
 
 
@@ -12122,7 +12279,7 @@ async def _gm_warn(appid, botdir, message, gid, nick, v, n, action, oid, mid):
         say = ""
     say = str(say or "").strip() or _GM_WARN_FALLBACK
     return await _gm_say(getattr(message, "_api", None), appid, gid, mid, say,
-                         at_oid=oid or "")
+                         at_oid=oid or "", at_name=nick or "")
 
 
 async def _gm_punish(appid, botdir, message, gid, conf, v, key, nick, shared, mid):
@@ -12130,6 +12287,8 @@ async def _gm_punish(appid, botdir, message, gid, conf, v, key, nick, shared, mi
     api = getattr(message, "_api", None)
     oid = _member_openid_of(message)
     gname = await _gm_group_name(botdir, gid, api, appid) if shared else ""
+    glabel = ("群「%s」" % gname) if gname else _group_label(botdir, gid)
+    who_u = _person_label(botdir, oid, message=message, nick=nick, gid=gid)
     if shared and gname:
         path = _gm_vpath(_gm_base(botdir), gname)
         count, rec = _gm_bump(path, gname, key, appid)
@@ -12139,10 +12298,10 @@ async def _gm_punish(appid, botdir, message, gid, conf, v, key, nick, shared, mi
                 % (key, ",".join(rec.get("names") or [])), appid, cat="系统", lv="detail")
     else:
         if not shared:
-            log("群管理：计数：昵称不可用，按 bot 内独立计（键=%s）" % (key or "?"),
+            log("群管理：计数：昵称不可用，按 bot 内独立计（%s｜%s）" % (glabel, who_u),
                 appid, cat="系统")
         else:
-            log("群管理：计数：群名取不到，按 bot 内独立计（键=%s）" % (key or "?"),
+            log("群管理：计数：群名取不到，按 bot 内独立计（%s｜%s）" % (glabel, who_u),
                 appid, cat="系统")
         local = os.path.join(_bot_root(botdir), _GM_DIR,
                              (str(gid or "nogid")[:64] or "nogid") + ".violations.json")
@@ -12156,23 +12315,30 @@ async def _gm_punish(appid, botdir, message, gid, conf, v, key, nick, shared, mi
         recall_ok, _recall_info = await _gm_recall(api, appid, gid, mid, botdir)
     action = ""
     if kick_at > 0 and n >= kick_at and oid:
-        kicked, _kinfo = await _gm_kick_ex(api, appid, gid, oid)
+        kicked, _kinfo = await _gm_kick_ex(api, appid, gid, oid, botdir=botdir, target_name=who_u)
         if kicked:
             action = "踢出"
         else:
             minutes = max(minutes, _gm_longest_minutes(conf.get("steps")))
-            muted = await _gm_mute(api, appid, gid, oid, minutes)
+            muted = await _gm_mute(api, appid, gid, oid, minutes, botdir=botdir, target_name=who_u)
             action = "踢出失败 → 最长禁言 %d 分钟%s" % (minutes, "" if muted else "（禁言也失败）")
     elif oid:
-        muted = await _gm_mute(api, appid, gid, oid, minutes)
+        muted = await _gm_mute(api, appid, gid, oid, minutes, botdir=botdir, target_name=who_u)
         action = "禁言 %d 分钟%s" % (minutes, "" if muted else "（失败）")
     else:
         action = "拿不到成员 openid，未禁言"
     warn_ok = False
     if conf.get("warn_enabled"):
         warn_ok = await _gm_warn(appid, botdir, message, gid, nick, v, n, action, oid, mid)
-    log("群管理：违规 n=%d（关键词=%s，模型=%s）→ %s｜撤回=%s｜警告=%s"
-        % (n, v.get("hit") or "无", v.get("model") or "不问", action,
+    hit_word = v.get("hit") or ""
+    model_v = v.get("model") or ""
+    reason_part = ("命中关键词「%s」" % hit_word) if hit_word else "模型判定违规"
+    meta_bits = ["第 %d 次" % n]
+    if model_v and model_v != "不问":
+        meta_bits.append("模型=%s" % model_v)
+    sep_de = "的" if glabel.endswith("」") else " 的"
+    log("群管理：%s%s「%s」%s（%s）→ %s｜撤回=%s｜警告=%s"
+        % (glabel, sep_de, who_u, reason_part, "，".join(meta_bits), action,
            ("成功" if recall_ok else "失败") if conf.get("recall_enabled") else "关",
            ("已发" if warn_ok else "失败") if conf.get("warn_enabled") else "关"),
         appid, cat="判定")
@@ -12203,13 +12369,17 @@ async def _group_admin_tick(appid, botdir, message, gid, text, mid="", trusted_a
         return False
     mine, other = _gm_claim(appid, _my_name(appid), text)
     if not mine:
-        log("群管理：已由 %s 处理，本 bot 不动（%s）" % (other, _gm_hit_label(hit, mode)),
+        log("群管理：已由 %s 处理，本 bot 不动（%s｜%s）"
+            % (other, _group_label(botdir, gid), _gm_hit_label(hit, mode)),
             appid, cat="判定")
         return False
     v = await _gm_verdict(appid, botdir, gid, conf, text, hit)
     if not v["violation"]:
-        log("群管理：关键词命中但判定不是违规（关键词=%s，模型=%s）→ 不动"
-            % (hit or "无", v.get("model") or "不问"), appid, cat="判定", lv="detail")
+        glabel_v = _group_label(botdir, gid)
+        who_v = _person_label(botdir, oid, message=message, nick=nick, gid=gid)
+        log("群管理：%s「%s」关键词命中但判定不是违规（关键词=%s，模型=%s）→ 不动"
+            % (glabel_v, who_v, hit or "无", v.get("model") or "不问"),
+            appid, cat="判定", lv="detail")
         return False
     return await _gm_punish(appid, botdir, message, gid, conf, v, key, nick, shared, mid)
 
@@ -12233,23 +12403,27 @@ async def _handle_group(appid, botdir, message, tag):
     _msg_idx_note(appid, botdir, message, mid)
     text = (getattr(message, "content", "") or "").strip()
     # 同一个消息 id 只处理一次；但键里带上正文哈希 —— id 万一被复用，不同内容不会被吃掉
+    gid = str(getattr(message, "group_openid", "") or "")
+    glabel = _group_label(botdir, gid)
     if not _mark_seen(("%s|%s" % (mid, _hash_text(text)[:12])) if mid else ""):
-        log("%s：重复 id=%s，跳过（同一事件同时推了 @ / 普通两种）" % (tag, mid[:12]), appid, cat="判定")
+        log("%s（%s）：重复消息，跳过（同一事件同时推了 @ / 普通两种）" % (tag, glabel), appid, cat="判定")
         return
     if not trusted_at:
         _dump_gateway_raw(botdir, "group_message_create", getattr(message, "raw", None) or {})
-    gid = str(getattr(message, "group_openid", "") or "")
-    brief = "%s｜id=%s｜群=%s｜内容=%s" % (
-        tag, mid[:12], gid[:8], _msg_summary(text, _my_id_set(appid, botdir)))
     # 总模型的开关与名单每条消息现读：启停 bot / 改开关之后，下一条消息就按新配置走
     gconf = _gate_conf(_base_dir)
     roster = _enabled_roster(_base_dir)
     my_name = _my_name(appid)
     from_name, _from_appid, author_oid, from_bot = _sender_of(botdir, message, roster)
+    who_log = from_name if from_bot else _person_label(
+        botdir, author_oid, message=message, gid=gid, roster=roster)
+    brief = "%s｜%s：%s" % (
+        glabel, who_log, _msg_summary(text, _my_id_set(appid, botdir)))
     body = _strip_mentions(text)
-    # 收到什么：simple 下每条消息的第一行（谁说的 + 有没有 @ 我 + 摘要），先看收到什么再看回不回
-    log(_msg_line(from_name if from_bot else (_oid8(author_oid) or from_name), text,
-                  _at_tag(appid, botdir, message), _my_id_set(appid, botdir)),
+    # 收到什么：simple 下每条消息的第一行（群 + 谁说的 + 有没有 @ 我 + 摘要），先看收到什么再看回不回
+    log(_msg_line(who_log, text,
+                  _at_tag(appid, botdir, message), _my_id_set(appid, botdir),
+                  group=glabel),
         appid, cat="消息")
     # 总模型候选 = enabled **且**当前有运行实例：点名一个没在跑的 bot 等于白花钱且没人接。
     # 运行中不足两个 → 按现有规则不走总模型（各 bot 各判各的）。
@@ -12294,7 +12468,7 @@ async def _handle_group(appid, botdir, message, tag):
     # 闸 5 · 群级配置（<botdir>/groups/<gid>.json）：整群静音直接掐掉，后面几道闸都不用走
     # （gc 在上面就算好了：总模型候选要按它判「该群的自动接话」）
     if not gc["enabled"]:
-        log("跳过：该群已静音（groups/%s.json enabled=false）｜%s" % (_oid8(gid), brief), appid, cat="判定")
+        log("跳过：该群已静音（%s）｜%s" % (glabel, brief), appid, cat="判定")
         return
 
     # 句数：真人发言把所有 bot 计数清零；bot 发言只给自己 +1
@@ -12395,10 +12569,10 @@ async def _handle_group(appid, botdir, message, tag):
             return
         if len(items) > 1:
             message, tag, mid, text, body, trusted_at = _merge_turn_items(items)
-            brief = "%s｜id=%s｜群=%s｜内容=%s" % (
-                tag, mid[:12], gid[:8], _msg_summary(text, _my_id_set(appid, botdir)))
-            log("攒批合并：%d 条消息合成一轮回复（人=%s｜%s）"
-                % (len(items), _oid8(sender_key), brief), appid, cat="判定")
+            brief = "%s｜%s：%s" % (
+                glabel, who_log, _msg_summary(text, _my_id_set(appid, botdir)))
+            log("攒批合并：%d 条消息合成一轮回复（%s）"
+                % (len(items), brief), appid, cat="判定")
             gconf = _gate_conf(_base_dir)
             roster = _enabled_roster(_base_dir)
             gc = _group_conf(botdir, gid)
@@ -12621,8 +12795,8 @@ def _make_client(appid, secret, botdir, gen=None):
             if _dedupe_message(appid, message, "频道"):
                 return
             text = (getattr(message, "content", "") or "").strip()
-            log(_msg_line(_oid8((_author_ids(message) or [""])[0]) or "频道@", text,
-                          "@我", _my_id_set(appid, botdir)), appid, cat="消息")
+            log(_msg_line(_person_label(botdir, (_author_ids(message) or [""])[0], message=message),
+                          text, "@我", _my_id_set(appid, botdir), group="频道"), appid, cat="消息")
             try:
                 say = await _reply(appid, botdir, "c" + str(message.channel_id), "", text,
                                    images=_attachments_of(message))
@@ -12676,8 +12850,8 @@ def _make_client(appid, secret, botdir, gen=None):
             images = _attachments_of(message)
             if images:
                 log("私聊收到 %d 张图片附件" % len(images), appid, cat="消息", lv="detail")
-            log(_msg_line(_oid8((_author_ids(message) or [""])[0]) or "私聊", text,
-                          "", _my_id_set(appid, botdir)), appid, cat="消息")
+            log(_msg_line(_person_label(botdir, (_author_ids(message) or [""])[0], message=message),
+                          text, "", _my_id_set(appid, botdir), group="私聊"), appid, cat="消息")
             # 存档：私聊收到的每一条都记（会话 id 就是对方的 user_openid）
             _arc_put(botdir, "c2c", str(getattr(message.author, "user_openid", "") or ""),
                      (_author_ids(message) or [""])[0], text)
@@ -12798,8 +12972,8 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
         group_web = _group_web_on(botdir, gid_key)
         web_on = bool(conf.get("web_search_enabled", True)) and group_web
         if not group_web and _needs_web(incoming or ""):
-            log("联网：该群已关闭联网（groups/%s.json web_search=false），本条跳过触发词搜索"
-                % _oid8(gid_key), appid, cat="系统")
+            log("联网：该群已关闭联网（%s），本条跳过触发词搜索"
+                % _group_label(botdir, gid_key), appid, cat="系统")
         auto_decide = web_on and bool(conf.get("search_auto_decide", True))
         msgs = _build_messages(botdir, key, who, incoming, first=first, search_hint=auto_decide,
                                member_oid=_member_openid_ctx.get())
