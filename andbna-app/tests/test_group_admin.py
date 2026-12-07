@@ -21,6 +21,7 @@
 import asyncio
 import datetime
 import json
+import logging
 import os
 import re
 import shutil
@@ -118,6 +119,17 @@ class ForbiddenError(RuntimeError):
             self.code = code
 
 
+class ServerError(RuntimeError):
+    """botpy 的 500 类（名字与真的一致）。
+
+    注意 HttpErrorDict 里没有 400 → 平台回 400 时 botpy 抛的也是这个类，
+    所以 _gm_err_status 会把真 400 反查成 500（真机 21:0x 那条日志的 http=500 就是这么来的）。
+    """
+
+    def __init__(self, msg):
+        self.msgs = msg
+
+
 class _BodyHttp(object):
     """http 层不抛、直接把平台返回体当成功值返回的实现（有的版本就这样）。"""
 
@@ -188,6 +200,8 @@ def reset():
     br._log_level_cache.clear()
     br._roster_cache["stamp"] = None
     br._state["log"][:] = []
+    br._state["log_detail"][:] = []
+    br._state["log_simple"][:] = []
     br._seen_set.clear()
     del br._seen_ids[:]
     br._outbox.clear()
@@ -259,6 +273,11 @@ def write_admin(d, gid, **kw):
 
 def logs():
     return list(br._state["log"])
+
+
+def dlogs():
+    """详细档：每条事件都写（与界面当前视角无关），验原始响应这类长行用它。"""
+    return list(br._state["log_detail"])
 
 
 def has(text):
@@ -2249,6 +2268,156 @@ def case_kick_real():
         br._bot_group_roles.clear()
 
 
+# ── KS 踢出：原始响应（状态码 / body / code / trace_id）+ 群内身份三层 ─────────
+
+def _botpy_fail_line(url, status, body, trace="None"):
+    """botpy http.py 在 raise 之前打的那一行（真机格式，逐字）。"""
+    return ("[botpy] 接口请求异常，请求连接: %s, 错误代码: %s, 返回内容: %s, trace_id:%s"
+            % (url, status, body, trace))
+
+
+def _feed_botpy(url, status, body, trace="None"):
+    """把上面那行喂给 botpy 的 logger：_gm_raw_hook 装上的抄写器会把它收进 _GM_RAW_BUF。"""
+    br._gm_raw_hook()
+    logging.getLogger("botpy").error(_botpy_fail_line(url, status, body, trace))
+
+
+def case_kick_raw():
+    """真机实测（2026-12，直接用 token 打 batch_remove_members）：
+    平台回 HTTP 400 + {"message":…, "code":40103012, "err_code":40103012, "trace_id":"…"}，
+    而 botpy 只把 message 抬进异常 → 详细档里既没有码也没有 trace_id，用户只能看到一句原话。
+    botpy 自己在 raise 前会把整份 body 打进 ERROR 日志，这里从那儿回捞（不重发请求）。
+    三层拒法：40103011=机器人侧开关、40103012=群主群内授权、11703=机器人不是本群管理员。
+    """
+    real_model, real_reply = br._gm_model_ask, br._reply
+    try:
+        d = botdir(BOT_A)
+        br._reply = stub_reply()
+        br._member_roles.clear()
+        br._bot_group_roles.clear()
+        br._GM_RAW_BUF.clear()
+
+        BODY = {"message": "操作失败, 群主已经关闭操作权限", "code": 40103012,
+                "err_code": 40103012, "trace_id": "8d59181435e9ff87533fe32acc15fe66"}
+        URL = ("https://api.sgroup.qq.com/v2/groups/%s/batch_remove_members" % GID_A)
+
+        # KS1 只给原话（无 code）的异常 + botpy 的失败原文 → code / trace_id 都能回捞
+        _feed_botpy(URL, 400, BODY)
+        cap = br._gm_raw_last("/v2/groups/{group_openid}/batch_remove_members")
+        check("KS1 botpy 那行原文能回捞：状态码 / body 全文 / code / trace_id",
+              cap.get("http") == "400"
+              and "群主已经关闭操作权限" in cap.get("raw", "")
+              and cap.get("trace_id") == "8d59181435e9ff87533fe32acc15fe66"
+              and br._gm_code_of_raw(cap.get("raw")) == "40103012",
+              "cap=%s" % (cap,))
+
+        # KS2 走完整链路：失败后详细档要写全 code / http / trace_id / 原始响应
+        reset()
+        br._gm_raw_hook()
+        br._GM_RAW_BUF.clear()
+        br._member_roles.clear()
+        write_admin(d, GID_A, kick_at=1)
+        write_names(d, GID_A)
+        br._gm_model_ask = stub_model("yes")
+        br._reply = stub_reply()
+        API.http.bot_state = {"member_role": "member", "recv_msg_setting": "all"}
+        API.http.fail = {"batch_remove_members":
+                         ForbiddenError("操作失败, 群主已经关闭操作权限")}
+        _feed_botpy(URL, 400, BODY)
+        msg = FakeMsg("ks2", "开挂教程", FakeAuthor(KR_HUMAN, "老K"), GID_A)
+        tick(msg, GID_A, msg.content)
+        lines = [x for x in dlogs() if "踢出失败" in x]
+        line = lines[0] if lines else ""
+        check("KS2 踢出失败的详细档：状态码(平台真值 400，不按类名写 403) + trace_id + 原始响应 + 平台码",
+              "code=40103012" in line and "http=400" in line
+              and "trace_id=8d59181435e9ff87533fe32acc15fe66" in line
+              and "原始响应=" in line and "群主已经关闭操作权限" in line,
+              line[:400])
+
+        # KS3 该群 member_role=member → 文案必须说「机器人不是本群管理员，踢人/禁言都用不了」
+        check("KS3 bot_state=member → 提示机器人不是本群管理员，踢人/禁言都用不了",
+              "机器人不是本群管理员，踢人/禁言都用不了" in br._gm_kick_fail_text(
+                  {"code": "40103012", "role": "member"}) and "bot_state=member" in line,
+              br._gm_kick_fail_text({"code": "40103012", "role": "member"}))
+
+        # KS4 bot_state=admin → 不再劝去授权（权限已具备），别把用户引去开开关
+        check("KS4 bot_state=admin → 说权限已具备，不劝去授权",
+              "权限已具备" in br._gm_kick_fail_text({"code": "40103012", "role": "admin"})
+              and "不是本群管理员" not in br._gm_kick_fail_text({"code": "40103012", "role": "admin"}),
+              br._gm_kick_fail_text({"code": "40103012", "role": "admin"}))
+
+        # KS5 查不到 bot_state（role=""）→ 一个字都不编
+        check("KS5 拿不到 bot_state → 文案原样，不编身份",
+              br._gm_kick_fail_text({"code": "40103012", "role": ""})
+              == br._GM_KICK_CODES["40103012"],
+              br._gm_kick_fail_text({"code": "40103012", "role": ""}))
+
+        # KS6 11703「机器人不是群管理员」：平台第三层拒法，实测 member_role=member 的群就是它
+        check("KS6 11703 → 文案说机器人不是本群管理员（平台原话就是这句）",
+              "11703" in br._gm_kick_fail_text({"code": "11703"})
+              and "机器人不是本群管理员" in br._gm_kick_fail_text({"code": "11703"})
+              and br._gm_kick_code_of({"code": "", "msg": "机器人不是群管理员"}) == "11703",
+              br._gm_kick_fail_text({"code": "11703"}))
+
+        # KS7 40103011 除了「管理端开关」还要提醒群主群内单独授权（用户截图底部那行字）
+        t11 = br._gm_kick_fail_text({"code": "40103011"})
+        check("KS7 40103011 文案：管理端开关按群生效 + 群主在群内单独授权",
+              "QQ 开放平台管理端" in t11 and "群内单独授权" in t11 and "按群生效" in t11, t11)
+
+        # KS9 真 5xx（无业务码）→ 重试一次再判定失败
+        reset()
+        br._gm_raw_hook()
+        br._GM_RAW_BUF.clear()
+        br._member_roles.clear()
+        write_admin(d, GID_A, kick_at=1)
+        write_names(d, GID_A)
+        br._gm_model_ask = stub_model("yes")
+        br._reply = stub_reply()
+        API.http.fail = {"batch_remove_members": ServerError("<html>502 Bad Gateway</html>")}
+        _feed_botpy(URL, 500, "<html>502 Bad Gateway</html>")
+        msg = FakeMsg("ks9", "开挂教程", FakeAuthor(KR_HUMAN, "老K"), GID_A)
+        tick(msg, GID_A, msg.content)
+        kicks = [p for (m, p, _a, _b) in API.http.calls if "batch_remove_members" in p]
+        check("KS9 平台真 5xx 且无业务码 → 踢出重试一次（共 2 次请求）",
+              len(kicks) == 2 and has("重试一次") and has("踢出失败 → 最长禁言"),
+              "kicks=%d" % len(kicks))
+
+        # KS10 400 + 业务码 40103011（权限判定）→ 绝不重试
+        reset()
+        br._gm_raw_hook()
+        br._GM_RAW_BUF.clear()
+        br._member_roles.clear()
+        write_admin(d, GID_A, kick_at=1)
+        write_names(d, GID_A)
+        br._gm_model_ask = stub_model("yes")
+        br._reply = stub_reply()
+        API.http.fail = {"batch_remove_members": ServerError("操作失败, 机器人已经关闭操作权限")}
+        _feed_botpy(URL, 400, {"message": "操作失败, 机器人已经关闭操作权限",
+                               "code": 40103011, "err_code": 40103011,
+                               "trace_id": "fab07330ace71799e4f5953a4d857000"})
+        msg = FakeMsg("ks10", "开挂教程", FakeAuthor(KR_HUMAN, "老K"), GID_A)
+        tick(msg, GID_A, msg.content)
+        kicks = [p for (m, p, _a, _b) in API.http.calls if "batch_remove_members" in p]
+        line10 = [x for x in dlogs() if "踢出失败" in x]
+        check("KS10 400+业务码 → 不重试，且状态码写平台真值 400（不是 botpy 反查的 500）",
+              len(kicks) == 1 and not has("重试一次")
+              and line10 and "code=40103011" in line10[0] and "http=400" in line10[0]
+              and "trace_id=fab07330ace71799e4f5953a4d857000" in line10[0],
+              "kicks=%d line=%s" % (len(kicks), (line10[0][:260] if line10 else "")))
+
+        # KS8 原始响应里的成员 openid 脱敏：码 / 原话 / trace_id 一个不动
+        masked = br._gm_raw_mask(
+            "{'code': 40103012, 'message': '操作失败, 群主已经关闭操作权限', "
+            "'member_openids': ['9F8E7D6C5B4A39281706F5E4D3C2B1A0']}")
+        check("KS8 原始响应只露 openid 前 8 位，码/原话/trace_id 不动",
+              "9F8E7D6C" in masked and "9F8E7D6C5A" not in masked
+              and "40103012" in masked and "群主已经关闭操作权限" in masked, masked)
+    finally:
+        br._gm_model_ask, br._reply = real_model, real_reply
+        br._member_roles.clear()
+        br._bot_group_roles.clear()
+        br._GM_RAW_BUF.clear()
+
 def main():
     write_roster()
     reset()
@@ -2297,6 +2466,8 @@ def main():
     case_at_event_payload()
     reset()
     case_kick_real()
+    reset()
+    case_kick_raw()
     reset()
     case_wired()
     shutil.rmtree(FILES_DIR, ignore_errors=True)

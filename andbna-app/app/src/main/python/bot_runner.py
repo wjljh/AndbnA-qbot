@@ -10325,18 +10325,31 @@ _GM_MEMBERS_MAX_PAGES = 5        # 最多翻 5 页（150 人），留足 60 QPM 
 # 官方批量移除群成员：POST /v2/groups/{group_openid}/batch_remove_members，单次最多 20 个，30 QPM
 _GM_KICK_PATH = "/v2/groups/{group_openid}/batch_remove_members"
 _GM_KICK_MAX_BATCH = 20
+_GM_NOT_ADMIN_TIP = "机器人不是本群管理员，踢人/禁言都用不了"
 _GM_KICK_CODES = {
-    "40103011": "踢出失败（40103011）：机器人管理端没开「移除群成员」，去 QQ 开放平台管理端打开",
-    "40103012": "踢出失败（40103012）：群主没给机器人「移除群成员」权限，让群主在群设置里授权",
+    # 2026-12 实测：这个开关按 (bot, 群) 生效 —— 同一只 bot「sudo rm -rf /bug」回 40103012、
+    # 「云裳谷地」回 40103011，两边 bot_state 都是 admin。所以白名单里没有本群时也是它。
+    "40103011": "踢出失败（40103011）：机器人管理端没开「移除群成员」（按群生效：去 QQ 开放平台"
+                "管理端把本群加进群管理白名单并勾上），另外需要群主在群内单独授权"
+                "（群设置里给机器人管理员）",
+    "40103012": "踢出失败（40103012）：群主没给机器人「移除群成员」权限，"
+                "让群主在群设置里单独授权（群设置里给机器人管理员）",
+    "11703": "踢出失败（11703）：%s（群设置里给机器人管理员）" % _GM_NOT_ADMIN_TIP,
 }
-# 官方文档「群成员批量移除」的错误码原话（2026-12 核对）：
-#   40103011「操作失败, 机器人已经关闭操作权限」→ WEB 管理端给机器人开「移除群成员」开关
-#   40103012「操作失败, 群主已经关闭操作权限」→ 群主在群设置里授权
+# 三层权限，平台用三个码分开（2026-12 用真机 token 直接打 batch_remove_members 实测）：
+#   40103011「操作失败, 机器人已经关闭操作权限」→ 机器人侧开关（WEB 管理端「群聊管理能力」
+#             的白名单群；不在白名单的群，同一只 bot 也回这个码）
+#   40103012「操作失败, 群主已经关闭操作权限」→ 白名单开了也还要群主在群内单独授权
+#             （群设置里给机器人管理员）——用户截图底下那行字说的正是这一层
+#   11703     「机器人不是群管理员」              → bot_state 的 member_role 不是 admin/owner
+# 三者互不影响：实测同一只 bot「云裳谷地」回 40103011、「sudo rm -rf /bug」回 40103012、
+# 「鱼」回 40103012、「奥黛塔…」回 11703，四次 bot_state 分别是 admin/admin/admin/member。
 # botpy 只把 body.message 抬进异常、丢 code，真机 20:49 那条日志的 msg 就是 40103011 的原话、
-# code 却是「无」→ 只会退化成泛泛一句。所以按原话反查码，两条路都要认。
+# code 却是「无」→ 按原话反查码；body 原文靠 _gm_raw_last 从 botpy 的日志里回捞。
 _GM_KICK_MSG_CODES = (
     ("机器人已经关闭操作权限", "40103011"),
     ("群主已经关闭操作权限", "40103012"),
+    ("不是群管理员", "11703"),
 )
 _GM_KICK_TARGET_ADMIN = "不可操作：%s不能被机器人移除（平台只允许移除普通成员）"
 _GM_ZW = "\u200b\u200c\u200d\ufeff\u2060"     # 零宽字符：有人用它拆词绕关键词
@@ -11092,22 +11105,152 @@ def _gm_nested_code(src, depth=0):
     return ""
 
 
-def _gm_err_info(src):
-    """异常 或 平台返回体 → {"code","msg","http"}（msg 截断 _GM_MSG_MAX 字）。
+_GM_RAW_MAX = 400                 # 原始响应进详细档就留这么多字（够看原话 + 码 + trace_id）
+_GM_RAW_TTL = 20.0                # botpy 那行原文只在这段时间内算「本次失败」的证据
+_GM_RAW_BUF = collections.deque(maxlen=16)
+_GM_TRACE_KEYS = ("trace_id", "traceId", "traceID", "request_id", "requestId")
+# botpy http.py 在 raise 之前先打一行：
+#   接口请求异常，请求连接: <url>, 错误代码: <status>, 返回内容: <body>, trace_id:<X-Tps-trace-Id>
+# 这是**唯一**不重发请求就能拿到平台原话 / code / trace_id 的地方（异常里只有 message）。
+_GM_RAW_RE = re.compile(
+    r"请求连接[:：]\s*(\S+?),\s*错误代码[:：]\s*(\d+),\s*返回内容[:：]\s*(.*?),\s*trace_id[:：]\s*(\S*)",
+    re.S)
+_GM_RAW_HOOK = {"on": False}
 
-    botpy 的 _handle_response 只把 body 的 message 抬进异常（code 丢了），所以 code
-    依次试：字段 → 正文里的 code=xxx → 正文里裸的业务码。都没有就留空。
+
+def _gm_raw_hook():
+    """挂一次就够（botpy 的 logger 是全局单例）：失败原文抄进 _GM_RAW_BUF，绝不抛。"""
+    if _GM_RAW_HOOK["on"]:
+        return
+
+    try:
+        import logging as _logging
+
+        class _GmBotpyRaw(_logging.Handler):
+            def emit(self, record):
+                try:
+                    line = record.getMessage()
+                    if "接口请求异常" not in line:
+                        return
+                    hit = _GM_RAW_RE.search(line)
+                    if hit:
+                        _GM_RAW_BUF.append((time.time(), hit.group(1), hit.group(2),
+                                            hit.group(3), hit.group(4)))
+                except Exception:
+                    pass
+
+        _logging.getLogger("botpy").addHandler(_GmBotpyRaw())
+        _GM_RAW_HOOK["on"] = True
+    except Exception:
+        pass
+
+
+def _gm_raw_last(path):
+    """最近一条与 path 对得上的 botpy 失败原文 → {"http","raw","trace_id"}；没有 → {}。"""
+    leaf = str(path or "").rstrip("/").rsplit("/", 1)[-1]
+    now = time.time()
+    for ts, url, status, body, trace in reversed(list(_GM_RAW_BUF)):
+        if now - ts > _GM_RAW_TTL:
+            break
+        if leaf and leaf not in str(url):
+            continue
+        head_trace = "" if str(trace or "").strip().lower() in ("", "none") else str(trace).strip()
+        # 实测：这几个群接口的响应头没有 X-Tps-trace-Id（botpy 那行写的是 trace_id:None），
+        # 真正的 trace_id 在返回体里 —— 头部没有就再往 body 里抠一次。
+        return {"http": str(status or ""), "raw": str(body or ""),
+                "trace_id": head_trace or _gm_trace_of_raw(body)}
+    return {}
+
+
+def _gm_raw_mask(s):
+    """原始响应里的成员 openid 只露前 8 位（32 位大写十六进制）；code / 原话 / trace_id 不动。"""
+    return re.sub(r"\b[0-9A-F]{32}\b", lambda m: _oid8(m.group(0)), str(s or ""))
+
+
+def _gm_trace_of(src):
+    """返回体里的 trace_id / request_id → 字符串（没有就 ""）。"""
+    if isinstance(src, dict):
+        for k in _GM_TRACE_KEYS:
+            v = src.get(k)
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+        for k in _GM_NESTED_KEYS:
+            v = src.get(k)
+            if isinstance(v, dict):
+                t = _gm_trace_of(v)
+                if t:
+                    return t
+        return ""
+    if src is not None:
+        for k in _GM_TRACE_KEYS:
+            v = getattr(src, k, None)
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+    return ""
+
+
+def _gm_trace_of_raw(raw):
+    """原始 body 里的 trace_id（平台把它放在返回体里）→ 字符串；没有 → ""。"""
+    s = str(raw or "")
+    if not s:
+        return ""
+    try:
+        t = _gm_trace_of(json.loads(s))
+        if t:
+            return t
+    except Exception:
+        pass
+    m = re.search(r"['\"]trace_?id['\"]\s*:\s*['\"]([0-9a-zA-Z_.\-]{8,})", s)
+    return m.group(1) if m else ""
+
+
+def _gm_dump(src):
+    """返回体 → 一行原文（JSON 优先，截到 _GM_RAW_MAX）。"""
+    if src is None:
+        return ""
+    try:
+        if isinstance(src, (dict, list, tuple)):
+            return json.dumps(src, ensure_ascii=False, default=str)[:_GM_RAW_MAX]
+        return str(src)[:_GM_RAW_MAX]
+    except Exception:
+        return ""
+
+
+def _gm_code_of_raw(raw):
+    """原始 body → 业务 code（JSON 优先，其次 "code": 40103011 / 'code': 40103011）。"""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    try:
+        code = _gm_body_code(json.loads(s))
+        if code:
+            return code
+    except Exception:
+        pass
+    m = re.search(r"['\"]code['\"]\s*:\s*['\"]?(-?[0-9]{3,10})", s)
+    return m.group(1) if m else ""
+
+
+def _gm_err_info(src):
+    """异常 或 平台返回体 → {"code","msg","http","raw","trace_id"}（msg 截断 _GM_MSG_MAX 字）。
+
+    botpy 的 _handle_response 只把 body 的 message 抬进异常（code / trace_id 都丢），所以
+    code 依次试：字段 → 正文里的 code=xxx → 正文里裸的业务码。都没有就留空。
+    raw / trace_id 拿不到就留空 —— 详细档要看得出平台到底说了什么，也要看得出没拿到。
     """
-    code = msg = http = ""
+    code = msg = http = raw = trace = ""
     if isinstance(src, dict):
         code = _gm_body_code(src)
         msg = str(src.get("message") or src.get("msg") or "").strip()
+        raw = _gm_dump(src)
+        trace = _gm_trace_of(src)
         if not code:
             code = _gm_nested_code(src, 1)
     elif src is not None:
         http = _gm_err_status(src)
         msg = _gm_why(src).split(": ", 1)[-1].strip()
         code = ""
+        trace = _gm_trace_of(src)
         for name in _GM_CODE_KEYS:
             v = getattr(src, name, None)
             if v not in (None, "", 0, "0"):
@@ -11123,7 +11266,8 @@ def _gm_err_info(src):
                 if m:
                     code = m.group(1)
                     break
-    return {"code": str(code or ""), "msg": str(msg or "")[:_GM_MSG_MAX], "http": str(http or "")}
+    return {"code": str(code or ""), "msg": str(msg or "")[:_GM_MSG_MAX], "http": str(http or ""),
+            "raw": str(raw or "")[:_GM_RAW_MAX], "trace_id": str(trace or "")}
 
 
 def _gm_recall_reason(info, mine, from_idx=False):
@@ -11183,6 +11327,7 @@ async def _gm_call(api, method, path, body=None, query=None, **params):
     http = getattr(api, "_http", None) if api is not None else None
     if http is None or not hasattr(http, "request"):
         return False, "没有可用的 api 对象", False, {"code": "", "msg": "没有可用的 api 对象", "http": ""}
+    _gm_raw_hook()          # 第一次调就挂上 botpy 的失败原文抄写器（幂等）
     kw = {}
     if body is not None:
         kw["json"] = body
@@ -11192,7 +11337,19 @@ async def _gm_call(api, method, path, body=None, query=None, **params):
         data = await http.request(_gm_route(method, path, **params), **kw)
     except Exception as e:
         why = _gm_why(e)
-        return False, why, _gm_denied(why), _gm_err_info(e)
+        info = _gm_err_info(e)
+        # botpy 把整份 body 打在它自己的 ERROR 日志里：原话 / code / trace_id 只从那儿回捞得到
+        cap = _gm_raw_last(path)
+        if cap:
+            # 状态码以平台给的真值为准：异常类名反查只是兜底（实测 batch_remove_members
+            # 回的是 400，按类名会写成 403，误导「没权限」的判断）
+            info["http"] = str(cap.get("http") or info.get("http") or "")
+            info["raw"] = str(cap.get("raw") or info.get("raw") or "")[:_GM_RAW_MAX]
+            info["trace_id"] = str(cap.get("trace_id") or info.get("trace_id") or "")
+            body_code = _gm_code_of_raw(info["raw"])
+            if body_code and not str(info.get("code") or ""):
+                info["code"] = body_code
+        return False, why, _gm_denied(why), info
     # 有的实现不抛、直接把 {"code":…,"message":…} 当成功返回：这里的 code 才是判据
     if _gm_body_code(data):
         why = _gm_why(data)
@@ -11557,20 +11714,49 @@ def _gm_kick_code_of(info):
     return ""
 
 
+def _gm_kick_retryable(info):
+    """这次失败值不值得重试：只有「平台真 5xx 且没给业务码」才算瞬时故障。
+
+    实测 batch_remove_members 的权限拒绝是 HTTP 400 + {"code":40103011,"trace_id":…}；
+    而 botpy 的 errors.HttpErrorDict 里没有 400 → 它抛 ServerError，按类名反查就成了
+    「http=500」（真机 21:0x 那条日志就是这么来的）。所以状态码只认 _gm_raw_last 回捞的
+    真值，认不到就不重试 —— 别把权限问题重试成「平台抖动」。
+    """
+    info = info or {}
+    if str(info.get("code") or ""):
+        return False
+    return str(info.get("http") or "") in ("500", "502", "503", "504")
+
+
+def _gm_role_fail_hint(base, role):
+    """在失败文案后面补一句「群内身份」：bot_state 查到了才补（查不到就原样返回，绝不编）。
+
+    member（或任何非 admin/owner）= 平台侧根本不给这只 bot 踢人/禁言的能力：
+    实测同一批群里 member_role=member 的那个群直接回 11703「机器人不是群管理员」。
+    """
+    r = str(role or "").strip().lower()
+    text = _gm_role_text(r)
+    if not text:
+        return base
+    if r in ("admin", "owner"):
+        return "%s（群内身份=%s：权限已具备，可能是别的原因）" % (base, text)
+    return "%s（%s：群设置里给机器人管理员）" % (base, _GM_NOT_ADMIN_TIP)
+
+
 def _gm_kick_fail_text(info):
-    """踢出失败的人话提示：目标身份 > 40103011 / 40103012 > 平台原话。"""
+    """踢出失败的人话提示：目标身份 > 40103011 / 40103012 / 11703 > 平台原话 > 群内身份。"""
     info = info or {}
     if str(info.get("reason") or "") == "target_admin":
         return _GM_KICK_TARGET_ADMIN % (_gm_role_text(info.get("target_role")) or "群主 / 管理员")
     code = _gm_kick_code_of(info)
     if code in _GM_KICK_CODES:
-        return _GM_KICK_CODES[code]
+        return _gm_role_fail_hint(_GM_KICK_CODES[code], info.get("role"))
     if code:
-        return "踢出失败：平台拒绝（code %s）" % code
+        return _gm_role_fail_hint("踢出失败：平台拒绝（code %s）" % code, info.get("role"))
     msg = str(info.get("msg") or "").strip()
     if msg:
-        return "踢出失败：平台拒绝（%s）" % msg
-    return "踢出失败（可能没有移除群成员权限）"
+        return _gm_role_fail_hint("踢出失败：平台拒绝（%s）" % msg, info.get("role"))
+    return _gm_role_fail_hint("踢出失败（可能没有移除群成员权限）", info.get("role"))
 
 
 def _gm_kick_short_reason(info):
@@ -11581,6 +11767,7 @@ def _gm_kick_short_reason(info):
     return {
         "40103011": "管理端没开「移除群成员」",
         "40103012": "群主没授权「移除群成员」",
+        "11703": "机器人不是本群管理员",
     }.get(_gm_kick_code_of(info), "")
 
 
@@ -11611,6 +11798,15 @@ async def _gm_kick_ex(api, appid, gid, member_oid, botdir="", target_name="",
         return False, info
     ok, data, denied, info = await _gm_call(
         api, "POST", _GM_KICK_PATH, body=body, group_openid=str(gid))
+    if not ok and _gm_kick_retryable(info):
+        # 只有「真 5xx 且没有业务码」才重试一次：平台瞬时故障重试有用，
+        # 带 40103011 / 11703 的是权限判定，再打十次也是同一句话。
+        log("群管理：踢出被平台 %s 拒（无业务码）→ 重试一次" % (info or {}).get("http"),
+            appid, cat="系统",
+            detail="群管理：踢出 HTTP=%s 无业务码 → 重试一次（%s）"
+            % ((info or {}).get("http") or "无", (info or {}).get("msg") or "无"))
+        ok, data, denied, info = await _gm_call(
+            api, "POST", _GM_KICK_PATH, body=body, group_openid=str(gid))
     if ok:
         res = str(data.get("remove_members_result") or "").strip().lower() if isinstance(data, dict) else ""
         if res == "success":
@@ -11621,18 +11817,26 @@ async def _gm_kick_ex(api, appid, gid, member_oid, botdir="", target_name="",
     info = dict(info or {})
     if not info.get("target_role") and role:
         info["target_role"] = role
+    # 失败后问一次 bot_state：平台三层拒法（机器人侧开关 40103011 / 群主群内授权 40103012 /
+    # 机器人不是本群管理员 11703）只有 member_role 分得开最后一层，而那一层踢人禁言都用不了。
+    # 只在失败时打这一次，成功路径一次都不多打。
+    st_ok, st = await _gm_bot_state(api, appid, gid)
+    info["role"] = str((st or {}).get("role") or "") if st_ok else ""
     code = _gm_kick_code_of(info)          # 平台丢了 code 就按原话反查（40103011 / 40103012）
     if code:
         info["code"] = code
     hint = _GM_KICK_CODES.get(code, "")
     no_perm = denied or code in _GM_KICK_CODES
+    role_word = ("bot_state=%s" % (info["role"] or "unknown")) if st_ok else ""
     bdir = _botdir_ro(appid, botdir)
     glabel = _group_label(bdir, gid)
     ulabel = target_name or _person_label(bdir, body["member_openids"][0], gid=gid)
     log("群管理：%s踢出「%s」失败（%s），改禁言" % (glabel, ulabel, _gm_kick_fail_text(info)),
         appid, cat="错误",
-        detail="群管理：踢出失败（%s｜对象=%s）code=%s msg=%s｜http=%s%s%s"
+        detail="群管理：踢出失败（%s｜对象=%s）code=%s msg=%s｜http=%s｜trace_id=%s｜原始响应=%s%s%s%s"
         % (glabel, ulabel, code or "无", info.get("msg") or "无", info.get("http") or "无",
+           info.get("trace_id") or "无", _gm_raw_mask(info.get("raw")) or "无",
+           ("｜%s" % role_word) if role_word else "",
            ("｜%s" % hint) if hint else "",
            "｜没有群管理权限 → 退化为最长时长禁言" if no_perm else "｜退化为最长时长禁言"))
     return False, info
