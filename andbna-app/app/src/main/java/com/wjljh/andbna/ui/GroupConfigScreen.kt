@@ -1,10 +1,5 @@
 package com.wjljh.andbna.ui
 
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Forum
 import androidx.compose.material.icons.filled.Notes
@@ -19,33 +14,28 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.unit.dp
+import com.wjljh.andbna.local.BotRestarts
 import com.wjljh.andbna.local.BotStore.dailyLimit
 import com.wjljh.andbna.local.GroupConfig
 import com.wjljh.andbna.local.GroupNames
-import com.wjljh.andbna.ui.component.PanelArrowRow
-import com.wjljh.andbna.ui.component.PanelDropdown
-import com.wjljh.andbna.ui.component.PanelEmptyState
 import com.wjljh.andbna.ui.component.AppToast
+import com.wjljh.andbna.ui.component.PanelEmptyState
 import com.wjljh.andbna.ui.component.PanelNotice
 import com.wjljh.andbna.ui.component.PanelPillRow
 import com.wjljh.andbna.ui.component.PanelPrimaryButton
 import com.wjljh.andbna.ui.component.PanelSecondaryButton
 import com.wjljh.andbna.ui.component.PanelTextField
-import com.wjljh.andbna.ui.component.PanelTokens
+import com.wjljh.andbna.ui.component.PrefArrowRow
+import com.wjljh.andbna.ui.component.PrefCardContent
+import com.wjljh.andbna.ui.component.PrefDivider
+import com.wjljh.andbna.ui.component.PrefDropdownRow
+import com.wjljh.andbna.ui.component.PrefSection
+import com.wjljh.andbna.ui.component.PrefSwitchRow
+import com.wjljh.andbna.ui.component.SecondaryPrefScaffold
 import com.wjljh.andbna.ui.util.PredictiveBackGate
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import com.wjljh.andbna.local.BotRestarts
-import top.yukonga.miuix.kmp.basic.HorizontalDivider
-import top.yukonga.miuix.kmp.basic.Icon
-import top.yukonga.miuix.kmp.basic.IconButton
-import top.yukonga.miuix.kmp.basic.Scaffold
-import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.basic.TopAppBar
-import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.extended.Back
 import top.yukonga.miuix.kmp.nav.core.NavDisplay
 import top.yukonga.miuix.kmp.nav.core.NavDisplayEffects
 import top.yukonga.miuix.kmp.nav.core.NavKey
@@ -53,8 +43,6 @@ import top.yukonga.miuix.kmp.nav.core.navBackStackOf
 import top.yukonga.miuix.kmp.nav.core.rememberNavSystemCornerRadius
 import top.yukonga.miuix.kmp.nav.transition.NavSwipeDirection
 import top.yukonga.miuix.kmp.nav.transition.navTransitionSource
-import top.yukonga.miuix.kmp.preference.SwitchPreference
-import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 /**
  * 「群配置」二级页（bot 详情页那一行进来）：列出 known_chats 里见过的群，一行一个，点开编辑。
@@ -149,47 +137,42 @@ private fun GroupListPage(
     onPick: (String) -> Unit,
     onBack: () -> Unit,
 ) {
-    Scaffold(
-        containerColor = PanelColors.surface,
-        topBar = { GroupConfigHeader(appid, onBack) },
-    ) { pad ->
-        Column(
-            Modifier
-                .fillMaxSize()
-                .padding(pad)
-                .verticalScroll(rememberScrollState()),
-        ) {
-            PageColumn(metrics) {
-                if (loaded && rows.isEmpty()) {
-                    SectionCard(metrics) {
-                        PanelEmptyState(
-                            icon = Icons.Filled.Forum,
-                            title = "还没有记录到群",
-                            body = "让 bot 在群里被 @ 一次，再回来就能看到。" +
-                                "没配过的群跟 bot 设置走。",
-                        )
-                    }
+    SecondaryPrefScaffold(
+        metrics = metrics,
+        title = "群配置",
+        subtitle = "AppID " + appid,
+        onBack = onBack,
+    ) {
+        if (loaded && rows.isEmpty()) {
+            PrefSection {
+                PrefCardContent {
+                    PanelEmptyState(
+                        icon = Icons.Filled.Forum,
+                        title = "还没有记录到群",
+                        body = "让 bot 在群里被 @ 一次，再回来就能看到。" +
+                            "没配过的群跟 bot 设置走。",
+                    )
                 }
-
-                if (rows.isNotEmpty()) {
-                    SectionCard(metrics, title = "群 · " + rows.size, gap = 10.dp) {
-                        rows.forEach { row ->
-                            PanelArrowRow(
-                                title = groupTitle(row.id, names[row.id]),
-                                summary = groupSummary(row.id, names[row.id]),
-                                icon = Icons.Filled.Forum,
-                                modifier = Modifier.navTransitionSource(route = GroupSub.Edit(row.id)),
-                                onClick = { onPick(row.id) },
-                            )
-                        }
-                    }
-                }
-
-                PanelNotice(
-                    "一个群一份覆盖文件：groups/<openid>.json。没配过的群跟 bot 设置走",
-                )
             }
         }
+
+        if (rows.isNotEmpty()) {
+            PrefSection(title = "群 · " + rows.size) {
+                rows.forEach { row ->
+                    PrefArrowRow(
+                        title = groupTitle(row.id, names[row.id]),
+                        summary = groupSummary(row.id, names[row.id]),
+                        icon = Icons.Filled.Forum,
+                        modifier = Modifier.navTransitionSource(route = GroupSub.Edit(row.id)),
+                        onClick = { onPick(row.id) },
+                    )
+                }
+            }
+        }
+
+        PanelNotice(
+            "一个群一份覆盖文件：groups/<openid>.json。没配过的群跟 bot 设置走",
+        )
     }
 }
 
@@ -274,144 +257,97 @@ private fun GroupEditScreen(
         if (limitIndex == LIMIT_CUSTOM && (limit ?: 0) > 0) limit else null,
     )
 
-    Scaffold(
-        containerColor = PanelColors.surface,
-        topBar = {
-            TopAppBar(
-                title = "群配置",
-                largeTitle = "群配置",
-                subtitle = if (name.isBlank()) GroupNames.label(gid, "")
-                else name + " · " + gid.take(8),
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(
-                            imageVector = MiuixIcons.Back,
-                            contentDescription = "返回",
-                            tint = MiuixTheme.colorScheme.onBackground,
-                        )
+    SecondaryPrefScaffold(
+        metrics = metrics,
+        title = "群配置",
+        subtitle = if (name.isBlank()) GroupNames.label(gid, "")
+        else name + " · " + gid.take(8),
+        onBack = onBack,
+    ) {
+        PrefSection(title = "接话 · 联网 · 本群") {
+            PrefDropdownRow(
+                title = "自动接话",
+                summary = AUTO_SUMMARIES[autoIndex(autoReply)],
+                icon = Icons.Filled.Forum,
+                items = AUTO_LABELS,
+                selectedIndex = autoIndex(autoReply),
+                onSelectedIndexChange = { i ->
+                    autoReply = when (i) {
+                        1 -> true
+                        2 -> false
+                        else -> null
                     }
                 },
             )
-        },
-    ) { pad ->
-        Column(
-            Modifier
-                .fillMaxSize()
-                .padding(pad)
-                .verticalScroll(rememberScrollState()),
-        ) {
-            PageColumn(metrics) {
-                SectionCard(metrics, title = "接话 · 联网 · 本群", gap = 10.dp) {
-                    PanelDropdown(
-                        insideMargin = PanelTokens.PrefInside,
-                        title = "自动接话",
-                        summary = AUTO_SUMMARIES[autoIndex(autoReply)],
-                        startAction = { RowIcon(Icons.Filled.Forum, PanelColors.onSurfaceVariantSummary) },
-                        items = AUTO_LABELS,
-                        selectedIndex = autoIndex(autoReply),
-                        onSelectedIndexChange = { i ->
-                            autoReply = when (i) {
-                                1 -> true
-                                2 -> false
-                                else -> null
-                            }
-                        },
-                    )
-                    PanelDropdown(
-                        insideMargin = PanelTokens.PrefInside,
-                        title = "联网",
-                        summary = WEB_SUMMARIES[autoIndex(webSearch)],
-                        startAction = { RowIcon(Icons.Filled.Tune, PanelColors.onSurfaceVariantSummary) },
-                        items = WEB_LABELS,
-                        selectedIndex = autoIndex(webSearch),
-                        onSelectedIndexChange = { i ->
-                            webSearch = when (i) {
-                                1 -> true
-                                2 -> false
-                                else -> null
-                            }
-                        },
-                    )
-                    // 每日额度：弹出列表（跟随全局 / 不限 / 5 / 10 / 20 / 50 / 自定义…）；
-                    // 「跟随全局」不写自己的覆盖值，读设置页「每日上限」那一档
-                    PanelDropdown(
-                        insideMargin = PanelTokens.PrefInside,
-                        title = "每日额度",
-                        summary = when (limitIndex) {
-                            LIMIT_FOLLOW -> "跟设置页「每日上限」走，本群不单独设"
-                            LIMIT_UNLIMITED -> "这个群不限每日条数"
-                            else -> "超过后该群当天不再回复"
-                        },
-                        startAction = { RowIcon(Icons.Filled.Speed, PanelColors.onSurfaceVariantSummary) },
-                        items = limitLabels,
-                        selectedIndex = limitIndex,
-                        onSelectedIndexChange = { i ->
-                            if (i == LIMIT_CUSTOM) {
-                                custom = true          // 就地输入：下面立刻出现输入框，数字沿用当前值
-                            } else {
-                                custom = false
-                                limit = when (i) {
-                                    LIMIT_FOLLOW -> null
-                                    LIMIT_UNLIMITED -> 0
-                                    else -> LIMIT_PRESETS[i - 2]
-                                }
-                            }
-                        },
-                    )
-                    if (limitIndex == LIMIT_CUSTOM) {
-                        PanelTextField(
-                            value = (limit ?: 0).let { if (it > 0) it.toString() else "" },
-                            onValueChange = { v ->
-                                limit = v.filter { c -> c.isDigit() }.take(4).toIntOrNull() ?: 0
-                            },
-                            label = "自定义额度，留空则不限",
-                            numeric = true,
-                        )
+            PrefDropdownRow(
+                title = "联网",
+                summary = WEB_SUMMARIES[autoIndex(webSearch)],
+                icon = Icons.Filled.Tune,
+                items = WEB_LABELS,
+                selectedIndex = autoIndex(webSearch),
+                onSelectedIndexChange = { i ->
+                    webSearch = when (i) {
+                        1 -> true
+                        2 -> false
+                        else -> null
                     }
-                    // 「本群」原来是自己一张卡（卡里只有一个开关）：并进这张卡，
-                    // 组与组之间用一条细线表达，不再多造一层卡。
-                    HorizontalDivider(
-                        modifier = Modifier.padding(vertical = 2.dp),
-                        thickness = PanelTokens.Divider,
-                        color = PanelColors.dividerLine,
+                },
+            )
+            // 每日额度：弹出列表（跟随全局 / 不限 / 5 / 10 / 20 / 50 / 自定义…）；
+            // 「跟随全局」不写自己的覆盖值，读设置页「每日上限」那一档
+            PrefDropdownRow(
+                title = "每日额度",
+                summary = when (limitIndex) {
+                    LIMIT_FOLLOW -> "跟设置页「每日上限」走，本群不单独设"
+                    LIMIT_UNLIMITED -> "这个群不限每日条数"
+                    else -> "超过后该群当天不再回复"
+                },
+                icon = Icons.Filled.Speed,
+                items = limitLabels,
+                selectedIndex = limitIndex,
+                onSelectedIndexChange = { i ->
+                    if (i == LIMIT_CUSTOM) {
+                        custom = true          // 就地输入：下面立刻出现输入框，数字沿用当前值
+                    } else {
+                        custom = false
+                        limit = when (i) {
+                            LIMIT_FOLLOW -> null
+                            LIMIT_UNLIMITED -> 0
+                            else -> LIMIT_PRESETS[i - 2]
+                        }
+                    }
+                },
+            )
+            if (limitIndex == LIMIT_CUSTOM) {
+                PrefCardContent {
+                    PanelTextField(
+                        value = (limit ?: 0).let { if (it > 0) it.toString() else "" },
+                        onValueChange = { v ->
+                            limit = v.filter { c -> c.isDigit() }.take(4).toIntOrNull() ?: 0
+                        },
+                        label = "自定义额度，留空则不限",
+                        numeric = true,
                     )
-                    SwitchPreference(
-                        insideMargin = PanelTokens.PrefInside,
-                        title = "整群静音",
-                        summary = if (enabled) "关闭 · 这个群照常回"
-                        else "开启 · @ 也不回，定时群发也跳过",
-                        startAction = { RowIcon(Icons.Filled.Notes, PanelColors.onSurfaceVariantSummary) },
-                        checked = !enabled,
-                        onCheckedChange = { muted -> enabled = !muted },
-                    )
-                }
-
-                PanelPillRow {
-                    PanelPrimaryButton(text = "保存", onClick = { save() }, modifier = Modifier.weight(1f))
-                    PanelSecondaryButton(text = "返回", onClick = onBack, modifier = Modifier.weight(1f))
                 }
             }
+            // 「本群」原来是自己一张卡（卡里只有一个开关）：并进这张卡，
+            // 组与组之间用一条细线表达，不再多造一层卡。
+            PrefDivider()
+            PrefSwitchRow(
+                title = "整群静音",
+                summary = if (enabled) "关闭 · 这个群照常回"
+                else "开启 · @ 也不回，定时群发也跳过",
+                icon = Icons.Filled.Notes,
+                checked = !enabled,
+                onCheckedChange = { muted -> enabled = !muted },
+            )
+        }
+
+        PanelPillRow {
+            PanelPrimaryButton(text = "保存", onClick = { save() }, modifier = Modifier.weight(1f))
+            PanelSecondaryButton(text = "返回", onClick = onBack, modifier = Modifier.weight(1f))
         }
     }
-}
-
-/** 群配置页顶栏：细线返回箭头 + 大标题（与关于页 / 主题页 / 模型配置页同一套）。 */
-@Composable
-private fun GroupConfigHeader(appid: String, onBack: () -> Unit) {
-    TopAppBar(
-        title = "群配置",
-        largeTitle = "群配置",
-        subtitle = "AppID " + appid,
-        navigationIcon = {
-            IconButton(onClick = onBack) {
-                Icon(
-                    imageVector = MiuixIcons.Back,
-                    contentDescription = "返回",
-                    tint = MiuixTheme.colorScheme.onBackground,
-                )
-            }
-        },
-    )
 }
 
 /** 「跟随全局」在每日额度列表里的下标：不写覆盖值，读设置页「每日上限」那一档。 */

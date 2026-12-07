@@ -1,22 +1,12 @@
 package com.wjljh.andbna.ui
 
 import android.content.Context
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBars
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -36,23 +26,25 @@ import com.wjljh.andbna.local.BotStore
 import com.wjljh.andbna.local.SecureStore
 import com.wjljh.andbna.ui.component.AppToast
 import com.wjljh.andbna.ui.component.PanelChip
-import com.wjljh.andbna.ui.component.PanelDropdown
 import com.wjljh.andbna.ui.component.PanelEllipsisField
 import com.wjljh.andbna.ui.component.PanelPillRow
-import com.wjljh.andbna.ui.component.PanelTokens
 import com.wjljh.andbna.ui.component.PanelPrimaryButton
+import com.wjljh.andbna.ui.component.PanelTokens
+import com.wjljh.andbna.ui.component.PrefCardContent
+import com.wjljh.andbna.ui.component.PrefDivider
+import com.wjljh.andbna.ui.component.PrefDropdownRow
+import com.wjljh.andbna.ui.component.PrefFooterHint
+import com.wjljh.andbna.ui.component.PrefNote
+import com.wjljh.andbna.ui.component.PrefSection
+import com.wjljh.andbna.ui.component.PrefSwitchRow
+import com.wjljh.andbna.ui.component.SecondaryPrefScaffold
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import top.yukonga.miuix.kmp.basic.BasicComponent
-import top.yukonga.miuix.kmp.basic.HorizontalDivider
-import top.yukonga.miuix.kmp.basic.Icon
-import top.yukonga.miuix.kmp.basic.IconButton
-import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.layout.SheetMotion
-import top.yukonga.miuix.kmp.preference.SwitchPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.window.WindowBottomSheet
 
@@ -230,343 +222,342 @@ fun ModelConfigScreen(metrics: Metrics, onBack: () -> Unit) {
         AppToast.show("已填入「" + name + "」，点保存后落盘")
     }
 
-    Scaffold(containerColor = PanelColors.surface, topBar = { ModelConfigHeader(onBack) }) { pad ->
-        Column(
-            Modifier
-                .fillMaxSize()
-                .padding(pad)
-                .verticalScroll(rememberScrollState()),
-        ) {
-            PageColumn(metrics) {
-                // ① 接口：地址 + Key（掩码 + 眼睛 + 系统安全键盘）
-                SectionCard(metrics, title = "接口", gap = 10.dp) {
-                    PanelEllipsisField(
-                        value = api,
-                        onValueChange = { api = it },
-                        hint = "https://api.deepseek.com",
-                        label = "接口地址",
-                    )
-                    PanelEllipsisField(
-                        value = key,
-                        onValueChange = { key = it },
-                        hint = "sk-…",
-                        secret = true,
-                        label = "API Key",
-                    )
-                }
-
-                // ② 主模型：读列表 → 底部卡片 → 选中回填
-                SectionCard(metrics, title = "主模型") {
-                    PanelEllipsisField(
-                        value = mainModel,
-                        onValueChange = { mainModel = it },
-                        hint = "deepseek-chat",
-                        mono = false,
-                    )
-                    PanelPillRow(modifier = Modifier.padding(top = 10.dp)) {
-                        PanelPrimaryButton(
-                            text = if (busy == "main") "读取中…" else "读取模型",
-                            modifier = Modifier.fillMaxWidth(),
-                            enabled = busy.isEmpty(),
-                            onClick = { readInto("main") },
-                        )
-                    }
-                }
-
-                // ③ 四个槽位模型：识图 / 判定 / 摘要 / 搜索。留空 = 沿用主模型（落盘存空串）。
-                //    版式完全一样，所以**合成一张卡**：组与组之间用 13sp 小标签 + 分隔线表达，
-                //    不再一屏四张同样的卡（原来这四张卡把页面撑得很长）。
-                SectionCard(metrics, title = "其他模型", gap = PanelTokens.ContentGap) {
-                    SlotBlock(
-                        title = "识图模型",
-                        help = "留空则沿用主模型",
-                        value = visionModel,
-                        main = mainModel,
-                        busy = busy == "vision",
-                        anyBusy = busy.isNotEmpty(),
-                        onValueChange = { visionModel = it },
-                        onRead = { readInto("vision") },
-                    )
-                    SlotDivider()
-                    SlotBlock(
-                        title = "判定模型",
-                        help = "留空则沿用主模型",
-                        value = judgeModel,
-                        main = mainModel,
-                        busy = busy == "judge",
-                        anyBusy = busy.isNotEmpty(),
-                        onValueChange = { judgeModel = it },
-                        onRead = { readInto("judge") },
-                    )
-                    SlotDivider()
-                    SlotBlock(
-                        title = "摘要模型",
-                        help = "留空则沿用主模型",
-                        value = summaryModel,
-                        main = mainModel,
-                        busy = busy == "summary",
-                        anyBusy = busy.isNotEmpty(),
-                        onValueChange = { summaryModel = it },
-                        onRead = { readInto("summary") },
-                    )
-                    SlotDivider()
-                    SlotBlock(
-                        title = "搜索模型",
-                        help = "留空则沿用主模型，#搜 / #读 转述靠它",
-                        value = searchModel,
-                        main = mainModel,
-                        busy = busy == "search",
-                        anyBusy = busy.isNotEmpty(),
-                        onValueChange = { searchModel = it },
-                        onRead = { readInto("search") },
-                    )
-                }
-
-                // ④ 思考强度：点一行 → 弹列表面板（与人格选择器同一个 miuix 下拉）→ 选中回填
-                SectionCard(metrics, title = "思考强度", gap = 10.dp) {
-                    PanelDropdown(
-                        insideMargin = PanelTokens.PrefInside,
-                        title = "取值",
-                        // 不指定 = 请求体里不带 reasoning_effort（用平台默认），右侧直接显示选中项
-                        summary = if (effortTrim.isEmpty()) "不带这个字段"
-                        else "发出去的是 " + effortTrim,
-                        items = EFFORT_ITEMS,
-                        selectedIndex = effortIndex,
-                        onSelectedIndexChange = { i ->
-                            verifyDetail = ""
-                            verifyOpen = false
-                            when {
-                                // 「自定义…」只是就地摊开输入框，不改当前值
-                                i == EFFORT_ITEMS.lastIndex -> {
-                                    customOpen = true
-                                    AppToast.show("各家取值不同，比如 default，填完点确定")
-                                }
-                                i == 0 -> {
-                                    customOpen = false
-                                    effort = ""
-                                    AppToast.show("选了不指定，请求里不带 reasoning_effort")
-                                }
-                                else -> {
-                                    customOpen = false
-                                    // 显示大写，存/发小写（协议要的就是小写）
-                                    effort = effortWire(EFFORT_DISPLAYS[i - 1])
-                                    AppToast.show(
-                                        "已选「" + EFFORT_DISPLAYS[i - 1] +
-                                            "」，发送值 " + effort + "，点保存才落盘"
-                                    )
-                                }
-                            }
-                        },
-                    )
-                    // 大写只用于显示：这里把真正会发出去的值写死给用户看，免得以为发了 Upper
-                    Text(
-                        text = if (effortTrim.isEmpty())
-                            "这次不带 reasoning_effort，按平台默认"
-                        else "这次发出去的是 " + effortTrim + "，大写只是显示",
-                        fontSize = 13.sp,
-                        color = PanelColors.primary,
-                        modifier = Modifier.padding(start = 4.dp),
-                    )
-                    if (customShown) {
-                        PanelEllipsisField(
-                            value = effort,
-                            onValueChange = { effort = it },
-                            hint = "填任意值，例如 default",
-                            label = "自定义思考强度",
-                            mono = false,
-                        )
-                        PanelChip(
-                            text = "确定",
-                            onClick = { customOpen = false },
-                        )
-                    }
-                    Text(
-                        text = "官方 DeepSeek 可选 None / Minimal / Low / Medium / High / " +
-                            "Xhigh / Ultra / Max",
-                        fontSize = 13.sp,
-                        color = PanelColors.onSurfaceVariantSummary,
-                        modifier = Modifier.padding(top = 6.dp),
-                    )
-                    PanelPillRow(modifier = Modifier.padding(top = 10.dp)) {
-                        PanelPrimaryButton(
-                            text = if (verifyBusy) "验证中…" else "验证思考强度",
-                            modifier = Modifier.fillMaxWidth(),
-                            enabled = !verifyBusy && busy.isEmpty(),
-                            onClick = { runVerify() },
-                        )
-                    }
-                    if (verifyDetail.isNotBlank()) {
-                        PanelChip(
-                            text = if (verifyOpen) "收起详情" else "展开详情",
-                            onClick = { verifyOpen = !verifyOpen },
-                        )
-                        if (verifyOpen) {
-                            Text(
-                                text = verifyDetail,
-                                fontSize = 12.sp,
-                                fontFamily = FontFamily.Monospace,
-                                color = PanelColors.onSurfaceVariantSummary,
-                                modifier = Modifier.padding(top = 6.dp),
-                            )
-                        }
-                    }
-                }
-
-                // ⑤ 上下文窗口（token）：与思考强度同一套「点一行 → 弹列表」样式
-                val winPreset = WINDOW_PRESETS.indexOfFirst { it.second == contextWindow.trim() }
-                val winCustomShown = windowCustom || winPreset < 0
-                SectionCard(metrics, title = "上下文窗口") {
-                    PanelDropdown(
-                        insideMargin = PanelTokens.PrefInside,
-                        title = "取值",
-                        summary = if (winCustomShown)
-                            "自定义 " + contextWindow.trim().ifBlank { BotStore.DEFAULT_CONTEXT_WINDOW }
-                        else "现在 " + WINDOW_PRESETS[winPreset].first +
-                            " · " + WINDOW_PRESETS[winPreset].second,
-                        items = WINDOW_ITEMS,
-                        selectedIndex = if (winCustomShown) WINDOW_ITEMS.lastIndex else winPreset,
-                        onSelectedIndexChange = { i ->
-                            if (i == WINDOW_ITEMS.lastIndex) {
-                                windowCustom = true
-                                AppToast.show("各家上限不同，64K~1M 常见，填完点保存")
-                            } else {
-                                windowCustom = false
-                                contextWindow = WINDOW_PRESETS[i].second
-                                AppToast.show(
-                                    "已选「" + WINDOW_PRESETS[i].first + "」，" +
-                                        WINDOW_PRESETS[i].second + " tokens，点保存才落盘"
-                                )
-                            }
-                        },
-                    )
-                    if (winCustomShown) {
-                        PanelEllipsisField(
-                            value = contextWindow,
-                            onValueChange = { contextWindow = it },
-                            hint = BotStore.DEFAULT_CONTEXT_WINDOW,
-                            mono = false,
-                        )
-                        PanelChip(text = "确定", onClick = { windowCustom = false })
-                    }
-                    val win = contextWindow.trim().toLongOrNull()
-                        ?: BotStore.DEFAULT_CONTEXT_WINDOW.toLong()
-                    Text(
-                        text = "单位 token，默认 131072（128K）。估到 " + (win * 75 / 100) +
-                            " tokens 才压旧对话，填大了也不多花钱。",
-                        fontSize = 13.sp,
-                        color = PanelColors.onSurfaceVariantSummary,
-                        modifier = Modifier.padding(top = 6.dp),
-                    )
-                }
-
-                // ⑥ 联网：搜索后端可换（DeepSeek 官方 / SearXNG / 自定义 JSON / 关）
-                SectionCard(metrics, title = "联网搜索") {
-                    SwitchPreference(
-                        title = "联网搜索",
-                        summary = if (webOn) "开启 · #搜 / #读 和自动搜索都能用"
-                        else "关闭就完全不出网",
-                        checked = webOn,
-                        onCheckedChange = { webOn = it },
-                    )
-                    // 搜索服务：与「思考强度」同一个弹出列表样式
-                    PanelDropdown(
-                        insideMargin = PanelTokens.PrefInside,
-                        title = "搜索服务",
-                        summary = providerLabel(provider) +
-                            if (provider == "deepseek") " · 用主模型 Key 调 /v1/tools"
-                            else if (provider == "off") "" else " · " +
-                                searchBase.ifBlank { "还未填地址" },
-                        items = PROVIDER_LABELS,
-                        selectedIndex = PROVIDERS.indexOf(provider).coerceAtLeast(0),
-                        onSelectedIndexChange = { i ->
-                            provider = PROVIDERS[i]
-                            AppToast.show("搜索服务已选「" + PROVIDER_LABELS[i] + "」，点保存才落盘")
-                        },
-                    )
-                    if (provider == "searxng" || provider == "custom") {
-                        PanelEllipsisField(
-                            value = searchBase,
-                            onValueChange = { searchBase = it },
-                            hint = if (provider == "searxng") "https://searx.example.com"
-                            else "https://api.example.com/search?q={query}",
-                            label = "搜索地址",
-                            mono = true,
-                        )
-                        PanelDropdown(
-                            insideMargin = PanelTokens.PrefInside,
-                            title = "鉴权",
-                            summary = AUTH_LABELS[AUTH_MODES.indexOf(authModeCoerced(authMode, provider))],
-                            items = AUTH_LABELS,
-                            selectedIndex = AUTH_MODES.indexOf(authModeCoerced(authMode, provider))
-                                .coerceAtLeast(0),
-                            onSelectedIndexChange = { i ->
-                                authMode = AUTH_MODES[i]
-                                AppToast.show("鉴权已选「" + AUTH_LABELS[i] + "」，点保存才落盘")
-                            },
-                        )
-                        if (authModeCoerced(authMode, provider) == "header") {
-                            PanelEllipsisField(
-                                value = authName, onValueChange = { authName = it },
-                                hint = "X-API-Key", label = "Header 名", mono = true,
-                            )
-                            PanelEllipsisField(
-                                value = authValue, onValueChange = { authValue = it },
-                                hint = "值，不进日志", label = "Header 值", secret = true,
-                            )
-                        }
-                    }
-                    if (provider == "custom") {
-                        PanelEllipsisField(
-                            value = searchFields,
-                            onValueChange = { searchFields = it },
-                            hint = "results[].title,url,summary",
-                            label = "结果字段路径",
-                            mono = true,
-                        )
-                    }
-                    SwitchPreference(
-                        title = "模型自己判断是否需要",
-                        summary = if (autoDecide)
-                            "开启 · 拿不准就先搜再答，最多 5 次"
-                        else "关闭 · 只有 #搜 / #读 和几个触发词才联网",
-                        checked = autoDecide,
-                        onCheckedChange = { autoDecide = it },
-                    )
-                    SwitchPreference(
-                        title = "搜索结果人设化回答",
-                        summary = if (personaStyle)
-                            "开启 · 搜完按人格说一段，最多带 1 条链接"
-                        else "关闭 · 原始列表，标题摘要加链接逐条贴",
-                        checked = personaStyle,
-                        onCheckedChange = { personaStyle = it },
-                    )
-                    Text(
-                        text = "不用打前缀：拿不准它就自己搜。" +
-                            "#搜 / #读 只有主人能用。" +
-                            "中转站一般没有 /v1/tools，改用 SearXNG 或自定义。" +
-                            "#读 只有 DeepSeek 官方能抓。" +
-                            "DeepSeek 官方计费：按 token 计费。",
-                        fontSize = 13.sp,
-                        color = PanelColors.onSurfaceVariantSummary,
-                        modifier = Modifier.padding(top = 6.dp),
-                    )
-                }
-
-                // ⑦ 保存：只在这里落盘（先读取后保存的顺序也成立）。
-                //    按钮自己就有软底，不再给它套一层卡。
-                PanelPrimaryButton(
-                    text = "保存",
-                    modifier = Modifier.fillMaxWidth(),
-                    onClick = { save() },
+    SecondaryPrefScaffold(
+        metrics = metrics,
+        title = "模型配置",
+        onBack = onBack,
+    ) {
+        // ① 接口：地址 + Key（掩码 + 眼睛 + 系统安全键盘）
+        PrefSection(title = "接口") {
+            PrefCardContent {
+                PanelEllipsisField(
+                    value = api,
+                    onValueChange = { api = it },
+                    hint = "https://api.deepseek.com",
+                    label = "接口地址",
                 )
-                Text(
-                    text = "这一页改完点保存才生效，没保存的不算。",
-                    fontSize = PanelTokens.SummarySize,
-                    color = PanelColors.onSurfaceVariantSummary,
-                    modifier = Modifier.padding(start = 4.dp),
+                PanelEllipsisField(
+                    value = key,
+                    onValueChange = { key = it },
+                    hint = "sk-…",
+                    secret = true,
+                    label = "API Key",
                 )
             }
         }
+
+        // ② 主模型：读列表 → 底部卡片 → 选中回填
+        PrefSection(title = "主模型") {
+            PrefCardContent {
+                PanelEllipsisField(
+                    value = mainModel,
+                    onValueChange = { mainModel = it },
+                    hint = "deepseek-chat",
+                    mono = false,
+                )
+                PanelPillRow {
+                    PanelPrimaryButton(
+                        text = if (busy == "main") "读取中…" else "读取模型",
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = busy.isEmpty(),
+                        onClick = { readInto("main") },
+                    )
+                }
+            }
+        }
+
+        // ③ 四个槽位模型：识图 / 判定 / 摘要 / 搜索。留空 = 沿用主模型（落盘存空串）。
+        //    版式完全一样，所以**合成一张卡**：组与组之间用 13sp 小标签 + 分隔线表达，
+        //    不再一屏四张同样的卡（原来这四张卡把页面撑得很长）。
+        PrefSection(title = "其他模型") {
+            PrefCardContent {
+                SlotBlock(
+                    title = "识图模型",
+                    help = "留空则沿用主模型",
+                    value = visionModel,
+                    main = mainModel,
+                    busy = busy == "vision",
+                    anyBusy = busy.isNotEmpty(),
+                    onValueChange = { visionModel = it },
+                    onRead = { readInto("vision") },
+                )
+            }
+            PrefDivider()
+            PrefCardContent {
+                SlotBlock(
+                    title = "判定模型",
+                    help = "留空则沿用主模型",
+                    value = judgeModel,
+                    main = mainModel,
+                    busy = busy == "judge",
+                    anyBusy = busy.isNotEmpty(),
+                    onValueChange = { judgeModel = it },
+                    onRead = { readInto("judge") },
+                )
+            }
+            PrefDivider()
+            PrefCardContent {
+                SlotBlock(
+                    title = "摘要模型",
+                    help = "留空则沿用主模型",
+                    value = summaryModel,
+                    main = mainModel,
+                    busy = busy == "summary",
+                    anyBusy = busy.isNotEmpty(),
+                    onValueChange = { summaryModel = it },
+                    onRead = { readInto("summary") },
+                )
+            }
+            PrefDivider()
+            PrefCardContent {
+                SlotBlock(
+                    title = "搜索模型",
+                    help = "留空则沿用主模型，#搜 / #读 转述靠它",
+                    value = searchModel,
+                    main = mainModel,
+                    busy = busy == "search",
+                    anyBusy = busy.isNotEmpty(),
+                    onValueChange = { searchModel = it },
+                    onRead = { readInto("search") },
+                )
+            }
+        }
+
+        // ④ 思考强度：点一行 → 弹列表面板（与人格选择器同一个 miuix 下拉）→ 选中回填
+        PrefSection(title = "思考强度") {
+            PrefDropdownRow(
+                title = "取值",
+                // 不指定 = 请求体里不带 reasoning_effort（用平台默认），右侧直接显示选中项
+                summary = if (effortTrim.isEmpty()) "不带这个字段"
+                else "发出去的是 " + effortTrim,
+                items = EFFORT_ITEMS,
+                selectedIndex = effortIndex,
+                onSelectedIndexChange = { i ->
+                    verifyDetail = ""
+                    verifyOpen = false
+                    when {
+                        // 「自定义…」只是就地摊开输入框，不改当前值
+                        i == EFFORT_ITEMS.lastIndex -> {
+                            customOpen = true
+                            AppToast.show("各家取值不同，比如 default，填完点确定")
+                        }
+                        i == 0 -> {
+                            customOpen = false
+                            effort = ""
+                            AppToast.show("选了不指定，请求里不带 reasoning_effort")
+                        }
+                        else -> {
+                            customOpen = false
+                            // 显示大写，存/发小写（协议要的就是小写）
+                            effort = effortWire(EFFORT_DISPLAYS[i - 1])
+                            AppToast.show(
+                                "已选「" + EFFORT_DISPLAYS[i - 1] +
+                                    "」，发送值 " + effort + "，点保存才落盘"
+                            )
+                        }
+                    }
+                },
+            )
+            // 大写只用于显示：这里把真正会发出去的值写死给用户看，免得以为发了 Upper
+            PrefNote(
+                text = if (effortTrim.isEmpty())
+                    "这次不带 reasoning_effort，按平台默认"
+                else "这次发出去的是 " + effortTrim + "，大写只是显示",
+                color = PanelColors.primary,
+            )
+            if (customShown) {
+                PrefCardContent {
+                    PanelEllipsisField(
+                        value = effort,
+                        onValueChange = { effort = it },
+                        hint = "填任意值，例如 default",
+                        label = "自定义思考强度",
+                        mono = false,
+                    )
+                    PanelChip(
+                        text = "确定",
+                        onClick = { customOpen = false },
+                    )
+                }
+            }
+            PrefNote(
+                text = "官方 DeepSeek 可选 None / Minimal / Low / Medium / High / " +
+                    "Xhigh / Ultra / Max",
+            )
+            PrefCardContent {
+                PanelPillRow {
+                    PanelPrimaryButton(
+                        text = if (verifyBusy) "验证中…" else "验证思考强度",
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = !verifyBusy && busy.isEmpty(),
+                        onClick = { runVerify() },
+                    )
+                }
+                if (verifyDetail.isNotBlank()) {
+                    PanelChip(
+                        text = if (verifyOpen) "收起详情" else "展开详情",
+                        onClick = { verifyOpen = !verifyOpen },
+                    )
+                    if (verifyOpen) {
+                        Text(
+                            text = verifyDetail,
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = PanelColors.onSurfaceVariantSummary,
+                        )
+                    }
+                }
+            }
+        }
+
+        // ⑤ 上下文窗口（token）：与思考强度同一套「点一行 → 弹列表」样式
+        val winPreset = WINDOW_PRESETS.indexOfFirst { it.second == contextWindow.trim() }
+        val winCustomShown = windowCustom || winPreset < 0
+        PrefSection(title = "上下文窗口") {
+            PrefDropdownRow(
+                title = "取值",
+                summary = if (winCustomShown)
+                    "自定义 " + contextWindow.trim().ifBlank { BotStore.DEFAULT_CONTEXT_WINDOW }
+                else "现在 " + WINDOW_PRESETS[winPreset].first +
+                    " · " + WINDOW_PRESETS[winPreset].second,
+                items = WINDOW_ITEMS,
+                selectedIndex = if (winCustomShown) WINDOW_ITEMS.lastIndex else winPreset,
+                onSelectedIndexChange = { i ->
+                    if (i == WINDOW_ITEMS.lastIndex) {
+                        windowCustom = true
+                        AppToast.show("各家上限不同，64K~1M 常见，填完点保存")
+                    } else {
+                        windowCustom = false
+                        contextWindow = WINDOW_PRESETS[i].second
+                        AppToast.show(
+                            "已选「" + WINDOW_PRESETS[i].first + "」，" +
+                                WINDOW_PRESETS[i].second + " tokens，点保存才落盘"
+                        )
+                    }
+                },
+            )
+            if (winCustomShown) {
+                PrefCardContent {
+                    PanelEllipsisField(
+                        value = contextWindow,
+                        onValueChange = { contextWindow = it },
+                        hint = BotStore.DEFAULT_CONTEXT_WINDOW,
+                        mono = false,
+                    )
+                    PanelChip(text = "确定", onClick = { windowCustom = false })
+                }
+            }
+            val win = contextWindow.trim().toLongOrNull()
+                ?: BotStore.DEFAULT_CONTEXT_WINDOW.toLong()
+            PrefNote(
+                text = "单位 token，默认 131072（128K）。估到 " + (win * 75 / 100) +
+                    " tokens 才压旧对话，填大了也不多花钱。",
+            )
+        }
+
+        // ⑥ 联网：搜索后端可换（DeepSeek 官方 / SearXNG / 自定义 JSON / 关）
+        PrefSection(title = "联网搜索") {
+            PrefSwitchRow(
+                title = "联网搜索",
+                summary = if (webOn) "开启 · #搜 / #读 和自动搜索都能用"
+                else "关闭就完全不出网",
+                checked = webOn,
+                onCheckedChange = { webOn = it },
+            )
+            // 搜索服务：与「思考强度」同一个弹出列表样式
+            PrefDropdownRow(
+                title = "搜索服务",
+                summary = providerLabel(provider) +
+                    if (provider == "deepseek") " · 用主模型 Key 调 /v1/tools"
+                    else if (provider == "off") "" else " · " +
+                        searchBase.ifBlank { "还未填地址" },
+                items = PROVIDER_LABELS,
+                selectedIndex = PROVIDERS.indexOf(provider).coerceAtLeast(0),
+                onSelectedIndexChange = { i ->
+                    provider = PROVIDERS[i]
+                    AppToast.show("搜索服务已选「" + PROVIDER_LABELS[i] + "」，点保存才落盘")
+                },
+            )
+            if (provider == "searxng" || provider == "custom") {
+                PrefCardContent {
+                    PanelEllipsisField(
+                        value = searchBase,
+                        onValueChange = { searchBase = it },
+                        hint = if (provider == "searxng") "https://searx.example.com"
+                        else "https://api.example.com/search?q={query}",
+                        label = "搜索地址",
+                        mono = true,
+                    )
+                }
+                PrefDropdownRow(
+                    title = "鉴权",
+                    summary = AUTH_LABELS[AUTH_MODES.indexOf(authModeCoerced(authMode, provider))],
+                    items = AUTH_LABELS,
+                    selectedIndex = AUTH_MODES.indexOf(authModeCoerced(authMode, provider))
+                        .coerceAtLeast(0),
+                    onSelectedIndexChange = { i ->
+                        authMode = AUTH_MODES[i]
+                        AppToast.show("鉴权已选「" + AUTH_LABELS[i] + "」，点保存才落盘")
+                    },
+                )
+                if (authModeCoerced(authMode, provider) == "header") {
+                    PrefCardContent {
+                        PanelEllipsisField(
+                            value = authName, onValueChange = { authName = it },
+                            hint = "X-API-Key", label = "Header 名", mono = true,
+                        )
+                        PanelEllipsisField(
+                            value = authValue, onValueChange = { authValue = it },
+                            hint = "值，不进日志", label = "Header 值", secret = true,
+                        )
+                    }
+                }
+            }
+            if (provider == "custom") {
+                PrefCardContent {
+                    PanelEllipsisField(
+                        value = searchFields,
+                        onValueChange = { searchFields = it },
+                        hint = "results[].title,url,summary",
+                        label = "结果字段路径",
+                        mono = true,
+                    )
+                }
+            }
+            PrefDivider()
+            PrefSwitchRow(
+                title = "模型自己判断是否需要",
+                summary = if (autoDecide)
+                    "开启 · 拿不准就先搜再答，最多 5 次"
+                else "关闭 · 只有 #搜 / #读 和几个触发词才联网",
+                checked = autoDecide,
+                onCheckedChange = { autoDecide = it },
+            )
+            PrefSwitchRow(
+                title = "搜索结果人设化回答",
+                summary = if (personaStyle)
+                    "开启 · 搜完按人格说一段，最多带 1 条链接"
+                else "关闭 · 原始列表，标题摘要加链接逐条贴",
+                checked = personaStyle,
+                onCheckedChange = { personaStyle = it },
+            )
+            PrefNote(
+                text = "不用打前缀：拿不准它就自己搜。" +
+                    "#搜 / #读 只有主人能用。" +
+                    "中转站一般没有 /v1/tools，改用 SearXNG 或自定义。" +
+                    "#读 只有 DeepSeek 官方能抓。" +
+                    "DeepSeek 官方计费：按 token 计费。",
+            )
+        }
+
+        // ⑦ 保存：只在这里落盘（先读取后保存的顺序也成立）。
+        //    按钮自己就有软底，不再给它套一层卡。
+        PanelPrimaryButton(
+            text = "保存",
+            modifier = Modifier.fillMaxWidth(),
+            onClick = { save() },
+        )
+        PrefFooterHint(text = "这一页改完点保存才生效，没保存的不算。")
     }
 
     // 底部选择卡片：miuix 的 WindowBottomSheet（motion = SheetMotion.Glass）+ miuix 的 BasicComponent 行
@@ -649,16 +640,6 @@ private fun SlotBlock(
     }
 }
 
-/** 槽位之间的分隔线：只画一条 0.5dp 细线，不再靠「另一张卡」分隔。 */
-@Composable
-private fun SlotDivider() {
-    HorizontalDivider(
-        modifier = Modifier.padding(vertical = 2.dp),
-        thickness = PanelTokens.Divider,
-        color = PanelColors.dividerLine,
-    )
-}
-
 /**
  * 从底部弹出的模型选择卡片。
  *
@@ -702,33 +683,6 @@ private fun ModelPickSheet(
                 )
             }
         }
-    }
-}
-
-/** 顶栏：细线返回箭头一行，大标题「模型配置」独占下一行（与关于页/主题页同一套）。 */
-@Composable
-private fun ModelConfigHeader(onBack: () -> Unit) {
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .windowInsetsPadding(WindowInsets.statusBars)
-            .padding(start = 4.dp, end = 16.dp, bottom = 6.dp),
-    ) {
-        IconButton(onClick = onBack) {
-            Icon(
-                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                contentDescription = "返回",
-                tint = PanelColors.onBackground,
-                modifier = Modifier.size(24.dp),
-            )
-        }
-        Text(
-            text = "模型配置",
-            fontSize = 28.sp,
-            fontWeight = FontWeight(600),
-            color = PanelColors.onBackground,
-            modifier = Modifier.padding(start = 12.dp, top = 2.dp),
-        )
     }
 }
 
