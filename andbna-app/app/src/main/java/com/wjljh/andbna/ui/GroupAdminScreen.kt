@@ -1,5 +1,6 @@
 package com.wjljh.andbna.ui
 
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
@@ -9,6 +10,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Forum
@@ -25,6 +27,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.wjljh.andbna.local.GroupAdmin
@@ -43,6 +46,7 @@ import com.wjljh.andbna.ui.component.PanelPrimaryButton
 import com.wjljh.andbna.ui.component.PanelSecondaryButton
 import com.wjljh.andbna.ui.component.PanelTextField
 import com.wjljh.andbna.ui.component.PanelTokens
+import com.wjljh.andbna.ui.component.miuix.EditText
 import com.wjljh.andbna.ui.util.PredictiveBackGate
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -53,11 +57,13 @@ import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.Switch
 import top.yukonga.miuix.kmp.basic.Text
+import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.basic.TopAppBar
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.extended.Add
 import top.yukonga.miuix.kmp.icon.extended.Back
 import top.yukonga.miuix.kmp.icon.extended.Delete
+import top.yukonga.miuix.kmp.layout.DialogMotion
 import top.yukonga.miuix.kmp.nav.core.NavDisplay
 import top.yukonga.miuix.kmp.nav.core.NavDisplayEffects
 import top.yukonga.miuix.kmp.nav.core.NavKey
@@ -66,6 +72,7 @@ import top.yukonga.miuix.kmp.nav.core.rememberNavSystemCornerRadius
 import top.yukonga.miuix.kmp.nav.transition.NavSwipeDirection
 import top.yukonga.miuix.kmp.nav.transition.navTransitionSource
 import top.yukonga.miuix.kmp.theme.MiuixTheme
+import top.yukonga.miuix.kmp.window.WindowDialog
 
 /**
  * 「群管理」二级页（bot 详情页「群管理」那张卡进来）：
@@ -278,8 +285,8 @@ private fun AdminRuleScreen(
         return
     }
 
-    fun edit(next: GroupAdmin.Rule) {
-        rule = next
+    fun edit(block: (GroupAdmin.Rule) -> GroupAdmin.Rule) {
+        rule = rule?.let(block)
     }
 
     fun save() {
@@ -311,21 +318,21 @@ private fun AdminRuleScreen(
                 summary = if (r.enabled) "开启 · 命中就按下面的阶梯处理"
                 else "关闭 · 这个群不管，规则还留着",
                 checked = r.enabled,
-                onCheckedChange = { edit(r.copy(enabled = it)) },
+                onCheckedChange = { v -> edit { it.copy(enabled = v) } },
                 icon = Icons.Filled.Notes,
             )
             AdminSwitchRow(
                 title = "命中后撤回该消息",
                 summary = if (r.recallEnabled) "开启 · 先撤那条违规消息" else "关闭 · 只警告，消息留在群里",
                 checked = r.recallEnabled,
-                onCheckedChange = { edit(r.copy(recallEnabled = it)) },
+                onCheckedChange = { v -> edit { it.copy(recallEnabled = v) } },
                 icon = Icons.Filled.Tune,
             )
             AdminSwitchRow(
                 title = "撤回后 @ 对方警告",
                 summary = if (r.warnEnabled) "开启 · 撤回后在群里 @ 他一句" else "关闭 · 不 @ 也不说话，只处罚",
                 checked = r.warnEnabled,
-                onCheckedChange = { edit(r.copy(warnEnabled = it)) },
+                onCheckedChange = { v -> edit { it.copy(warnEnabled = v) } },
                 icon = Icons.Filled.Speed,
             )
             HorizontalDivider(
@@ -340,7 +347,7 @@ private fun AdminRuleScreen(
                 startAction = { RowIcon(Icons.Filled.Forum, PanelColors.onSurfaceVariantSummary) },
                 items = MODE_LABELS,
                 selectedIndex = modeIndex(r.mode),
-                onSelectedIndexChange = { i -> edit(r.copy(mode = MODE_VALUES[i])) },
+                onSelectedIndexChange = { i -> edit { it.copy(mode = MODE_VALUES[i]) } },
             )
             Text(
                 text = if (r.keywords.isEmpty() && r.mode != GroupAdmin.MODE_MODEL) {
@@ -370,14 +377,22 @@ private fun AdminRuleScreen(
                     PanelTextField(
                         value = word,
                         onValueChange = { v ->
-                            edit(r.copy(keywords = r.keywords.toMutableList().also { it[i] = v }))
+                            edit { cur ->
+                                if (i in cur.keywords.indices) {
+                                    cur.copy(keywords = cur.keywords.toMutableList().also { it[i] = v })
+                                } else cur
+                            }
                         },
                         label = "关键词 " + (i + 1),
                         modifier = Modifier.weight(1f),
                     )
                     IconButton(
                         onClick = {
-                            edit(r.copy(keywords = r.keywords.toMutableList().also { it.removeAt(i) }))
+                            edit { cur ->
+                                if (i in cur.keywords.indices) {
+                                    cur.copy(keywords = cur.keywords.toMutableList().also { it.removeAt(i) })
+                                } else cur
+                            }
                         },
                     ) {
                         Icon(
@@ -392,16 +407,15 @@ private fun AdminRuleScreen(
                 PanelIconPillButton(
                     text = "添加关键词",
                     icon = MiuixIcons.Add,
-                    onClick = { edit(r.copy(keywords = r.keywords + "")) },
+                    onClick = { edit { it.copy(keywords = it.keywords + "") } },
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
         }
 
-        // ④ 惩罚阶梯：每级一行（第 N 次 → 禁言 X 分钟），末尾一行「第 N 次 → 踢出群」
+        // ④ 惩罚阶梯：每级一行（第 N 次 → 禁言 X 分钟），末尾一行「踢出群（含不踢出）」
         SectionCard(metrics, title = "惩罚阶梯", gap = 10.dp) {
             r.steps.forEachIndexed { i, step ->
-                val custom = customStep == i && muteIndexOf(step.muteMin) == MUTE_CUSTOM
                 PanelDropdown(
                     insideMargin = PanelTokens.PrefInside,
                     title = "第 " + step.n + " 次",
@@ -413,66 +427,57 @@ private fun AdminRuleScreen(
                         when {
                             sel == MUTE_DELETE -> {
                                 customStep = -1
-                                edit(r.copy(steps = renumber(r.steps.filterIndexed { j, _ -> j != i })))
+                                edit { cur ->
+                                    cur.copy(steps = renumber(cur.steps.filterIndexed { j, _ -> j != i }))
+                                }
                             }
                             sel == MUTE_CUSTOM -> customStep = i
                             else -> {
                                 customStep = -1
-                                edit(
-                                    r.copy(
-                                        steps = r.steps.toMutableList().also {
-                                            it[i] = it[i].copy(muteMin = MUTE_PRESETS[sel])
-                                        },
-                                    )
-                                )
+                                edit { cur ->
+                                    if (i in cur.steps.indices) {
+                                        cur.copy(
+                                            steps = cur.steps.toMutableList().also {
+                                                it[i] = it[i].copy(muteMin = MUTE_PRESETS[sel])
+                                            },
+                                        )
+                                    } else cur
+                                }
                             }
                         }
                     },
                 )
-                if (custom) {
-                    PanelTextField(
-                        value = step.muteMin.toString(),
-                        onValueChange = { v ->
-                            val m = v.filter { c -> c.isDigit() }.take(5).toIntOrNull() ?: 1
-                            edit(
-                                r.copy(
-                                    steps = r.steps.toMutableList().also {
-                                        it[i] = it[i].copy(muteMin = m.coerceIn(1, 43200))
-                                    },
-                                )
-                            )
-                        },
-                        label = "自定义禁言分钟（1~43200）",
-                        numeric = true,
-                    )
-                }
             }
             PanelPillRow {
                 PanelIconPillButton(
                     text = "添加一级",
                     icon = MiuixIcons.Add,
                     onClick = {
-                        val next = (r.steps.maxOfOrNull { it.n } ?: 0) + 1
-                        edit(
-                            r.copy(
+                        edit { cur ->
+                            val next = (cur.steps.maxOfOrNull { it.n } ?: 0) + 1
+                            cur.copy(
                                 steps = renumber(
-                                    r.steps + GroupAdmin.Step(n = next, muteMin = r.steps.lastOrNull()?.muteMin ?: 10),
+                                    cur.steps + GroupAdmin.Step(
+                                        n = next,
+                                        muteMin = cur.steps.lastOrNull()?.muteMin ?: 10,
+                                    ),
                                 ),
                             )
-                        )
+                        }
                     },
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
-            // 阶梯用尽后的一档：第 kick_at 次直接踢出
+            // 踢出群：可选「不踢出」（kick_at = 0）或第 1~10 次移出本群
             PanelDropdown(
                 insideMargin = PanelTokens.PrefInside,
-                title = "第 " + r.kickAt + " 次 → 踢出群",
-                summary = "累计到这一次直接踢，数字可改",
+                title = "踢出群",
+                summary = if (r.kickAt <= 0) "不踢出，只按上面禁言"
+                else "累计第 " + r.kickAt + " 次移出本群",
                 startAction = { RowIcon(Icons.Filled.Notes, PanelColors.onSurfaceVariantSummary) },
                 items = KICK_LABELS,
-                selectedIndex = (r.kickAt - 1).coerceIn(0, KICK_LABELS.size - 1),
-                onSelectedIndexChange = { i -> edit(r.copy(kickAt = i + 1)) },
+                selectedIndex = r.kickAt.coerceIn(0, KICK_LABELS.size - 1),
+                onSelectedIndexChange = { i -> edit { it.copy(kickAt = i) } },
             )
         }
 
@@ -508,6 +513,85 @@ private fun AdminRuleScreen(
             )
         }
     }
+
+    // 「禁言 → 自定义…」面板：走与设置页「自定义回复延迟 / 冷却」同一套 WindowDialog + EditText
+    val customTarget = r.steps.getOrNull(customStep)
+    MuteCustomDialog(
+        show = customTarget != null,
+        initialMin = customTarget?.muteMin ?: 10,
+        onConfirm = { min ->
+            val idx = customStep
+            customStep = -1
+            if (idx >= 0) {
+                edit { cur ->
+                    if (idx in cur.steps.indices) {
+                        cur.copy(
+                            steps = cur.steps.toMutableList().also {
+                                it[idx] = it[idx].copy(muteMin = min)
+                            },
+                        )
+                    } else cur
+                }
+            }
+        },
+        onDismiss = { customStep = -1 },
+    )
+}
+
+/**
+ * 「禁言 → 自定义…」输入面板：独立 WindowDialog（DialogMotion.Glass）+ EditText，
+ * 避免内联输入框与滚动/弹层抢焦点，也允许清空重输。
+ */
+@Composable
+private fun MuteCustomDialog(
+    show: Boolean,
+    initialMin: Int,
+    onConfirm: (Int) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var text by remember(show, initialMin) { mutableStateOf(initialMin.toString()) }
+    val numberKeys = KeyboardOptions(keyboardType = KeyboardType.Number)
+    WindowDialog(
+        show = show,
+        title = "自定义禁言时长",
+        onDismissRequest = onDismiss,
+        motion = DialogMotion.Glass,
+        content = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(PanelTokens.RowSpacing),
+            ) {
+                Text(
+                    text = "填 1~43200 分钟，最长 30 天",
+                    style = MiuixTheme.textStyles.footnote2,
+                    color = MiuixTheme.colorScheme.onBackground,
+                )
+                EditText(
+                    title = "分钟",
+                    value = text,
+                    keyboardOptions = numberKeys,
+                    onValueChange = { v -> text = v.filter { c -> c.isDigit() }.take(5) },
+                )
+                TextButton(
+                    text = "确定",
+                    onClick = {
+                        val m = text.toIntOrNull()
+                        if (m == null || m < 1) {
+                            AppToast.show("填 1~43200 的整数分钟")
+                        } else {
+                            onConfirm(m.coerceIn(1, 43200))
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                TextButton(
+                    text = "取消",
+                    onClick = onDismiss,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        },
+    )
 }
 
 /**
@@ -609,7 +693,7 @@ private val MODE_SUMMARIES = listOf(
 )
 
 private fun modeIndex(mode: String): Int =
-    MODE_VALUES.indexOf(GroupAdmin.normMode(mode)).coerceAtLeast(1)
+    MODE_VALUES.indexOf(GroupAdmin.normMode(mode)).takeIf { it >= 0 } ?: 1
 
 /** 内置禁言档（分钟）。 */
 private val MUTE_PRESETS = listOf(10, 30, 60, 120, 720, 1440)
@@ -634,8 +718,8 @@ private fun muteItems(current: Int): List<String> =
 private fun muteIndexOf(min: Int): Int =
     MUTE_PRESETS.indexOf(min).takeIf { it >= 0 } ?: MUTE_CUSTOM
 
-/** 踢出档：1~10 次直接选数字。 */
-private val KICK_LABELS = (1..10).map { "第 " + it + " 次" }
+/** 踢出档：0 = 不踢出，1~10 = 第 N 次踢出。 */
+private val KICK_LABELS = listOf("不踢出") + (1..10).map { "第 " + it + " 次踢出" }
 
 /** 阶梯按行号重排 n（删掉中间一级后不留空号）。 */
 private fun renumber(steps: List<GroupAdmin.Step>): List<GroupAdmin.Step> =

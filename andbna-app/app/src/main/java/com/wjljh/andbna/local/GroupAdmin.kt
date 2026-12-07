@@ -43,6 +43,9 @@ object GroupAdmin {
     /** 默认阶梯：第 1 次禁言 10 分钟、第 2 次禁言 60 分钟。 */
     val DEFAULT_STEPS = listOf(Step(n = 1, muteMin = 10), Step(n = 2, muteMin = 60))
 
+    /** 停用踢出（不踢出）。 */
+    const val KICK_DISABLED = 0
+
     /** 默认踢出档。 */
     const val DEFAULT_KICK_AT = 3
 
@@ -101,7 +104,7 @@ object GroupAdmin {
             keywords = if (o.isNull("keywords")) base.keywords else keywords(o.optJSONArray("keywords")),
             steps = if (o.isNull("steps")) base.steps else steps(o.optJSONArray("steps")),
             kickAt = if (o.isNull("kick_at")) base.kickAt
-            else o.optInt("kick_at", base.kickAt).coerceIn(1, 99),
+            else o.optInt("kick_at", base.kickAt).coerceIn(0, 99),
             warnEnabled = if (o.isNull("warn_enabled")) base.warnEnabled
             else o.optBoolean("warn_enabled", base.warnEnabled),
             recallEnabled = if (o.isNull("recall_enabled")) base.recallEnabled
@@ -127,7 +130,7 @@ object GroupAdmin {
             .put("mode", normMode(rule.mode))
             .put("keywords", JSONArray(clampKeywords(rule.keywords)))
             .put("steps", stepsJson(rule.steps))
-            .put("kick_at", rule.kickAt.coerceIn(1, 99))
+            .put("kick_at", rule.kickAt.coerceIn(0, 99))
             .put("warn_enabled", rule.warnEnabled)
             .put("recall_enabled", rule.recallEnabled)
             .put("welcome", welcomeJson(rule.welcome))

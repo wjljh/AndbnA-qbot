@@ -63,6 +63,8 @@ class FakeHttp(object):
         self.calls = []
         self.fail = {}            # path 子串 -> 要抛的异常
         self.bot_state = None     # 「获取机器人群内状态」的返回体（None = 不返回内容）
+        self.members = None       # 「获取群成员列表」返回页（list of dict 或 list of page-dict）
+        self.kick_resp = None     # batch_remove_members 返回体（None = 默认 success）
 
     async def request(self, route, **kw):
         # 记 route.url（已把 {group_openid} 这些占位符填好）= 真机上真正打出去的那条路径
@@ -74,6 +76,14 @@ class FakeHttp(object):
                 raise exc
         if self.bot_state is not None and route.path.endswith("/bot_state"):
             return self.bot_state
+        if route.path.endswith("/batch_remove_members"):
+            if self.kick_resp is not None:
+                return self.kick_resp
+            return {"remove_members_result": "success"}
+        if route.path.endswith("/members") and self.members is not None:
+            if isinstance(self.members, dict):
+                return self.members
+            return {"members": list(self.members), "next_cursor": ""}
         if route.path.endswith("/info"):
             return {"group_name": GROUP_NAME, "group_member_num": 12}
         return {}
@@ -510,16 +520,18 @@ def case_kick():
         # 先攒到 2 次
         br._gm_bump(violation_file(), GROUP_NAME, "苏", BOT_A)
         br._gm_bump(violation_file(), GROUP_NAME, "苏", BOT_A)
-        API.http.fail = {"/members/": ForbiddenError("没有权限")}
+        API.http.fail = {"batch_remove_members": ForbiddenError("没有权限")}
         msg = FakeMsg("m3", "开挂多少钱", FakeAuthor(HUMAN, "苏"), GID_A)
         ok = tick(msg, GID_A, msg.content)
-        kicks = [p for (m, p, _a, _b) in API.http.calls if m == "DELETE" and "/members/" in p]
+        kicks = [(p, b) for (m, p, _a, b) in API.http.calls
+                 if m == "POST" and p.endswith("batch_remove_members")]
         mutes = [(a, b) for (m, p, a, b) in API.http.calls
                  if m == "POST" and p.endswith("restrict_chat_setting")]
         exp = expire_ts(mutes[-1][1] if mutes else None)
         mins = ((exp - time.time()) // 60) if exp is not None else -1
-        check("E1 n=3 ≥ kick_at → 尝试踢出（DELETE /members/{openid}）",
-              ok is True and len(kicks) == 1 and TARGET not in kicks[0] and HUMAN in kicks[0],
+        check("E1 n=3 ≥ kick_at → 尝试踢出（POST batch_remove_members + {member_openids:[openid]}）",
+              ok is True and len(kicks) == 1
+              and kicks[0][1] == {"member_openids": [HUMAN]},
               "kicks=%s" % kicks)
         check("E2 踢出失败（无权限）→ 退化为最长时长禁言 240 分钟",
               len(mutes) == 1 and 239 <= mins <= 241 and has("踢出失败 → 最长禁言 240 分钟"),
@@ -527,7 +539,7 @@ def case_kick():
         check("E3 无权限时日志写明「没有群管理权限」",
               has("没有群管理权限 → 退化为最长时长禁言"), "log")
 
-        # 踢出成功的那一条：不做禁言
+        # 踢出成功的那一条：不做禁言，撤回/警告沿用阶梯语义
         reset()
         write_admin(d, GID_A, kick_at=1)
         write_names(d, GID_A)
@@ -537,9 +549,75 @@ def case_kick():
         tick(msg, GID_A, msg.content)
         mutes = [(m, p) for (m, p, _a, _b) in API.http.calls
                  if m == "POST" and p.endswith("restrict_chat_setting")]
-        check("E4 kick_at=1 且踢出成功 → 不再禁言",
-              len(mutes) == 0 and has("违规 n=1（关键词=开挂，模型=yes）→ 踢出"),
-              "mutes=%d logs=%s" % (len(mutes), [x for x in logs() if "违规 n=1" in x][:1]))
+        recalls = [p for (m, p, _a, _b) in API.http.calls if m == "DELETE" and "/messages/" in p]
+        check("E4 kick_at=1 且踢出成功 → 不再禁言，撤回/警告沿用阶梯语义",
+              len(mutes) == 0 and len(recalls) == 1 and len(API.sent) == 1
+              and has("违规 n=1（关键词=开挂，模型=yes）→ 踢出"),
+              "mutes=%d recalls=%d sent=%d" % (len(mutes), len(recalls), len(API.sent)))
+
+        # E5 错误码 40103011：机器人管理端未开「移除群成员」
+        reset()
+        write_admin(d, GID_A, kick_at=1)
+        write_names(d, GID_A)
+        br._gm_model_ask = stub_model("yes")
+        br._reply = stub_reply()
+        API.http.fail = {"batch_remove_members": ForbiddenError("no permission", 40103011)}
+        msg = FakeMsg("m5", "开挂教程", FakeAuthor(HUMAN, "苏"), GID_A)
+        tick(msg, GID_A, msg.content)
+        check("E5 40103011 → 提示去 QQ 开放平台管理端打开「移除群成员」并退化禁言",
+              has("40103011") and has("QQ 开放平台管理端") and has("踢出失败 → 最长禁言")
+              and "QQ 开放平台管理端" in br._gm_kick_fail_text({"code": "40103011"}),
+              [x for x in logs() if "40103011" in x][:1])
+
+        # E6 错误码 40103012：群主未给机器人权限
+        reset()
+        write_admin(d, GID_A, kick_at=1)
+        write_names(d, GID_A)
+        br._gm_model_ask = stub_model("yes")
+        br._reply = stub_reply()
+        API.http.fail = {"batch_remove_members": ForbiddenError("group owner closed 40103012")}
+        msg = FakeMsg("m6", "开挂教程", FakeAuthor(HUMAN, "苏"), GID_A)
+        tick(msg, GID_A, msg.content)
+        check("E6 40103012 → 提示让群主在群设置里授权「移除群成员」并退化禁言",
+              has("40103012") and has("群主") and has("群设置") and has("踢出失败 → 最长禁言")
+              and "群主" in br._gm_kick_fail_text({"code": "40103012"}),
+              [x for x in logs() if "40103012" in x][:1])
+
+        # E7 remove_members_result != success → 视为失败并退化禁言
+        reset()
+        write_admin(d, GID_A, kick_at=1)
+        write_names(d, GID_A)
+        br._gm_model_ask = stub_model("yes")
+        br._reply = stub_reply()
+        API.http.kick_resp = {"remove_members_result": "fail"}
+        msg = FakeMsg("m7", "开挂教程", FakeAuthor(HUMAN, "苏"), GID_A)
+        tick(msg, GID_A, msg.content)
+        check("E7 remove_members_result!=success → 判失败并退化禁言",
+              has("remove_members_result=fail") and has("踢出失败 → 最长禁言"),
+              [x for x in logs() if "踢出失败" in x][:1])
+
+        # E8 kick_at=0（「不踢出」）→ 停在禁言阶梯，绝不调用 batch_remove_members
+        reset()
+        write_admin(d, GID_A, kick_at=0,
+                    steps=[{"n": 1, "mute_min": 10}, {"n": 2, "mute_min": 60}])
+        write_names(d, GID_A)
+        br._gm_model_ask = stub_model("yes")
+        br._reply = stub_reply()
+        br._gm_bump(violation_file(), GROUP_NAME, "苏", BOT_A)
+        br._gm_bump(violation_file(), GROUP_NAME, "苏", BOT_A)
+        msg = FakeMsg("m8", "开挂脚本", FakeAuthor(HUMAN, "苏"), GID_A)
+        tick(msg, GID_A, msg.content)
+        kicks = [p for (m, p, _a, _b) in API.http.calls if "batch_remove_members" in p]
+        mutes = [p for (m, p, _a, _b) in API.http.calls
+                 if m == "POST" and p.endswith("restrict_chat_setting")]
+        check("E8 kick_at=0（「不踢出」）→ 第 3 次也不调踢出接口，继续按最后禁言档执行",
+              len(kicks) == 0 and len(mutes) == 1 and has("禁言 60 分钟"),
+              "kicks=%d mutes=%d" % (len(kicks), len(mutes)))
+
+        # E9 单次批量最多 20 个
+        body25 = br._gm_kick_body(["U%d" % i for i in range(25)])
+        check("E9 _gm_kick_body 单次最多 20 个",
+              len(body25["member_openids"]) == 20, "len=%d" % len(body25["member_openids"]))
     finally:
         br._gm_model_ask, br._reply = real_model, real_reply
 
@@ -1848,6 +1926,125 @@ def case_recall_timeout_split():
         br._reply = real_reply
 
 
+def case_scope_limited():
+    """群消息范围受限（only_mention / mention_and_context）+ 成员列表兜底安全闸。"""
+    real_reply = br._reply
+    try:
+        d = botdir(BOT_A)
+        br._reply = stub_reply()
+
+        # S1 recv_msg_setting=only_mention + 回复别人 #撤回 → 明确提示全量消息权限，不调 DELETE
+        reset()
+        write_owner(d)
+        write_admin(d, GID_A)
+        API.http.bot_state = {"member_role": "admin", "recv_msg_setting": "only_mention"}
+        m = FakeMsg("s1", "#撤回", FakeAuthor(MASTER, "主人"), GID_A,
+                    mentions=[{"id": SELF_OID, "member_openid": SELF_OID, "is_you": True}])
+        m.raw = scene_raw(ref_idx="REFIDX_UNSEEN_1")
+        asyncio.run(br.group_admin_cmd(BOT_A, d, m, GID_A, m.content, m.id))
+        said = str(API.sent[-1].get("content") or "") if API.sent else ""
+        check("S1 only_mention + #撤回 拿不到 msg_id → 给可操作提示（仅 @ 机器人 / 全部消息）",
+              not [c for c in API.http.calls if c[0] == "DELETE"]
+              and "全量消息权限" in said and "仅 @ 机器人" in said and "全部消息" in said,
+              "said=%r" % (said,))
+
+        # S2 recv_msg_setting=mention_and_context + #禁言 10 拿不到对象 → 给可操作提示
+        reset()
+        write_owner(d)
+        write_admin(d, GID_A)
+        API.http.bot_state = {"member_role": "admin", "recv_msg_setting": "mention_and_context"}
+        m = FakeMsg("s2", "#禁言 10", FakeAuthor(MASTER, "主人"), GID_A,
+                    mentions=[{"id": SELF_OID, "member_openid": SELF_OID, "is_you": True}])
+        m.raw = scene_raw(ref_idx="REFIDX_UNSEEN_2")
+        asyncio.run(br.group_admin_cmd(BOT_A, d, m, GID_A, m.content, m.id))
+        said = str(API.sent[-1].get("content") or "") if API.sent else ""
+        check("S2 mention_and_context + #禁言 拿不到 member_openid → 给可操作提示",
+              not [c for c in API.http.calls if "restrict_chat_setting" in c[1]]
+              and "全量消息权限" in said and "最近 10 条" in said and "全部消息" in said,
+              "said=%r" % (said,))
+
+        # S3 成员列表兜底：唯一精确匹配昵称 → 执行禁言
+        reset()
+        write_owner(d)
+        write_admin(d, GID_A)
+        API.http.bot_state = {"member_role": "admin", "recv_msg_setting": "only_mention"}
+        API.http.members = [{"member_openid": TARGET, "username": "张三"},
+                            {"member_openid": HUMAN, "username": "李四"}]
+        m = FakeMsg("s3", "@张三 #禁言 15", FakeAuthor(MASTER, "主人"), GID_A,
+                    mentions=[{"id": SELF_OID, "member_openid": SELF_OID, "is_you": True}])
+        asyncio.run(br.group_admin_cmd(BOT_A, d, m, GID_A, m.content, m.id))
+        posts = [b for (meth, p, _a, b) in API.http.calls
+                 if meth == "POST" and p.endswith("restrict_chat_setting")]
+        check("S3 成员列表兜底唯一精确命中「张三」→ 执行禁言",
+              len(posts) == 1 and posts[0]["members"][0]["member_openid"] == TARGET,
+              "posts=%s" % (posts,))
+
+        # S4 成员列表兜底：重名（2 人同名）→ 匹配不可靠，绝不执行！
+        reset()
+        write_owner(d)
+        write_admin(d, GID_A)
+        API.http.bot_state = {"member_role": "admin", "recv_msg_setting": "only_mention"}
+        API.http.members = [{"member_openid": TARGET, "username": "张三"},
+                            {"member_openid": HUMAN, "username": "张三"}]
+        m = FakeMsg("s4", "#禁言 @张三 15", FakeAuthor(MASTER, "主人"), GID_A,
+                    mentions=[{"id": SELF_OID, "member_openid": SELF_OID, "is_you": True}])
+        asyncio.run(br.group_admin_cmd(BOT_A, d, m, GID_A, m.content, m.id))
+        said = str(API.sent[-1].get("content") or "") if API.sent else ""
+        check("S4 成员列表重名 → 匹配不可靠，不执行禁言并明确提示",
+              not [c for c in API.http.calls if "restrict_chat_setting" in c[1]]
+              and "匹配不可靠" in said and "不执行" in said,
+              "said=%r" % (said,))
+
+        # S5 成员列表兜底：未精确匹配（0 人命中）→ 不执行并明确提示
+        reset()
+        write_owner(d)
+        write_admin(d, GID_A)
+        API.http.bot_state = {"member_role": "admin", "recv_msg_setting": "only_mention"}
+        API.http.members = [{"member_openid": TARGET, "username": "张三丰"}]
+        m = FakeMsg("s5", "@张三 #禁言 10", FakeAuthor(MASTER, "主人"), GID_A,
+                    mentions=[{"id": SELF_OID, "member_openid": SELF_OID, "is_you": True}])
+        asyncio.run(br.group_admin_cmd(BOT_A, d, m, GID_A, m.content, m.id))
+        said = str(API.sent[-1].get("content") or "") if API.sent else ""
+        check("S5 成员列表仅子串不精确匹配 → 不执行禁言并说明匹配不可靠",
+              not [c for c in API.http.calls if "restrict_chat_setting" in c[1]]
+              and "匹配不可靠" in said and "全部消息" in said,
+              "said=%r" % (said,))
+
+        # S6 成员列表接口 11253 不可用 + 范围受限 → 退回全量消息权限提示，不执行
+        reset()
+        write_owner(d)
+        write_admin(d, GID_A)
+        API.http.bot_state = {"member_role": "admin", "recv_msg_setting": "only_mention"}
+        API.http.fail = {"/members": ForbiddenError("应用无接口访问权限", 11253)}
+        m = FakeMsg("s6", "@张三 #禁言 10", FakeAuthor(MASTER, "主人"), GID_A,
+                    mentions=[{"id": SELF_OID, "member_openid": SELF_OID, "is_you": True}])
+        asyncio.run(br.group_admin_cmd(BOT_A, d, m, GID_A, m.content, m.id))
+        said = str(API.sent[-1].get("content") or "") if API.sent else ""
+        check("S6 成员列表 11253 + only_mention → 明确提示全量消息权限，不执行",
+              not [c for c in API.http.calls if "restrict_chat_setting" in c[1]]
+              and "全量消息权限" in said and "全部消息" in said,
+              "said=%r" % (said,))
+
+        # S7 全量消息模式下收到过原消息 → 回复该消息发 #禁言 20 可从本地作者表拿 member_openid
+        reset()
+        write_owner(d)
+        write_admin(d, GID_A)
+        orig = FakeMsg("orig_1", "普通发言", FakeAuthor(TARGET, "张三"), GID_A)
+        orig.raw = scene_raw(msg_idx="REFIDX_SEEN_1")
+        br._msg_idx_note(BOT_A, d, orig, "orig_1")
+        m = FakeMsg("s7", "#禁言 20", FakeAuthor(MASTER, "主人"), GID_A,
+                    mentions=[{"id": SELF_OID, "member_openid": SELF_OID, "is_you": True}])
+        m.raw = scene_raw(ref_idx="REFIDX_SEEN_1")
+        asyncio.run(br.group_admin_cmd(BOT_A, d, m, GID_A, m.content, m.id))
+        posts = [b for (meth, p, _a, b) in API.http.calls
+                 if meth == "POST" and p.endswith("restrict_chat_setting")]
+        check("S7 全量模式下回复已收消息发 #禁言 20 → 用本地 author 表拿到 member_openid 并禁言",
+              len(posts) == 1 and posts[0]["members"][0]["member_openid"] == TARGET,
+              "posts=%s" % (posts,))
+    finally:
+        br._reply = real_reply
+
+
 def main():
     write_roster()
     reset()
@@ -1890,6 +2087,8 @@ def main():
     case_perm_map()
     reset()
     case_recall_timeout_split()
+    reset()
+    case_scope_limited()
     reset()
     case_wired()
     shutil.rmtree(FILES_DIR, ignore_errors=True)

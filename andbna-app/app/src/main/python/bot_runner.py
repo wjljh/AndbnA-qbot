@@ -9681,7 +9681,7 @@ def _make_intents(flags, appid=""):
 #          （回复它 / #撤回自己），失败原因（平台 code）原样回给用户，绝不拿自己的顶替。
 #   禁言   POST   /v2/groups/{group_openid}/restrict_chat_setting
 #   查状态 GET    /v2/groups/{group_openid}/restrict_chat_setting
-#   踢人   DELETE /v2/groups/{group_openid}/members/{member_openid}   ← 需真机确认
+#   踢人   POST   /v2/groups/{group_openid}/batch_remove_members（单次最多 20 个，30 QPM）
 # 平台在「没有群管理权限」时返回错误码：这里全部转成优雅降级，绝不抛给调用方。
 _GM_DIR = "group_admin"
 _GM_SHARED = "group_admin_shared"
@@ -9701,7 +9701,7 @@ _GM_RECALL_ASK = "要撤哪条？回复它再说 #撤回"   # 没有引用时的
 # 有 ref_msg_idx 但本地表里没有：这不是「太早」，是本进程没收到过 —— msg_idx.json 只记
 # 启动后收到的消息，启动前发出的那条既没有事件、也拿不到 id。2 分钟窗口是平台的事，
 # 跟这张表无关，所以文案只说「没收到过」，不说「太早」。
-_GM_RECALL_EARLY = "这条我没收到过（我启动前的消息拿不到 id），撤不了"
+_GM_RECALL_EARLY = "这条我没收到过（启动前发的，或本群没给全量消息权限），撤不了"
 # 平台只允许撤「本 bot 自己发的」消息（真机 19:44:15：撤被回复的那条 → code=无
 # msg=无操作权限 http=500，而 18:47:34 撤本 bot 上一条是成功）。所以失败文案要先分
 # 「是不是我发的」：不是我发的说清楚原因，是我发的才叫「平台拒绝」。
@@ -9735,6 +9735,21 @@ _GM_RECALL_EXPIRED = _GM_RECALL_CODES["40064004"]
 # 失败码 11253 = 应用无接口访问权限（该接口只对白名单机器人开放）→ 拿不到就跳过，别硬编。
 _GM_BOT_STATE_PATH = "/v2/groups/{group_openid}/bot_state"
 _GM_ROLE_WORDS = {"member": "普通成员", "owner": "群主", "admin": "管理员"}
+# 官方 bot_state.recv_msg_setting：all=全部消息，only_mention=仅 @ 机器人，mention_and_context=@ 最近 10 条
+_GM_RECV_SCOPE_WORDS = {
+    "all": "全部消息",
+    "only_mention": "仅 @ 机器人",
+    "mention_and_context": "@ 机器人最近 10 条",
+}
+_GM_MEMBERS_PATH = "/v2/groups/{group_openid}/members"
+_GM_MEMBERS_MAX_PAGES = 5        # 最多翻 5 页（150 人），留足 60 QPM 余量
+# 官方批量移除群成员：POST /v2/groups/{group_openid}/batch_remove_members，单次最多 20 个，30 QPM
+_GM_KICK_PATH = "/v2/groups/{group_openid}/batch_remove_members"
+_GM_KICK_MAX_BATCH = 20
+_GM_KICK_CODES = {
+    "40103011": "踢出失败（40103011）：机器人管理端没开「移除群成员」，去 QQ 开放平台管理端打开",
+    "40103012": "踢出失败（40103012）：群主没给机器人「移除群成员」权限，让群主在群设置里授权",
+}
 _GM_ZW = "\u200b\u200c\u200d\ufeff\u2060"     # 零宽字符：有人用它拆词绕关键词
 _GM_ADMIN_ROLES = ("owner", "admin", "administrator", "群主", "管理员")
 _GM_DEFAULT_STEP = {"n": 1, "mute_min": 10}
@@ -9755,6 +9770,8 @@ _GM_MSG_IDX_SENT = "sent:"
 # 本 bot 发过的每一条各留一行 mine:<message id>：sent:<gid> 只记得最后一条，
 # 用户回复的是更早那条时「是不是我发的」就判不出来。
 _GM_MSG_IDX_MINE = "mine:"
+# 每条收到的消息顺手记一行 author:<msg_idx> → member_openid：回复某人发 #禁言/#解禁 时拿得到目标
+_GM_MSG_IDX_AUTHOR = "author:"
 _GM_SKIP_ADDR = "群管理：#%s 不是叫本 bot，跳过"
 
 _gm_lock = threading.RLock()
@@ -10408,7 +10425,7 @@ _GM_HTTP_BY_KIND = {"AuthenticationFailedError": 401, "ForbiddenError": 403,
                     "SequenceNumberError": 429, "ServerError": 500}
 _GM_CODE_KEYS = ("code", "errcode", "err_code", "sub_code", "business_code", "errmsg_code")
 _GM_CODE_RE = re.compile(r"(?:code|errcode|err_code|sub_code)\s*[=:：]\s*\"?(-?[0-9]{3,8})", re.I)
-_GM_CODE_ANY = re.compile(r"\b(30[0-9]{4}|40[0-9]{3}|11[0-9]{3}|22[0-9]{3})\b")
+_GM_CODE_ANY = re.compile(r"\b(30[0-9]{4}|40[0-9]{6}|40[0-9]{3}|11[0-9]{3}|22[0-9]{3})\b")
 _GM_MSG_MAX = 120                 # 平台 message 进日志的长度上限
 # 返回体嵌在异常里时，优先看这些键 / 属性（按名字找，别把整棵对象翻一遍）
 _GM_NESTED_KEYS = ("data", "body", "error", "err", "result", "detail", "msg", "msgs", "response")
@@ -10568,7 +10585,7 @@ def _gm_recall_fail_text(info, mine=None):
     return "撤回失败（可能没有群管理权限）"
 
 
-async def _gm_call(api, method, path, body=None, **params):
+async def _gm_call(api, method, path, body=None, query=None, **params):
     """调一个官方群管理接口 → (成功?, 返回体或错误人话, 是不是没有权限, 失败信息)。
 
     botpy 的 BotAPI 没有这几个接口，所以直接用它的 HTTP 层；参数名与官方文档一致，
@@ -10577,7 +10594,11 @@ async def _gm_call(api, method, path, body=None, **params):
     http = getattr(api, "_http", None) if api is not None else None
     if http is None or not hasattr(http, "request"):
         return False, "没有可用的 api 对象", False, {"code": "", "msg": "没有可用的 api 对象", "http": ""}
-    kw = {"json": body} if body is not None else {}
+    kw = {}
+    if body is not None:
+        kw["json"] = body
+    if query is not None:
+        kw["params"] = query
     try:
         data = await http.request(_gm_route(method, path, **params), **kw)
     except Exception as e:
@@ -10775,13 +10796,32 @@ def _gm_role_text(role):
     return _GM_ROLE_WORDS.get(str(role or "").strip().lower(), "")
 
 
-async def _gm_bot_state(api, appid, gid):
-    """群内身份自检：GET /v2/groups/{group_openid}/bot_state → (成功?, {"role","role_text"})。
+def _gm_scope_text(setting):
+    """recv_msg_setting → 人话（全部消息 / 仅 @ 机器人 / @ 机器人最近 10 条）。"""
+    s = str(setting or "").strip().lower()
+    return _GM_RECV_SCOPE_WORDS.get(s, s)
 
-    官方文档「获取机器人群内状态」返回 member_role ∈ member/owner/admin，正好回答
-    「这只 bot 到底是不是群管理员」。绝不抛：
+
+def _gm_scope_limited(st):
+    """bot_state 的 recv_msg_setting 是否受限（非空且不是 all）。"""
+    recv = str((st or {}).get("recv_msg_setting") or "").strip().lower()
+    return bool(recv) and recv != "all"
+
+
+def _gm_scope_fail_text(action, st):
+    """消息范围受限时的可操作提示：说清原因与怎么改，绝不静默失败。"""
+    scope = _gm_scope_text((st or {}).get("recv_msg_setting")) or "受限"
+    return ("本群没给 bot 全量消息权限（%s），%s拿不到原消息或成员："
+            "让群主在群设置里把消息范围改成「全部消息」" % (scope, action))
+
+
+async def _gm_bot_state(api, appid, gid):
+    """群内状态自检：GET /v2/groups/{group_openid}/bot_state → (成功?, {"role","role_text","recv_msg_setting","recv_text"})。
+
+    官方文档「获取机器人群内状态」返回 member_role ∈ member/owner/admin 与 recv_msg_setting ∈
+    all/only_mention/mention_and_context，分别回答「是不是群管理员」和「有没有全量消息范围」。绝不抛：
       · 11253 应用无接口访问权限（该接口只对白名单机器人开放）→ 日志留一行就跳过；
-      · 返回体里没有 member_role（老版本 / 别的形状）→ 同样跳过，不硬编身份。
+      · 返回体里既没有 member_role 也没有 recv_msg_setting → 跳过，不硬编。
     """
     if not str(gid or ""):
         return False, {}
@@ -10798,13 +10838,67 @@ async def _gm_bot_state(api, appid, gid):
         return False, {}
     role = str((data or {}).get("member_role") or "") if isinstance(data, dict) else ""
     text = _gm_role_text(role)
-    if not text:
+    recv = str((data or {}).get("recv_msg_setting") or "").strip().lower() if isinstance(data, dict) else ""
+    recv_text = _gm_scope_text(recv)
+    if not text and not recv:
         log("群管理：群内身份自检没有 member_role → 跳过（不硬编身份）",
             appid, cat="系统", lv="detail")
         return False, {}
-    log("群管理：群内身份=%s（member_role=%s｜group=%s）" % (text, role, str(gid or "")[:8]),
-        appid, cat="系统")
-    return True, {"role": role.strip().lower(), "role_text": text}
+    if text:
+        scope_part = ("｜recv_msg_setting=%s" % recv) if recv else ""
+        log("群管理：群内身份=%s（member_role=%s%s｜group=%s）"
+            % (text, role, scope_part, str(gid or "")[:8]), appid, cat="系统")
+    else:
+        log("群管理：群消息范围=%s（recv_msg_setting=%s｜group=%s）"
+            % (recv_text, recv, str(gid or "")[:8]), appid, cat="系统")
+    return True, {"role": role.strip().lower(), "role_text": text,
+                  "recv_msg_setting": recv, "recv_text": recv_text}
+
+
+async def _gm_member_lookup(api, appid, gid, nick):
+    """成员列表接口兜底（GET /v2/groups/{group_openid}/members）：按昵称精确唯一匹配 member_openid。
+
+    只在唯一精确命中时返回 ("ok", oid, {})；重名（>1）、找不到（0）或接口不可用一律不执行，
+    避免误伤他人。
+    """
+    nick = str(nick or "").strip().lstrip("@").strip()
+    if not (str(gid or "") and nick):
+        return "not_found", "", {}
+    matches = []
+    cursor = ""
+    seen_cursors = set()
+    for _page in range(_GM_MEMBERS_MAX_PAGES):
+        query = {"cursor": cursor} if cursor else None
+        ok, data, _denied, info = await _gm_call(
+            api, "GET", _GM_MEMBERS_PATH, query=query, group_openid=str(gid))
+        if not ok or not isinstance(data, dict):
+            log("群管理：成员列表兜底不可用（code=%s msg=%s）→ 不执行"
+                % ((info or {}).get("code") or "无", (info or {}).get("msg") or "无"),
+                appid, cat="系统", lv="detail")
+            return "api_fail", "", dict(info or {})
+        for m in (data.get("members") or []):
+            if not isinstance(m, dict):
+                continue
+            uname = str(m.get("username") or "").strip()
+            moid = str(m.get("member_openid") or "").strip()
+            if uname == nick and moid:
+                if moid not in matches:
+                    matches.append(moid)
+        nxt = str(data.get("next_cursor") or "").strip()
+        if not nxt or nxt in seen_cursors:
+            break
+        seen_cursors.add(nxt)
+        cursor = nxt
+    if len(matches) == 1:
+        log("群管理：成员列表兜底唯一命中「%s」→ %s" % (nick, _oid8(matches[0])),
+            appid, cat="判定")
+        return "ok", matches[0], {}
+    if len(matches) > 1:
+        log("群管理：成员列表兜底命中 %d 个同名「%s」→ 匹配不可靠，不执行"
+            % (len(matches), nick), appid, cat="判定")
+        return "ambiguous", "", {"count": len(matches)}
+    log("群管理：成员列表兜底没找到「%s」→ 匹配不可靠，不执行" % nick, appid, cat="判定")
+    return "not_found", "", {}
 
 
 async def _gm_deny_reply(api, appid, gid, base, role=None):
@@ -10827,20 +10921,67 @@ async def _gm_deny_reply(api, appid, gid, base, role=None):
     return "%s（群内身份=%s：请把这只 bot 设为群管理员）" % (base, text)
 
 
-async def _gm_kick(api, appid, gid, member_oid):
-    """踢出群成员 → 成功?（**需真机确认**：这条 DELETE 路径来自文档，尚未实测）。"""
-    if not (str(gid or "") and str(member_oid or "")):
+def _gm_kick_body(member_oids):
+    """批量移除群成员请求体：{member_openids:[...]}，去重去空、单次最多 20 个。"""
+    if isinstance(member_oids, str):
+        items = [member_oids]
+    else:
+        items = list(member_oids or [])
+    out = []
+    for oid in items:
+        s = str(oid or "").strip()
+        if s and s not in out:
+            out.append(s)
+            if len(out) >= _GM_KICK_MAX_BATCH:
+                break
+    return {"member_openids": out}
+
+
+def _gm_kick_fail_text(info):
+    """踢出失败的人话提示：40103011 / 40103012 各指明谁去开、在哪开。"""
+    info = info or {}
+    code = str(info.get("code") or "").strip()
+    if code in _GM_KICK_CODES:
+        return _GM_KICK_CODES[code]
+    if code:
+        return "踢出失败：平台拒绝（code %s）" % code
+    msg = str(info.get("msg") or "").strip()
+    if msg:
+        return "踢出失败：平台拒绝（%s）" % msg
+    return "踢出失败（可能没有移除群成员权限）"
+
+
+async def _gm_kick_ex(api, appid, gid, member_oid):
+    """移除群成员（官方 POST /v2/groups/{group_openid}/batch_remove_members）→ (成功?, info)。"""
+    body = _gm_kick_body(member_oid)
+    if not (str(gid or "") and body["member_openids"]):
         log("群管理：踢出缺少 group_openid / member_openid → 跳过", appid, cat="错误")
-        return False
-    ok, data, denied, _info = await _gm_call(
-        api, "DELETE", "/v2/groups/{group_openid}/members/{member_openid}",
-        group_openid=str(gid), member_openid=str(member_oid))
+        return False, {"code": "", "msg": "缺少 group_openid / member_openid", "http": ""}
+    ok, data, denied, info = await _gm_call(
+        api, "POST", _GM_KICK_PATH, body=body, group_openid=str(gid))
     if ok:
-        return True
-    log("群管理：踢出失败（%s）%s"
-        % (data, "｜没有群管理权限 → 退化为最长时长禁言" if denied
-           else "｜接口可能不成立（需真机确认）→ 退化为最长时长禁言"), appid, cat="错误")
-    return False
+        res = str(data.get("remove_members_result") or "").strip().lower() if isinstance(data, dict) else ""
+        if res == "success":
+            return True, {}
+        info = {"code": _gm_body_code(data),
+                "msg": "remove_members_result=%s" % (res or str(data)[:80]),
+                "http": ""}
+    info = dict(info or {})
+    code = str(info.get("code") or "").strip()
+    hint = _GM_KICK_CODES.get(code, "")
+    no_perm = denied or code in _GM_KICK_CODES
+    log("群管理：踢出失败 code=%s msg=%s｜http=%s%s%s"
+        % (code or "无", info.get("msg") or "无", info.get("http") or "无",
+           ("｜%s" % hint) if hint else "",
+           "｜没有群管理权限 → 退化为最长时长禁言" if no_perm else "｜退化为最长时长禁言"),
+        appid, cat="错误")
+    return False, info
+
+
+async def _gm_kick(api, appid, gid, member_oid):
+    """移除群成员 → 成功?（老签名：只返布尔值；要详细失败码用 _gm_kick_ex）。"""
+    ok, _info = await _gm_kick_ex(api, appid, gid, member_oid)
+    return ok
 
 
 # ── 发消息（群管理自己的话不走模型）───────────────────
@@ -10998,21 +11139,43 @@ def _gm_user_key(message, appid):
 # ── 管理命令：#撤回 / #禁言 / #解禁 ──────────────────
 
 _GM_CMD_RE = re.compile(r"^#\s*(撤回|禁言|解禁)\s*(自己|上一条|\d{1,4})?$")
+_GM_CMD_AT_PRE_RE = re.compile(r"^@(\S+)\s+#\s*(禁言|解禁)(?:\s+(\d{1,4}))?$")
+_GM_CMD_AT_POST_RE = re.compile(r"^#\s*(禁言|解禁)\s+@(\S+)(?:\s+(\d{1,4}))?$")
 _GM_RECALL_SELF = ("自己", "上一条")   # #撤回自己 / #撤回自己 上一条：唯一的「撤本 bot」入口
 
 
-def _gm_cmd_of(text):
-    """→ (命令, 参数)；不是群管理命令 → ("", "")。
+def _gm_cmd_parse(text):
+    """→ (命令, 参数, 纯文本@昵称)；不是群管理命令 → ("", "", "")。
 
     先去掉 <@…>：真机上「@某人 #禁言 10」的正文是 "<@!openid> #禁言 10"，
-    不剥掉这一层就永远匹配不上。「自己 / 上一条」只对 #撤回 有效（#禁言 自己 不是命令）。
+    不剥掉这一层就永远匹配不上；消息范围受限时平台常只保留纯文本 "@昵称"，这里一并识别。
+    「自己 / 上一条」只对 #撤回 有效（#禁言 自己 不是命令）。
     """
-    m = _GM_CMD_RE.match(_strip_mentions(text).strip())
-    if not m:
-        return "", ""
-    cmd, arg = m.group(1), (m.group(2) or "")
-    if arg in _GM_RECALL_SELF and cmd != "撤回":
-        return "", ""
+    s = _strip_mentions(text).strip()
+    m = _GM_CMD_RE.match(s)
+    if m:
+        cmd, arg = m.group(1), (m.group(2) or "")
+        if arg in _GM_RECALL_SELF and cmd != "撤回":
+            return "", "", ""
+        return cmd, arg, ""
+    m = _GM_CMD_AT_PRE_RE.match(s)
+    if m:
+        nick, cmd, arg = m.group(1), m.group(2), (m.group(3) or "")
+        if cmd == "解禁" and arg:
+            return "", "", ""
+        return cmd, arg, nick
+    m = _GM_CMD_AT_POST_RE.match(s)
+    if m:
+        cmd, nick, arg = m.group(1), m.group(2), (m.group(3) or "")
+        if cmd == "解禁" and arg:
+            return "", "", ""
+        return cmd, arg, nick
+    return "", "", ""
+
+
+def _gm_cmd_of(text):
+    """→ (命令, 参数)；不是群管理命令 → ("", "")。"""
+    cmd, arg, _nick = _gm_cmd_parse(text)
     return cmd, arg
 
 
@@ -11295,7 +11458,11 @@ def _msg_idx_note(appid, botdir, message, mid):
                 "（引用撤回会解析不到，只能靠 #撤回自己｜每个 bot 只提示一次）",
                 appid, cat="判定", lv="detail")
         return False
-    return _msg_idx_put(botdir, idx, mid, appid)
+    ok = _msg_idx_put(botdir, idx, mid, appid)
+    oid = _member_openid_of(message)
+    if oid:
+        _msg_idx_put(botdir, _GM_MSG_IDX_AUTHOR + idx, oid, appid, stamp=False)
+    return ok
 
 
 # 回填时认的列名（存档里同时有「消息序号」和「消息 id」才填得动）
@@ -11520,7 +11687,7 @@ async def group_admin_cmd(appid, botdir, message, gid, text, mid="", trusted_at=
     群里而且本条还 @ 了别的 bot（_gm_other_at）→ 静默，只记 detail —— 那种情况下
     「叫我的那个人认的主人不是我」，回话就是纯噪音。
     """
-    cmd, arg = _gm_cmd_of(text)
+    cmd, arg, nick_hint = _gm_cmd_parse(text)
     if not cmd:
         return False
     called, why_called = _gm_called_me(appid, botdir, message, gid, text, trusted_at)
@@ -11584,12 +11751,18 @@ async def group_admin_cmd(appid, botdir, message, gid, text, mid="", trusted_at=
                 target, how = ref, "被回复的那条（平台直接给的 id）"
             if not target:
                 if idx:
-                    # 有 ref_idx、本地表没有：那条是表开始记录之前收到的（真机 19:27 那次）。
-                    # 平台只许撤本 bot 自己的消息，所以只给「#撤回自己」这一条出路，
-                    # 绝不说成「撤不了别人的」也不拿本 bot 的上一条顶替。
-                    log("群管理：#撤回 有引用但没有可撤的 id（ref_idx=%s｜ref_id=无）"
-                        "→ 不撤本 bot 的消息" % idx[:20], appid, cat="判定")
-                    await _gm_say(api, appid, gid, mid, _GM_RECALL_EARLY)
+                    # 有 ref_idx、本地表没有：先查 bot_state 看是不是群消息范围受限；
+                    # 范围受限就明确告知用户怎么改，不再只说「启动前」。
+                    st_ok, st = await _gm_bot_state(api, appid, gid)
+                    if st_ok and _gm_scope_limited(st):
+                        log("群管理：#撤回 拿不到原消息 msg_id（ref_idx=%s｜recv_msg_setting=%s）"
+                            "→ 群消息范围受限" % (idx[:20], st.get("recv_msg_setting")),
+                            appid, cat="判定")
+                        await _gm_say(api, appid, gid, mid, _gm_scope_fail_text("#撤回", st))
+                    else:
+                        log("群管理：#撤回 有引用但没有可撤的 id（ref_idx=%s｜ref_id=无）"
+                            "→ 不撤本 bot 的消息" % idx[:20], appid, cat="判定")
+                        await _gm_say(api, appid, gid, mid, _GM_RECALL_EARLY)
                 else:
                     log("群管理：#撤回 没有引用 → 不撤本 bot 的消息（要撤自己得写 #撤回自己）",
                         appid, cat="判定")
@@ -11613,11 +11786,52 @@ async def group_admin_cmd(appid, botdir, message, gid, text, mid="", trusted_at=
         return True
     minutes = _gm_int(arg, 1, 30 * 24 * 60, 10) if arg else 10
     oid = _gm_target_oid(message, appid, botdir)
+    ref_idx = _gm_ref_idx(message)
+    if not oid and ref_idx:
+        oid = _msg_idx_find(botdir, _GM_MSG_IDX_AUTHOR + ref_idx)
+    if not oid and nick_hint:
+        m_status, found_oid, m_meta = await _gm_member_lookup(api, appid, gid, nick_hint)
+        if m_status == "ok" and found_oid:
+            oid = found_oid
+        elif m_status == "ambiguous":
+            await _gm_say(
+                api, appid, gid, mid,
+                "群里有 %d 个叫「%s」的成员，昵称匹配不可靠，不执行 #%s：让群主把消息范围改成「全部消息」后再试"
+                % (m_meta.get("count") or 2, nick_hint, cmd))
+            return True
+        elif m_status == "not_found":
+            st_ok, st = await _gm_bot_state(api, appid, gid)
+            if st_ok and _gm_scope_limited(st):
+                await _gm_say(
+                    api, appid, gid, mid,
+                    "本群没给 bot 全量消息权限（%s），成员列表也没精确匹配到「%s」，匹配不可靠不执行 #%s："
+                    "让群主把群里消息范围改成「全部消息」"
+                    % (_gm_scope_text(st.get("recv_msg_setting")), nick_hint, cmd))
+            else:
+                await _gm_say(
+                    api, appid, gid, mid,
+                    "成员列表没精确匹配到「%s」，匹配不可靠，不执行 #%s" % (nick_hint, cmd))
+            return True
     if not oid:
-        log("群管理：#%s 没认出对象（没 @ 人，也拿不到引用消息的作者）" % cmd,
-            appid, cat="系统")
-        await _gm_say(api, appid, gid, mid,
-                      "请 @ 要%s的人再说一次（如：@某人 #%s 10）" % (cmd, cmd))
+        st_ok, st = await _gm_bot_state(api, appid, gid)
+        if st_ok and _gm_scope_limited(st):
+            log("群管理：#%s 拿不到目标 member_openid（recv_msg_setting=%s）→ 群消息范围受限"
+                % (cmd, st.get("recv_msg_setting")), appid, cat="系统")
+            await _gm_say(api, appid, gid, mid, _gm_scope_fail_text("#" + cmd, st))
+        elif ref_idx:
+            log("群管理：#%s 有引用但拿不到目标 member_openid（ref_idx=%s）" % (cmd, ref_idx[:20]),
+                appid, cat="系统")
+            await _gm_say(
+                api, appid, gid, mid,
+                "拿不到被回复人的身份（启动前发的，或本群没给全量消息权限），#%s 没执行："
+                "让群主检查消息范围是否设为「全部消息」" % cmd)
+        else:
+            log("群管理：#%s 没认出对象（没 @ 人，也拿不到引用消息的作者）" % cmd,
+                appid, cat="系统")
+            await _gm_say(
+                api, appid, gid, mid,
+                "要%s谁？@ 对方再发一次（如 @某人 #%s 10）；已 @ 仍认不出就检查本群是否开了「全部消息」"
+                % (cmd, cmd))
         return True
     if cmd == "禁言":
         ok, minfo = await _gm_mute_ex(api, appid, gid, oid, minutes)
@@ -11942,7 +12156,8 @@ async def _gm_punish(appid, botdir, message, gid, conf, v, key, nick, shared, mi
         recall_ok, _recall_info = await _gm_recall(api, appid, gid, mid, botdir)
     action = ""
     if kick_at > 0 and n >= kick_at and oid:
-        if await _gm_kick(api, appid, gid, oid):
+        kicked, _kinfo = await _gm_kick_ex(api, appid, gid, oid)
+        if kicked:
             action = "踢出"
         else:
             minutes = max(minutes, _gm_longest_minutes(conf.get("steps")))
