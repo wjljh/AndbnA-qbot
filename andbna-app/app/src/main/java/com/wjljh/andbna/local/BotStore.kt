@@ -599,10 +599,10 @@ object BotStore {
     }
 
     /**
-     * 日志详细程度：simple（简洁，默认）/ detail（详细）。
+     * 日志页显示 / 导出档位：simple（简洁 → local_bot.log，默认）/ detail（详细 → local_bot.detail.log）。
      *
-     * 真正的过滤在 Python 写日志时按 llm.json 的 log_level 完成，这里只负责落盘一份；
-     * 脏值 / 缺键一律回落到 simple，别让旧值把日志整个吞掉。
+     * Python 侧始终双轨同时写入两份文件；这里记录用户上次选的显示档位，
+     * 脏值 / 缺键一律回落到 simple。
      */
     var Context.logLevel: String
         get() = sp(this).getString("log_level", "").orEmpty().trim()
@@ -712,7 +712,7 @@ object BotStore {
             .put("video_watch", ctx.videoWatch)
             // 全局每日上限：群配置「跟随全局」时 Python 侧读这一档（0 = 无上限）
             .put("daily_limit", ctx.dailyLimit)
-            // 日志详细程度（simple / detail）：Python 写日志时按它决定是否带细节
+            // 日志档位偏好（simple / detail）：Python 侧双轨同时落盘，供兼容与内存视图使用
             .put("log_level", ctx.logLevel)
         AtomicFile.write(File(ctx.filesDir, "localbot/llm.json"), o.toString(2))
     }

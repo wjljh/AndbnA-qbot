@@ -408,6 +408,9 @@ object BotHost {
                 lastError = "加载 bot_runner 失败：${e.message}"
                 null
             }
+            if (loaded != null) {
+                runCatching { loaded.callAttr("init_log", dataDir(c).absolutePath) }
+            }
             module = loaded
             loaded
         }
@@ -939,11 +942,53 @@ object BotHost {
         "[]"
     }
 
-    fun logTail(n: Int = 150): String = try {
-        nameBeat()
-        module?.callAttr("log_text", n)?.toString() ?: ""
-    } catch (e: Throwable) {
-        ""
+    /** 按档位返回对应日志文件：simple → local_bot.log；detail → local_bot.detail.log。 */
+    fun logFile(context: Context, level: String): File =
+        File(dataDir(context), if (level == "detail") "local_bot.detail.log" else "local_bot.log")
+
+    /** 读指定档位最近 n 行：直读对应日志文件（无需重启 / Python 未起也读得到），缺文件回退内存。 */
+    fun logTail(n: Int = 150, level: String = "simple", context: Context? = null): String {
+        val want = if (level == "detail") "detail" else "simple"
+        return try {
+            nameBeat()
+            val c = context ?: ctx
+            val f = c?.let { logFile(it, want) }
+            if (f != null && f.isFile) {
+                readTailLines(f, n)
+            } else {
+                module?.callAttr("log_text", n, want)?.toString() ?: ""
+            }
+        } catch (e: Throwable) {
+            ""
+        }
+    }
+
+    /** 读当前档位完整日志文件（供「保存日志」导出用；文件不存在返回 null，调用方回退屏幕内容）。 */
+    fun readLogForExport(context: Context, level: String): String? = try {
+        val f = logFile(context, level)
+        if (f.isFile) f.readText(Charsets.UTF_8) else null
+    } catch (_: Throwable) {
+        null
+    }
+
+    private fun readTailLines(file: File, n: Int): String {
+        val limit = n.coerceAtLeast(1)
+        val len = file.length()
+        if (len <= 0L) return ""
+        val maxRead = maxOf(65536L, limit.toLong() * 640L).coerceAtMost(len)
+        val bytes = ByteArray(maxRead.toInt())
+        java.io.RandomAccessFile(file, "r").use { raf ->
+            raf.seek(len - maxRead)
+            raf.readFully(bytes)
+        }
+        var lines = String(bytes, Charsets.UTF_8).lines()
+        if (maxRead < len && lines.size > 1) {
+            lines = lines.drop(1)
+        }
+        if (lines.isNotEmpty() && lines.last().isEmpty()) {
+            lines = lines.dropLast(1)
+        }
+        return lines.takeLast(limit).joinToString("\n")
     }
 
     // ── 群名补齐的心跳：收到群消息之后的兜底触发点 ──

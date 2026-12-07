@@ -209,8 +209,8 @@ def case_single_at():
     check("1b 另外 4 只：0 条消息、0 次 DELETE",
           all(v == (0, 0) for v in others.values()), others)
     check("1c 消息行的 @ 标记：只有那只打「@ 我」，其余「@别人」",
-          has("群 %s 主人 @ 我：@我 #撤回" % GROUP[:8], APPIDS[0])
-          and all(has("群 %s 主人 @ 别人：@别人 #撤回" % GROUP[:8], a) for a in APPIDS[1:]),
+          has("群 %s 群主 主人 @ 我：@我 #撤回" % GROUP[:8], APPIDS[0])
+          and all(has("群 %s 群主 主人 @ 别人：@别人 #撤回" % GROUP[:8], a) for a in APPIDS[1:]),
           [x for x in logs() if "#撤回" in x][:6])
     check("1d 判据日志：那只 called=True，其余 called=False",
           has("→ called=True", APPIDS[0])
@@ -269,18 +269,37 @@ def case_trusted_at_contradiction():
     print("[4] trusted_at（tag=群@）不再是免检章")
     reset()
 
+    # payload 里**能看见本 bot 自己**、却标成 is_you=false：平台明确说「这个 @ 不是我」
+    # （平台多推 @ 事件的形态）→ 不跟。
     def mentions(i):
-        return [{"id": OIDS[0], "member_openid": OIDS[0], "is_you": i == 0}]
+        rows = [{"id": OIDS[0], "member_openid": OIDS[0], "is_you": i == 0}]
+        if i:
+            rows.append({"id": OIDS[i], "member_openid": OIDS[i], "is_you": False})
+        return rows
 
     text = "<@!%s> #撤回" % OIDS[0]
     apis = run_all(mentions, text, "t", tag="群@")
     acts = actions(apis)
-    check("4a @ 事件 + is_you=false → 那 4 只不执行（payload 与事件类型打架时不跟）",
+    check("4a @ 事件 + payload 里有自己且 is_you=false → 那 4 只不执行（打架时不跟）",
           all(acts[a] == (0, 0) for a in APPIDS[1:]), acts)
     check("4b 日志点明「payload 说不是叫我 → 不执行」",
           all(has("payload 说不是叫我", a) for a in APPIDS[1:]),
           [x for x in BOT_LOGS.get(APPIDS[1], []) if "判据" in x][:2])
     check("4c 那一只照常执行", acts[APPIDS[0]] == (1, 1), acts)
+
+    # 官方文档（群@机器人消息）：mentions 是「消息中@的用户列表（不含@机器人自身）」，
+    # content 也已去掉 @机器人 的前缀 —— 范围受限的群推来的就是这种形态，payload 里
+    # 看不见自己是**正常的**，不能据此判「不是叫我」，否则「@bot + @目标 + #禁言 10」
+    # 会被静默跳过（真机 18:25-18:36 连续 8 次）。
+    m = FakeMsg("t9", "<@!%s> #禁言 10" % "9F8E7D6C5B4A39281706F5E4D3C2B1A0",
+                FakeAuthor(MASTER), GROUP,
+                mentions=[{"id": "9F8E7D6C5B4A39281706F5E4D3C2B1A0",
+                           "member_openid": "9F8E7D6C5B4A39281706F5E4D3C2B1A0",
+                           "is_you": False}])
+    called, why = br._gm_called_me(APPIDS[1], botdir(APPIDS[1]), m, GROUP,
+                                  m.content, trusted_at=True)
+    check("4d @ 事件 + payload 里看不到自己 → 按事件类型放行（官方：mentions 不含自身）",
+          called is True and "不含本 bot" in why, why)
 
 
 # ── 5 · 判据日志行内容 ────────────────────────────────────

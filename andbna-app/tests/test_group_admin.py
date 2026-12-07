@@ -48,6 +48,8 @@ MASTER = "MASTER_OPENID_1"
 HUMAN = "HUMAN_OPENID_9"
 TARGET = "TARGET_OPENID_7"
 SELF_OID = "SELF_BOT_OPENID"      # 本 bot 的 openid（mentions.is_you=true 的那个）
+HEX_TARGET = "9F8E7D6C5B4A39281706F5E4D3C2B1A0"   # 真机成员 openid 是 32 位十六进制（正文兜底只认这种）
+KR_HUMAN = "KR_HUMAN_OPENID_1"    # 踢出用例专用：别和别的用例共用人+身份缓存
 GID_MUTE = "0FE14634BEA6824FA46E90118503AB57"   # 只给「静音整群」那条用例用的群 id
 RESULTS = []
 FACTS = []          # 警告时交给模型的系统补充
@@ -2049,6 +2051,204 @@ def case_scope_limited():
         br._reply = real_reply
 
 
+# ── AR 平台 @ 事件的真实 payload（消息范围受限）────────────────
+
+def case_at_event_payload():
+    """官方文档（群@机器人消息）：mentions = 「消息中@的用户列表（**不含@机器人自身**）」，
+    content 也已去掉 @机器人 的前缀。消息范围受限（仅 @ 机器人 / @ 最近 10 条）的群
+    推过来的就是这种事件 —— 旧实现把「mentions 里没有 is_you=true」当成「不是叫我」，
+    「@bot + @目标 + #禁言 10」被静默跳过（真机 18:25-18:36 连续 8 次）。
+    """
+    real_reply = br._reply
+    try:
+        d = botdir(BOT_A)
+        br._reply = stub_reply()
+
+        # AR1 mentions 只有目标、且带 is_you=false（平台「这个 @ 不是我」的写法）
+        reset()
+        write_owner(d)
+        write_admin(d, GID_A)
+        API.http.bot_state = {"member_role": "admin", "recv_msg_setting": "only_mention"}
+        m = FakeMsg("ar1", "#禁言 10", FakeAuthor(MASTER, "主人"), GID_A,
+                    mentions=[{"id": TARGET, "member_openid": TARGET, "username": "甲",
+                               "is_you": False, "bot": False}])
+        asyncio.run(br.group_admin_cmd(BOT_A, d, m, GID_A, m.content, m.id,
+                                       trusted_at=True, tag="群@"))
+        posts = [b for (meth, p, _a, b) in API.http.calls
+                 if meth == "POST" and p.endswith("restrict_chat_setting")]
+        check("AR1 @ 事件 mentions 不含自己 + is_you=false → 仍判「叫我」并禁言目标",
+              len(posts) == 1 and posts[0]["members"][0]["member_openid"] == TARGET,
+              "posts=%s" % (posts,))
+
+        # AR2 mentions 只有目标、没有 is_you 字段
+        reset()
+        write_owner(d)
+        write_admin(d, GID_A)
+        API.http.bot_state = {"member_role": "admin", "recv_msg_setting": "only_mention"}
+        m = FakeMsg("ar2", "#禁言 10", FakeAuthor(MASTER, "主人"), GID_A,
+                    mentions=[{"id": TARGET, "member_openid": TARGET, "username": "甲"}])
+        asyncio.run(br.group_admin_cmd(BOT_A, d, m, GID_A, m.content, m.id,
+                                       trusted_at=True, tag="群@"))
+        posts = [b for (meth, p, _a, b) in API.http.calls
+                 if meth == "POST" and p.endswith("restrict_chat_setting")]
+        check("AR2 @ 事件 mentions 只有目标、无 is_you → 判「叫我」并禁言目标",
+              len(posts) == 1 and posts[0]["members"][0]["member_openid"] == TARGET,
+              "posts=%s" % (posts,))
+
+        # AR3 同一条 payload 但**不是** @ 事件（全量消息）→ 门禁照旧不放行
+        reset()
+        write_owner(d)
+        write_admin(d, GID_A)
+        m = FakeMsg("ar3", "#禁言 10", FakeAuthor(MASTER, "主人"), GID_A,
+                    mentions=[{"id": TARGET, "member_openid": TARGET, "is_you": False}])
+        asyncio.run(br.group_admin_cmd(BOT_A, d, m, GID_A, m.content, m.id))
+        posts = [b for (meth, p, _a, b) in API.http.calls
+                 if meth == "POST" and p.endswith("restrict_chat_setting")]
+        check("AR3 非 @ 事件（全量消息）里 mentions 没有自己 → 门禁不变，不执行",
+              len(posts) == 0, "posts=%s" % (posts,))
+
+        # AR4 @ 了别的 bot + 一个真人 → 取第一个非 bot
+        reset()
+        write_owner(d)
+        write_admin(d, GID_A)
+        API.http.bot_state = {"member_role": "admin", "recv_msg_setting": "only_mention"}
+        m = FakeMsg("ar4", "#禁言 5", FakeAuthor(MASTER, "主人"), GID_A,
+                    mentions=[{"id": "OTHER_BOT_OID", "member_openid": "OTHER_BOT_OID",
+                               "bot": True},
+                              {"id": TARGET, "member_openid": TARGET, "bot": False}])
+        asyncio.run(br.group_admin_cmd(BOT_A, d, m, GID_A, m.content, m.id,
+                                       trusted_at=True, tag="群@"))
+        posts = [b for (meth, p, _a, b) in API.http.calls
+                 if meth == "POST" and p.endswith("restrict_chat_setting")]
+        check("AR4 @ 了别的 bot + 真人 → 目标取第一个非 bot（不是那只 bot）",
+              len(posts) == 1 and posts[0]["members"][0]["member_openid"] == TARGET,
+              "posts=%s" % (posts,))
+
+        # AR5 @ 了两个真人 → 取第一个
+        reset()
+        write_owner(d)
+        write_admin(d, GID_A)
+        API.http.bot_state = {"member_role": "admin", "recv_msg_setting": "only_mention"}
+        m = FakeMsg("ar5", "#禁言 5", FakeAuthor(MASTER, "主人"), GID_A,
+                    mentions=[{"id": TARGET, "member_openid": TARGET},
+                              {"id": HUMAN, "member_openid": HUMAN}])
+        asyncio.run(br.group_admin_cmd(BOT_A, d, m, GID_A, m.content, m.id,
+                                       trusted_at=True, tag="群@"))
+        posts = [b for (meth, p, _a, b) in API.http.calls
+                 if meth == "POST" and p.endswith("restrict_chat_setting")]
+        check("AR5 @ 了两个真人 → 目标取第一个（mentions 顺序）",
+              len(posts) == 1 and posts[0]["members"][0]["member_openid"] == TARGET,
+              "posts=%s" % (posts,))
+
+        # AR6 mentions 拿不到（平台漏推）→ 正文 <@!openid> 兜底
+        reset()
+        write_owner(d)
+        write_admin(d, GID_A)
+        API.http.bot_state = {"member_role": "admin", "recv_msg_setting": "only_mention"}
+        m = FakeMsg("ar6", "<@!%s> #禁言 10" % HEX_TARGET, FakeAuthor(MASTER, "主人"), GID_A,
+                    mentions=[])
+        asyncio.run(br.group_admin_cmd(BOT_A, d, m, GID_A, m.content, m.id,
+                                       trusted_at=True, tag="群@"))
+        posts = [b for (meth, p, _a, b) in API.http.calls
+                 if meth == "POST" and p.endswith("restrict_chat_setting")]
+        check("AR6 mentions 为空 → 用正文 <@!openid> 兜底拿到目标",
+              len(posts) == 1 and posts[0]["members"][0]["member_openid"] == HEX_TARGET,
+              "posts=%s" % (posts,))
+
+        # AR7 正文/mentions 里有本 bot 自己 + 目标 → 目标不能是自己
+        reset()
+        write_owner(d)
+        write_admin(d, GID_A)
+        with open(os.path.join(d, "own_ids.json"), "w", encoding="utf-8") as f:
+            json.dump({"ids": [SELF_OID]}, f)
+        br._own_ids_healed.clear()
+        API.http.bot_state = {"member_role": "admin", "recv_msg_setting": "all"}
+        m = FakeMsg("ar7", "<@!%s> <@!%s> #禁言 10" % (SELF_OID, TARGET),
+                    FakeAuthor(MASTER, "主人"), GID_A,
+                    mentions=[{"id": SELF_OID, "member_openid": SELF_OID, "is_you": True},
+                              {"id": TARGET, "member_openid": TARGET, "is_you": False}])
+        asyncio.run(br.group_admin_cmd(BOT_A, d, m, GID_A, m.content, m.id))
+        posts = [b for (meth, p, _a, b) in API.http.calls
+                 if meth == "POST" and p.endswith("restrict_chat_setting")]
+        check("AR7 同时 @ 了自己和目标 → 目标不是本 bot 自己",
+              len(posts) == 1 and posts[0]["members"][0]["member_openid"] == TARGET,
+              "posts=%s" % (posts,))
+    finally:
+        br._reply = real_reply
+        try:
+            os.remove(os.path.join(d, "own_ids.json"))
+        except OSError:
+            pass
+        br._own_ids_healed.clear()
+        br._own_ids_cache.clear() if hasattr(br, "_own_ids_cache") else None
+
+
+# ── KR 踢出：平台原话 → 错误码 + 群主/管理员不可操作 ────────────
+
+def case_kick_real():
+    """真机 20:49 / 20:51 的失败原话是 40103011「操作失败, 机器人已经关闭操作权限」，
+    但 botpy 只抬 message、丢掉 code → 旧文案退化成「平台拒绝（…）」，用户看不出该去
+    管理端开开关。另外群主 / 管理员平台不允许移除，必须先判身份，别拿禁言冒充处理过。
+    """
+    real_model, real_reply = br._gm_model_ask, br._reply
+    try:
+        d = botdir(BOT_A)
+        br._reply = stub_reply()
+        # 身份缓存是进程级的，本组用例会往里写 admin：进来先清空，走时再清空（别污染后面）
+        br._member_roles.clear()
+        br._bot_group_roles.clear()
+
+        check("KR1 平台只给原话（无 code）也要认出 40103011",
+              "40103011" in br._gm_kick_fail_text(
+                  {"code": "", "msg": "操作失败, 机器人已经关闭操作权限"})
+              and "QQ 开放平台管理端" in br._gm_kick_fail_text(
+                  {"code": "", "msg": "操作失败, 机器人已经关闭操作权限"}),
+              br._gm_kick_fail_text({"code": "", "msg": "操作失败, 机器人已经关闭操作权限"}))
+        check("KR2 平台只给原话（无 code）也要认出 40103012",
+              "40103012" in br._gm_kick_fail_text(
+                  {"code": "", "msg": "操作失败, 群主已经关闭操作权限"}),
+              br._gm_kick_fail_text({"code": "", "msg": "操作失败, 群主已经关闭操作权限"}))
+        check("KR3 目标是群主 → 文案说「不可操作」，不装作平台权限问题",
+              "不可操作" in br._gm_kick_fail_text(
+                  {"reason": "target_admin", "target_role": "owner"})
+              and "群主" in br._gm_kick_fail_text(
+                  {"reason": "target_admin", "target_role": "owner"}),
+              br._gm_kick_fail_text({"reason": "target_admin", "target_role": "owner"}))
+
+        # KR4 违规者是管理员：不踢、也不退化禁言，明确说不可操作
+        reset()
+        write_admin(d, GID_A, kick_at=1)
+        write_names(d, GID_A)
+        br._gm_model_ask = stub_model("yes")
+        br._reply = stub_reply()
+        msg = FakeMsg("kr4", "开挂教程", FakeAuthor(KR_HUMAN, "老K"), GID_A, role="admin")
+        tick(msg, GID_A, msg.content)
+        kicks = [p for (m, p, _a, _b) in API.http.calls if "batch_remove_members" in p]
+        mutes = [p for (m, p, _a, _b) in API.http.calls
+                 if m == "POST" and p.endswith("restrict_chat_setting")]
+        check("KR4 违规者是管理员 → 不发 batch_remove_members、不退化禁言，日志写「不可操作」",
+              not kicks and not mutes and has("不可操作"), "kicks=%s mutes=%s" % (kicks, mutes))
+
+        # KR5 普通成员 + 平台只给原话 → 日志带 40103011 与「管理端」
+        reset()
+        br._member_roles.clear()          # KR4 刚把同一个 openid 缓存成 admin
+        write_admin(d, GID_A, kick_at=1)
+        write_names(d, GID_A)
+        br._gm_model_ask = stub_model("yes")
+        br._reply = stub_reply()
+        API.http.fail = {"batch_remove_members":
+                         ForbiddenError("操作失败, 机器人已经关闭操作权限")}
+        msg = FakeMsg("kr5", "开挂教程", FakeAuthor(KR_HUMAN, "老K"), GID_A)
+        tick(msg, GID_A, msg.content)
+        check("KR5 平台只给原话 → 日志/文案带 40103011 + 管理端提示，仍退化禁言",
+              has("40103011") and has("QQ 开放平台管理端") and has("踢出失败 → 最长禁言"),
+              [x for x in logs() if "40103011" in x][:1])
+    finally:
+        br._gm_model_ask, br._reply = real_model, real_reply
+        br._member_roles.clear()
+        br._bot_group_roles.clear()
+
+
 def main():
     write_roster()
     reset()
@@ -2093,6 +2293,10 @@ def main():
     case_recall_timeout_split()
     reset()
     case_scope_limited()
+    reset()
+    case_at_event_payload()
+    reset()
+    case_kick_real()
     reset()
     case_wired()
     shutil.rmtree(FILES_DIR, ignore_errors=True)

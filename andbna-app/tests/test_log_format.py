@@ -411,6 +411,163 @@ def test_simple_overhaul():
         br._log_path = old_log_path
 
 
+# ── 10 · 名字前加身份标识（群主 / 管理员 / 缓存复用 / 零额外请求） ──
+def test_role_prefix():
+    print("[10] 身份标识（群主 / 管理员 / 普通成员 / 缓存）")
+    base, botdir = setup("simple")
+    write_bots(base, [{"appid": APPID, "name": "惜月", "enabled": True}])
+    gid = "8EC01109ABCDEF0123456789ABCDEF01"
+    oid_owner = "11112222333344445555666677778888"
+    oid_admin = "22223333444455556666777788889999"
+    oid_member = "3333444455556666777788889999AAAA"
+    oid_plain = "444455556666777788889999AAAABBBB"
+    with open(os.path.join(botdir, "group_names.json"), "w", encoding="utf-8") as f:
+        json.dump({gid: {"name": "安卓搞机", "members": 99, "ts": 1}}, f, ensure_ascii=False)
+    with br._member_roles_lock:
+        br._member_roles.clear()
+        br._bot_group_roles.clear()
+
+    # 10a 群主
+    a_owner = FakeAuthor(oid_owner)
+    a_owner.username = "陆嘉静"
+    a_owner.member_role = "owner"
+    m_owner = FakeMsg("r1", "卖挂", a_owner, [])
+    m_owner.group_openid = gid
+    clear()
+    asyncio.run(br._handle_group(APPID, botdir, m_owner, "群消息(新事件)"))
+    got = logs()
+    check("10a 群主名字前加「群主 」",
+          got and "群「安卓搞机」 群主 陆嘉静：卖挂" in got[0], got[:2])
+
+    # 10b 管理员
+    a_admin = FakeAuthor(oid_admin)
+    a_admin.username = "张三"
+    a_admin.member_role = "admin"
+    m_admin = FakeMsg("r2", "晚上好", a_admin, [])
+    m_admin.group_openid = gid
+    clear()
+    asyncio.run(br._handle_group(APPID, botdir, m_admin, "群消息(新事件)"))
+    got_a = logs()
+    check("10b 管理员名字前加「管理员 」",
+          got_a and "群「安卓搞机」 管理员 张三：晚上好" in got_a[0], got_a[:2])
+
+    # 10c 普通成员 / 拿不到身份都不加前缀
+    a_mem = FakeAuthor(oid_member)
+    a_mem.username = "李四"
+    a_mem.member_role = "member"
+    m_mem = FakeMsg("r3", "路过", a_mem, [])
+    m_mem.group_openid = gid
+    check("10c 普通成员不加前缀",
+          br._person_label(botdir, oid_member, message=m_mem, gid=gid) == "李四",
+          br._person_label(botdir, oid_member, message=m_mem, gid=gid))
+    check("10d 拿不到身份不加前缀",
+          br._person_label(botdir, oid_plain, nick="王五", gid=gid) == "王五",
+          br._person_label(botdir, oid_plain, nick="王五", gid=gid))
+
+    # 10e 缓存命中：不传 message 也能复用已有身份（零网络）
+    check("10e 缓存复用：不传 message 仍识别「群主 陆嘉静」",
+          br._person_label(botdir, oid_owner, nick="陆嘉静", gid=gid) == "群主 陆嘉静",
+          br._person_label(botdir, oid_owner, nick="陆嘉静", gid=gid))
+
+    # 10f 不串味：群主发命令针对普通成员时，目标成员绝不继承发送者的群主身份
+    check("10f 目标成员不继承发送者的群主身份",
+          br._person_label(botdir, oid_plain, message=m_owner, nick="王五", gid=gid) == "王五",
+          br._person_label(botdir, oid_plain, message=m_owner, nick="王五", gid=gid))
+
+    # 10g bot_state 缓存：记录 bot 群内 admin 后，按 appid / bot_ids 查得到
+    bot_oid = "BBBBCCCCDDDDEEEEFFFF000011112222"
+    with open(os.path.join(botdir, "bot_ids.json"), "w", encoding="utf-8") as f:
+        json.dump({bot_oid: APPID}, f)
+    br._note_bot_group_role(gid, APPID, "admin", botdir)
+    check("10g bot_state 缓存命中 → 「管理员 惜月」",
+          br._person_label(botdir, bot_oid, gid=gid) == "管理员 惜月",
+          br._person_label(botdir, bot_oid, gid=gid))
+
+
+# ── 11 · 双轨日志：两文件同时写 / 各自轮转 / 失败隔离 / log_text 切档 ──
+def test_dual_track_logs():
+    print("[11] 双轨日志（同时写 / 轮转 / 失败隔离 / log_text 切档）")
+    base, botdir = setup("simple")
+    write_bots(base, [
+        {"appid": "b1", "name": "桑多涅", "enabled": True},
+        {"appid": "b2", "name": "奥黛塔", "enabled": True},
+    ])
+    old_lp, old_dp, old_max = br._log_path, br._log_detail_path, br._LOG_FILE_MAX_BYTES
+    simple_file = os.path.join(base, "local_bot.log")
+    detail_file = os.path.join(base, "local_bot.detail.log")
+    br._log_path = simple_file
+    br._log_detail_path = ""
+    br._log_dedup.clear()
+    try:
+        # 11a simple 视角下：两文件同时写，detail= 进 detail 文件，正文进 simple 文件
+        br.log("不接：话题已结束", appid="b1", cat="判定",
+               detail="总模型：skip(reason=ended｜msg_id=ROBOT1.0_x1｜bot_state=admin)")
+        # 11b 无 detail= 的行，两文件都写同一句
+        br.log("已上线：桑多涅", appid="b1", cat="系统")
+        # 11c lv="detail" 只进 detail 文件，不进 simple 文件
+        br.log("技术细节：code=40062003 http=403 mentions=[u1]", appid="b1", cat="系统", lv="detail")
+        # 11d 多 bot 同消息：simple 文件合并为 1 行，detail 文件保留 2 行
+        br.log("群「安卓搞机」 群主 陆嘉静：测试双轨", appid="b1", cat="消息")
+        br.log("群「安卓搞机」 群主 陆嘉静：测试双轨", appid="b2", cat="消息")
+
+        s_lines = open(simple_file, encoding="utf-8").read().splitlines()
+        d_lines = open(detail_file, encoding="utf-8").read().splitlines()
+        check("11a simple 写白话、detail 写 detail=（含 skip/msg_id/bot_state）",
+              any("不接：话题已结束" in x and "ROBOT1.0_" not in x for x in s_lines)
+              and any("总模型：skip(reason=ended｜msg_id=ROBOT1.0_x1｜bot_state=admin)" in x for x in d_lines),
+              (s_lines, d_lines))
+        check("11b 无 detail= 的行两个文件都有（详细档不缺行）",
+              any("已上线：桑多涅" in x for x in s_lines)
+              and any("已上线：桑多涅" in x for x in d_lines), (s_lines, d_lines))
+        check("11c lv=detail 只写进 detail 文件，不污染 simple 文件",
+              not any("code=40062003" in x for x in s_lines)
+              and any("code=40062003 http=403 mentions=[u1]" in x for x in d_lines),
+              (s_lines, d_lines))
+        check("11d 多 bot 同消息：simple 合并 1 行，detail 留 2 行",
+              len([x for x in s_lines if "测试双轨" in x]) == 1
+              and len([x for x in d_lines if "测试双轨" in x]) == 2,
+              (s_lines, d_lines))
+
+        # 11e log_text 按档位读不同文件（无需重启）
+        t_simple = br.log_text(50, "simple")
+        t_detail = br.log_text(50, "detail")
+        check("11e log_text('simple') 与 log_text('detail') 读到对应档位不同内容",
+              "不接：话题已结束" in t_simple and "code=40062003" not in t_simple
+              and "总模型：skip(" in t_detail and "code=40062003" in t_detail,
+              (t_simple, t_detail))
+
+        # 11f 写入失败互不影响
+        bad_dir = os.path.join(base, "unwritable_dir")
+        os.makedirs(bad_dir, exist_ok=True)
+        br._log_detail_path = bad_dir  # detail 写目录必败
+        br.log("隔离测试A", appid="b1", cat="系统")
+        s_after = open(simple_file, encoding="utf-8").read()
+        br._log_detail_path = detail_file
+        br._log_path = bad_dir         # simple 写目录必败
+        br.log("隔离测试B", appid="b1", cat="系统", detail="隔离测试B详细")
+        d_after = open(detail_file, encoding="utf-8").read()
+        check("11f 一侧写入失败不影响另一侧落盘",
+              "隔离测试A" in s_after and "隔离测试B详细" in d_after,
+              (s_after[-120:], d_after[-120:]))
+
+        # 11g 两个文件各自独立轮转（2 份上限）
+        rot_dir = tempfile.mkdtemp(prefix="dualrot_")
+        br._log_path = os.path.join(rot_dir, "local_bot.log")
+        br._log_detail_path = ""
+        br._LOG_FILE_MAX_BYTES = 256
+        for i in range(30):
+            br.log("轮转测试行 %02d XXXXXXXXXXXXXXXX" % i, appid="b1", cat="系统",
+                   detail="轮转详细测试行 %02d YYYYYYYYYYYYYYYYYYYYYYYY" % i)
+        rfiles = sorted(os.listdir(rot_dir))
+        check("11g 两份文件各自轮转，共 4 份（.log / .log.1 / .detail.log / .detail.log.1）",
+              rfiles == ["local_bot.detail.log", "local_bot.detail.log.1",
+                         "local_bot.log", "local_bot.log.1"], rfiles)
+    finally:
+        br._log_path = old_lp
+        br._log_detail_path = old_dp
+        br._LOG_FILE_MAX_BYTES = old_max
+
+
 def main():
     test_cats()
     test_levels()
@@ -421,6 +578,8 @@ def main():
     test_display_name()
     test_readable_names()
     test_simple_overhaul()
+    test_role_prefix()
+    test_dual_track_logs()
     bad = [n for n, ok in RESULT if not ok]
     print("\n==== 日志格式：%d/%d 通过 ====" % (len(RESULT) - len(bad), len(RESULT)))
     if bad:

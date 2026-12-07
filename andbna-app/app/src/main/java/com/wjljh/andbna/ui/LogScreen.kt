@@ -95,7 +95,8 @@ internal fun filterLogs(raw: String, categoryIndex: Int): String {
  * 布局照 SukiSU「发送日志」那个弹窗来的：顶部两个下拉（详细程度 / 类别筛选），
  * 中间三行带图标的动作（保存 / 分享 / 刷新），底部一条整宽的返回按钮，再下面是日志正文。
  *
- * 详细程度只写 llm.json 的 log_level（真正过滤在 Python 写日志时做），
+ * Python 侧同时写两份文件（local_bot.log 简洁 / local_bot.detail.log 详细）：
+ * 详细程度决定**显示与导出哪一档**（切换立刻重读对应文件，无需重启）；
  * 类别筛选在**客户端**做：读到的原始日志按类别 token 过滤后再显示。
  */
 @Composable
@@ -108,38 +109,53 @@ fun LogScreen(metrics: Metrics, onBack: () -> Unit) {
     var level by remember { mutableStateOf(ctx.logLevel) }
     var category by remember { mutableIntStateOf(0) }
 
-    LaunchedEffect(tick) {
-        text = withContext(Dispatchers.IO) { BotHost.logTail(400) }
+    LaunchedEffect(tick, level) {
+        text = withContext(Dispatchers.IO) { BotHost.logTail(400, level, ctx) }
     }
 
     val shown = remember(text, category) { filterLogs(text, category) }
     val levelIndex = LOG_LEVEL_VALUES.indexOf(level).coerceAtLeast(0)
 
-    // 导出：走系统文件选择器，不申请存储权限；导出的是**当前筛出来的**那份
+    // 导出：走系统文件选择器，不申请存储权限；按当前档位读对应文件，再套当前类别筛选
     val exportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("text/plain")
     ) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
+        val curLevel = level
+        val curLevelLabel = LOG_LEVEL_LABELS.getOrNull(LOG_LEVEL_VALUES.indexOf(curLevel)) ?: "简洁"
+        val curCat = category
+        val fallback = shown
         scope.launch {
             AppToast.show(try {
-                withContext(Dispatchers.IO) {
+                val exportedLen = withContext(Dispatchers.IO) {
+                    val raw = BotHost.readLogForExport(ctx, curLevel)
+                    val content = if (raw != null) filterLogs(raw, curCat) else fallback
                     ctx.contentResolver.openOutputStream(uri)?.use { os ->
-                        os.write(shown.toByteArray(Charsets.UTF_8))
+                        os.write(content.toByteArray(Charsets.UTF_8))
                     }
+                    content.length
                 }
-                "已导出：${shown.length} 字"
+                "已导出${curLevelLabel}日志：${exportedLen} 字"
             } catch (e: Exception) {
                 "导出没成：${e.message}，换个位置再存一次"
             })
         }
     }
 
-    fun saveLog() = exportLauncher.launch("andbna_log_${System.currentTimeMillis()}.txt")
+    fun saveLog() {
+        val prefix = if (level == "detail") "andbna_log_detail" else "andbna_log"
+        exportLauncher.launch("${prefix}_${System.currentTimeMillis()}.txt")
+    }
 
     fun shareLog() {
+        // 分享走 Binder EXTRA_TEXT，按当前档位 + 类别筛好的内容发送，超出安全上限取末尾防 TransactionTooLargeException
+        val body = shown.ifBlank { "日志还没内容" }.let { s ->
+            if (s.length > 80_000) s.takeLast(80_000) else s
+        }
         val it = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
-            putExtra(Intent.EXTRA_TEXT, shown.ifBlank { "日志还没内容" })
+            putExtra(Intent.EXTRA_SUBJECT, "AndbnA ${LOG_LEVEL_LABELS[levelIndex]}日志")
+            putExtra(Intent.EXTRA_TEXT, body)
         }
         val ok = runCatching { ctx.startActivity(Intent.createChooser(it, "分享日志")) }.isSuccess
         if (!ok) AppToast.show("没有可用的分享应用")
@@ -150,19 +166,18 @@ fun LogScreen(metrics: Metrics, onBack: () -> Unit) {
     }
 
     /**
-     * 切详细程度：prefs + llm.json 各一份（Python 每次写日志前重读文件），
-     * 切完立刻重读一次日志，界面不用等下一次进入。
+     * 切显示档位：简洁 → 读 local_bot.log；详细 → 读 local_bot.detail.log。
+     * 改完 state 由 LaunchedEffect(tick, level) 立刻重读文件，无需重启。
      */
     fun pickLevel(index: Int) {
         val v = LOG_LEVEL_VALUES.getOrNull(index) ?: LOG_LEVEL_VALUES[0]
         level = v
         ctx.logLevel = v
-        scope.launch {
-            withContext(Dispatchers.IO) { BotStore.writeLlmJson(ctx) }
-            AppToast.show(
-                if (v == "detail") "详细程度：详细，只对新日志生效" else "详细程度：简洁"
-            )
-            tick++
+        AppToast.show(
+            if (v == "detail") "已切到详细日志" else "已切到简洁日志"
+        )
+        scope.launch(Dispatchers.IO) {
+            runCatching { BotStore.writeLlmJson(ctx) }
         }
     }
 
@@ -176,7 +191,7 @@ fun LogScreen(metrics: Metrics, onBack: () -> Unit) {
         topBar = {
             SmallTopAppBar(
                 title = "日志",
-                subtitle = "最近 400 行 · " + LOG_CATEGORIES[category],
+                subtitle = "最近 400 行 · " + LOG_LEVEL_LABELS[levelIndex] + " · " + LOG_CATEGORIES[category],
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Text(
@@ -237,7 +252,7 @@ private fun LogBodyMiuix(
         PanelDropdown(
             insideMargin = prefInside,
             title = "详细程度",
-            summary = "简洁：白话结论与去重；详细：保留完整技术信息",
+            summary = "双轨同时记录；简洁看白话，详细看完整技术信息",
             startAction = { RowIcon(Icons.Rounded.Speed, iconTint) },
             items = LOG_LEVEL_LABELS,
             selectedIndex = levelIndex,

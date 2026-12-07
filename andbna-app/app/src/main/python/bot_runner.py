@@ -24,10 +24,11 @@ import traceback
 
 _lock = threading.Lock()
 _bots = {}          # appid -> 运行时信息
-_state = {"log": []}
+_state = {"log": [], "log_simple": [], "log_detail": []}
 _base_dir = ""
 LOG_LIMIT = 1200
 _log_path = ""
+_log_detail_path = ""
 
 
 def _stamp():
@@ -225,57 +226,199 @@ def _mention_name(mentions, oid):
     return ""
 
 
-def _person_label(botdir, oid="", message=None, nick="", appid="", gid="",
-                  mentions=None, roster=None):
-    """日志里的人显示：QQ 昵称 > 同机 bot 名 > known_chats 昵称 > 主人 > 某人(前4位)。
+_MEMBER_ROLES_MAX = 512
+_member_roles = collections.OrderedDict()       # (gid, oid_upper) -> "owner"|"admin"|"member"
+_bot_group_roles = collections.OrderedDict()    # (gid, appid) -> "owner"|"admin"|"member"
+_member_roles_lock = threading.Lock()
+_VALID_MEMBER_ROLES = ("owner", "admin", "member")
 
-    只复用已有消息字段与 mtime 缓存（known_bots / bot_ids / known_chats / owner），
-    绝不发网络请求、不建新缓存、不留 32 位 openid。
-    """
-    n = str(nick or "").strip()
-    if n:
-        return n
+
+def _role_of_obj(obj):
+    """从对象或字典里取 member_role / memberRole / role（只认 owner/admin/member，其余 ""）。"""
+    if obj is None:
+        return ""
+    for k in ("member_role", "memberRole", "role"):
+        v = obj.get(k) if isinstance(obj, dict) else getattr(obj, k, None)
+        if isinstance(v, str):
+            r = v.strip().lower()
+            if r in _VALID_MEMBER_ROLES:
+                return r
+    return ""
+
+
+def _mention_role(mentions, oid):
+    """从 mentions 里按 openid 找身份（owner/admin/member），找不到 → ""。"""
+    target = str(oid or "").strip().upper()
+    if not target or not mentions:
+        return ""
+    for e in mentions:
+        if _mention_id(e).upper() != target:
+            continue
+        r = _role_of_obj(e)
+        if r:
+            return r
+    return ""
+
+
+def _note_member_role(gid, oid, role):
+    """缓存群成员身份（纯内存 LRU，上限 _MEMBER_ROLES_MAX，绝不发请求）。"""
+    gid = str(gid or "").strip()
+    oid = str(oid or "").strip().upper()
+    r = str(role or "").strip().lower()
+    if not (gid and oid and r in _VALID_MEMBER_ROLES):
+        return
+    key = (gid, oid)
+    with _member_roles_lock:
+        _member_roles[key] = r
+        _member_roles.move_to_end(key)
+        while len(_member_roles) > _MEMBER_ROLES_MAX:
+            _member_roles.popitem(last=False)
+
+
+def _note_bot_group_role(gid, appid, role, botdir=""):
+    """缓存 bot 自己的群内身份（来自已有 bot_state 返回），顺带记到已知 openid 映射。"""
+    gid = str(gid or "").strip()
+    appid = str(appid or "").strip()
+    r = str(role or "").strip().lower()
+    if not (gid and appid and r in _VALID_MEMBER_ROLES):
+        return
+    key = (gid, appid)
+    with _member_roles_lock:
+        _bot_group_roles[key] = r
+        _bot_group_roles.move_to_end(key)
+        while len(_bot_group_roles) > _MEMBER_ROLES_MAX:
+            _bot_group_roles.popitem(last=False)
+    if botdir:
+        try:
+            table = _bot_ids(botdir)
+            if isinstance(table, dict):
+                for oid, aid in table.items():
+                    if str(aid) == appid and oid:
+                        _note_member_role(gid, oid, r)
+        except Exception:
+            pass
+
+
+def _member_role_prefix(role):
+    """群主 / 管理员才加身份前缀，普通成员或未知不加。"""
+    r = str(role or "").strip().lower()
+    if r == "owner":
+        return "群主"
+    if r == "admin":
+        return "管理员"
+    return ""
+
+
+def _apply_role_prefix(name, role):
+    """给名字加身份前缀（群主 xxx / 管理员 xxx），幂等，拿不到身份原样返回。"""
+    s = str(name or "").strip()
+    if not s:
+        return s
+    pref = _member_role_prefix(role)
+    if not pref:
+        return s
+    if s.startswith(pref + " "):
+        return s
+    return "%s %s" % (pref, s)
+
+
+def _lookup_member_role(botdir, oid="", message=None, gid="", mentions=None, appid=""):
+    """零网络查群内身份：当前消息 member_role > mentions > 成员缓存 > bot_state 缓存；拿不到 → ""。"""
     oid = str(oid or "").strip()
+    gid = str(gid or "").strip()
+    if not gid and message is not None:
+        gid = str(getattr(message, "group_openid", "") or "").strip()
     if message is not None:
         m_oid = _member_openid_of(message) or (_author_ids(message) or [""])[0]
         if not oid or (m_oid and oid.upper() == str(m_oid).upper()):
-            n = _gm_nickname(message)
-            if n:
-                return n
-        n = _mention_name(_mentions_of(message), oid)
-        if n:
-            return n
+            r = _gm_member_role(message)
+            if r in _VALID_MEMBER_ROLES:
+                if gid and (oid or m_oid):
+                    _note_member_role(gid, oid or m_oid, r)
+                return r
+        r = _mention_role(_mentions_of(message), oid)
+        if r:
+            if gid and oid:
+                _note_member_role(gid, oid, r)
+            return r
     if mentions:
-        n = _mention_name(mentions, oid)
-        if n:
-            return n
+        r = _mention_role(mentions, oid)
+        if r:
+            if gid and oid:
+                _note_member_role(gid, oid, r)
+            return r
+    if gid and oid:
+        with _member_roles_lock:
+            hit = _member_roles.get((gid, oid.upper()), "")
+        if hit:
+            return hit
+    if gid:
+        if appid:
+            with _member_roles_lock:
+                hit = _bot_group_roles.get((gid, str(appid).strip()), "")
+            if hit:
+                return hit
+        bdir = _botdir_ro(appid, botdir)
+        if bdir and oid:
+            table = _bot_ids(bdir)
+            target_app = table.get(oid) if isinstance(table, dict) else ""
+            if target_app:
+                with _member_roles_lock:
+                    hit = _bot_group_roles.get((gid, str(target_app).strip()), "")
+                if hit:
+                    return hit
+    return ""
+
+
+def _person_label(botdir, oid="", message=None, nick="", appid="", gid="",
+                  mentions=None, roster=None):
+    """日志里的人显示：[身份前缀] + (QQ 昵称 > 同机 bot 名 > known_chats 昵称 > 主人 > 某人(前4位))。
+
+    群主 / 管理员在名字前加「群主 」「管理员 」，普通成员或拿不到身份不加前缀。
+    只复用已有消息字段、bot_state / 成员列表缓存与 mtime 缓存，绝不发网络请求、不留 32 位 openid。
+    """
+    oid = str(oid or "").strip()
+    name = str(nick or "").strip()
+    if not name and message is not None:
+        m_oid = _member_openid_of(message) or (_author_ids(message) or [""])[0]
+        if not oid or (m_oid and oid.upper() == str(m_oid).upper()):
+            name = _gm_nickname(message)
+        if not name:
+            name = _mention_name(_mentions_of(message), oid)
+    if not name and mentions:
+        name = _mention_name(mentions, oid)
     bdir = _botdir_ro(appid, botdir)
-    if bdir and oid:
+    if not name and bdir and oid:
         table = _bot_ids(bdir)
         target_app = table.get(oid) if isinstance(table, dict) else ""
         if target_app:
             if roster is not None:
                 for r in roster:
                     if r.get("appid") == target_app and r.get("name"):
-                        return str(r["name"]).strip()
-            disp = _bot_display(target_app)
-            if disp and disp != target_app:
-                return disp
-        d = _load_json_cached(os.path.join(_bot_root(bdir), "known_chats.json"), {})
-        chats = d.get("chats") if isinstance(d, dict) else None
-        if isinstance(chats, list):
-            for c in chats:
-                if isinstance(c, dict) and str(c.get("openid") or "").strip() == oid:
-                    nm = str(c.get("name") or c.get("nick") or c.get("nickname") or "").strip()
-                    if nm:
-                        return nm
-        if _owner_openid(bdir) == oid or (gid and _group_owner(bdir, gid) == oid):
-            return "主人"
-        if oid in _known_bots(bdir):
-            return "其他bot(%s)" % oid[:4]
-    if oid:
-        return "某人(%s)" % oid[:4]
-    return "某人"
+                        name = str(r["name"]).strip()
+                        break
+            if not name:
+                disp = _bot_display(target_app)
+                if disp and disp != target_app:
+                    name = disp
+        if not name:
+            d = _load_json_cached(os.path.join(_bot_root(bdir), "known_chats.json"), {})
+            chats = d.get("chats") if isinstance(d, dict) else None
+            if isinstance(chats, list):
+                for c in chats:
+                    if isinstance(c, dict) and str(c.get("openid") or "").strip() == oid:
+                        nm = str(c.get("name") or c.get("nick") or c.get("nickname") or "").strip()
+                        if nm:
+                            name = nm
+                            break
+        if not name and (_owner_openid(bdir) == oid or (gid and _group_owner(bdir, gid) == oid)):
+            name = "主人"
+        if not name and oid in _known_bots(bdir):
+            name = "其他bot(%s)" % oid[:4]
+    if not name:
+        name = ("某人(%s)" % oid[:4]) if oid else "某人"
+    role = _lookup_member_role(botdir, oid, message=message, gid=gid, mentions=mentions, appid=appid)
+    return _apply_role_prefix(name, role)
 
 
 _log_name_cache = {}        # (base_dir, appid) -> (localbots.json 的 stamp, 显示名)
@@ -323,30 +466,104 @@ def _bot_display(appid):
     return name
 
 
-_LOG_FILE_MAX_BYTES = 2 * 1024 * 1024   # local_bot.log 单份上限 2MB（2 份共 ≤4MB）
-_LOG_FILE_BACKUPS = 1                   # 保留 1 份旧档 local_bot.log.1
+_LOG_FILE_MAX_BYTES = 2 * 1024 * 1024   # 单份日志上限 2MB（简洁/详细各自 2 份，各 ≤4MB）
+_LOG_FILE_BACKUPS = 1                   # 各自保留 1 份旧档（.1）
 _log_file_lock = threading.Lock()
 
 
+def _detail_log_path():
+    """详细档路径：优先 _log_detail_path；否则与 _log_path 同目录拼 local_bot.detail.log。"""
+    if _log_detail_path:
+        return _log_detail_path
+    if not _log_path:
+        return ""
+    if _log_path.endswith(".log"):
+        return _log_path[:-4] + ".detail.log"
+    return _log_path + ".detail.log"
+
+
+def _ensure_log_paths(base_dir, banner=False):
+    """初始化简洁 / 详细双轨日志路径；按需往两份文件各自写启动分隔线（互不影响）。"""
+    global _log_path, _base_dir
+    if base_dir and not _base_dir:
+        _base_dir = str(base_dir)
+    if _log_path or not base_dir:
+        return
+    _log_path = os.path.join(str(base_dir), "local_bot.log")
+    if banner:
+        line = "\n===== %s 启动 =====" % _stamp()
+        _log_append_file(_log_path, line)
+        _log_append_file(_detail_log_path(), line)
+
+
+def init_log(base_dir):
+    """供 Kotlin 侧加载模块时尽早初始化双轨日志目录（不打启动分隔线，防重复）。"""
+    global _base_dir
+    if base_dir:
+        _base_dir = str(base_dir)
+        _ensure_log_paths(base_dir, banner=False)
+
+
+_log_file_handles = collections.OrderedDict()  # path -> (file_obj, (dev, ino))
+_LOG_HANDLE_MAX = 4
+
+
+def _log_close_handle_locked(path):
+    rec = _log_file_handles.pop(path, None)
+    if rec is not None:
+        try:
+            rec[0].close()
+        except Exception:
+            pass
+
+
 def _log_append_file(path, line):
-    """写一行到日志文件，超 _LOG_FILE_MAX_BYTES 时滚动轮转（最多 2 份：当前 + .1）。"""
+    """写一行到日志文件，复用句柄避免每行重开，超 _LOG_FILE_MAX_BYTES 时滚动轮转（最多 2 份：当前 + .1）。"""
     if not path:
         return
     with _log_file_lock:
         try:
             try:
-                sz = os.path.getsize(path)
+                st = os.stat(path)
+                sz = st.st_size
+                ident = (st.st_dev, st.st_ino)
             except OSError:
                 sz = 0
+                ident = None
             if sz >= _LOG_FILE_MAX_BYTES:
+                _log_close_handle_locked(path)
                 if _LOG_FILE_BACKUPS >= 1:
                     os.replace(path, path + ".1")
                 else:
                     os.remove(path)
-            with open(path, "a", encoding="utf-8") as f:
-                f.write(line + "\n")
+                ident = None
+            rec = _log_file_handles.get(path)
+            f = None
+            if rec is not None:
+                if ident is not None and rec[1] == ident and not rec[0].closed:
+                    f = rec[0]
+                    _log_file_handles.move_to_end(path)
+                else:
+                    _log_close_handle_locked(path)
+            if f is None:
+                f = open(path, "a", encoding="utf-8")
+                try:
+                    fst = os.fstat(f.fileno())
+                    f_ident = (fst.st_dev, fst.st_ino)
+                except OSError:
+                    f_ident = None
+                _log_file_handles[path] = (f, f_ident)
+                _log_file_handles.move_to_end(path)
+                while len(_log_file_handles) > _LOG_HANDLE_MAX:
+                    _old_p, old_rec = _log_file_handles.popitem(last=False)
+                    try:
+                        old_rec[0].close()
+                    except Exception:
+                        pass
+            f.write(line + "\n")
+            f.flush()
         except Exception:
-            pass
+            _log_close_handle_locked(path)
 
 
 def _log_replace_recent_file(path, old_line, new_line):
@@ -354,6 +571,7 @@ def _log_replace_recent_file(path, old_line, new_line):
     if not path or not old_line or old_line == new_line:
         return
     with _log_file_lock:
+        _log_close_handle_locked(path)
         try:
             old_b = (old_line + "\n").encode("utf-8")
             new_b = (new_line + "\n").encode("utf-8")
@@ -376,88 +594,113 @@ def _log_replace_recent_file(path, old_line, new_line):
 
 
 def log(msg, appid="", cat="系统", lv="simple", detail=None):
-    """记一行日志：[时间] [bot] 类别 · 一句话（[bot] 是显示名，不是 appid）。
+    """记一行双轨日志：[时间] [bot] 类别 · 一句话（[bot] 是显示名，不是 appid）。
 
-    cat ∈ LOG_CATS（未知按「系统」）；lv="detail" 只在 log_level=detail 时输出，
-    但「错误」永远输出。
-    · detail 档：优先输出 detail 参数（保留完整技术信息），不截断、不做多 bot 合并；
-    · simple 档：输出白话 msg，剔除内部标识、单行 ≤100 字、5 秒内多只 bot 同事件合并为一行。
+    cat ∈ LOG_CATS（未知按「系统」）。
+    双轨同时落盘（写入失败互不影响，各自 2MB×2 轮转）：
+      · local_bot.detail.log（详细档）：每条都写；优先 detail 参数，缺省写 msg 原文，不截断、不合并；
+      · local_bot.log（简洁档）：lv!="detail" 或「错误」类才写；白话 msg、剔除内部标识、单行 ≤100 字、
+        5 秒内多只 bot 同事件合并为一行。
+    内存 _state["log"] 仍按 _log_level() 维持当前视角以兼容旧调用与测试；
+    _state["log_simple"] / _state["log_detail"] 各自保有双轨缓冲。
     """
     if cat not in LOG_CATS:
         cat = "系统"
     cur_lv = _log_level()
-    if lv == _LOG_DETAIL and cat != _LOG_ERR and cur_lv != _LOG_DETAIL:
-        return
-    is_detail = (cur_lv == _LOG_DETAIL)
+    is_detail_view = (cur_lv == _LOG_DETAIL)
+    want_simple = (lv != _LOG_DETAIL or cat == _LOG_ERR)
     stamp = _stamp()
     bot_disp = _bot_display(appid) if appid else ""
     tag = ("[%s] " % bot_disp) if bot_disp else ""
-    if is_detail:
-        body = str(detail if detail is not None else msg)
-        line = "[%s] %s%s · %s" % (stamp, tag, cat, body)
-        with _lock:
-            _state["log"].append(line)
-            if len(_state["log"]) > LOG_LIMIT:
-                del _state["log"][:400]
-        print(line)
-        sys.stdout.flush()
-        if _log_path:
-            _log_append_file(_log_path, line)
-        return
 
-    body = _log_clean_simple(msg)
-    prefix = "[%s] %s%s · " % (stamp, tag, cat)
-    line = _cut_natural(prefix, body, "", _LOG_SIMPLE_MAX)
-    now = time.time()
-    dkey = (cat, body)
+    # ── 轨 2：详细档（每条事件必写，没有 detail= 就写同一句）──
+    detail_body = str(detail if detail is not None else msg)
+    detail_line = "[%s] %s%s · %s" % (stamp, tag, cat, detail_body)
+
+    # ── 轨 1：简洁档（白话 + 100 字自然截断 + 5 秒多 bot 合并）──
+    simple_line = ""
     merged_pair = None
+    if want_simple:
+        body = _log_clean_simple(msg)
+        prefix = "[%s] %s%s · " % (stamp, tag, cat)
+        simple_line = _cut_natural(prefix, body, "", _LOG_SIMPLE_MAX)
+        now = time.time()
+        dkey = (cat, body)
     with _lock:
-        if bot_disp and cat in ("消息", "判定", "错误"):
-            rec = _log_dedup.get(dkey)
-            if rec is not None and (now - rec["ts"]) <= _LOG_DEDUP_WIN and bot_disp not in rec["bots"]:
-                # 确认旧行仍在内存日志尾部（测试清空 _state["log"] 后不会误合并）
-                buf = _state["log"]
-                hit_idx = -1
-                lo = max(0, len(buf) - 30)
-                for i in range(len(buf) - 1, lo - 1, -1):
-                    if buf[i] == rec["line"]:
-                        hit_idx = i
-                        break
-                if hit_idx >= 0:
-                    rec["bots"].add(bot_disp)
-                    rec["ts"] = now
-                    cnt = len(rec["bots"])
-                    suf = ("（%d 只 bot 都收到）" if cat == "消息" else "（共 %d 只 bot）") % cnt
-                    mprefix = "[%s] %s · " % (rec["stamp"], cat)
-                    old_line = rec["line"]
-                    new_line = _cut_natural(mprefix, body, suf, _LOG_SIMPLE_MAX)
-                    buf[hit_idx] = new_line
-                    rec["line"] = new_line
-                    _log_dedup.move_to_end(dkey)
-                    merged_pair = (old_line, new_line)
-        if merged_pair is None:
-            _state["log"].append(line)
+        _state["log_detail"].append(detail_line)
+        if len(_state["log_detail"]) > LOG_LIMIT:
+            del _state["log_detail"][:400]
+        if is_detail_view:
+            _state["log"].append(detail_line)
             if len(_state["log"]) > LOG_LIMIT:
                 del _state["log"][:400]
+        if want_simple:
             if bot_disp and cat in ("消息", "判定", "错误"):
-                _log_dedup[dkey] = {
-                    "ts": now,
-                    "bots": set([bot_disp]),
-                    "line": line,
-                    "stamp": stamp,
-                    "body": body,
-                }
-                _log_dedup.move_to_end(dkey)
-                while len(_log_dedup) > 64:
-                    _log_dedup.popitem(last=False)
-    if merged_pair is not None:
-        if _log_path:
+                rec = _log_dedup.get(dkey)
+                if rec is not None and (now - rec["ts"]) <= _LOG_DEDUP_WIN and bot_disp not in rec["bots"]:
+                    # 简洁视角下以 _state["log"] 尾部为准（测试清空 _state["log"] 后不会误合并）
+                    check_buf = _state["log_simple"] if is_detail_view else _state["log"]
+                    hit_idx = -1
+                    lo = max(0, len(check_buf) - 30)
+                    for i in range(len(check_buf) - 1, lo - 1, -1):
+                        if check_buf[i] == rec["line"]:
+                            hit_idx = i
+                            break
+                    if hit_idx >= 0:
+                        rec["bots"].add(bot_disp)
+                        rec["ts"] = now
+                        cnt = len(rec["bots"])
+                        suf = ("（%d 只 bot 都收到）" if cat == "消息" else "（共 %d 只 bot）") % cnt
+                        mprefix = "[%s] %s · " % (rec["stamp"], cat)
+                        old_line = rec["line"]
+                        new_line = _cut_natural(mprefix, body, suf, _LOG_SIMPLE_MAX)
+                        check_buf[hit_idx] = new_line
+                        if not is_detail_view:
+                            sbuf = _state["log_simple"]
+                            for j in range(len(sbuf) - 1, max(0, len(sbuf) - 30) - 1, -1):
+                                if sbuf[j] == old_line:
+                                    sbuf[j] = new_line
+                                    break
+                        rec["line"] = new_line
+                        _log_dedup.move_to_end(dkey)
+                        merged_pair = (old_line, new_line)
+            if merged_pair is None:
+                _state["log_simple"].append(simple_line)
+                if len(_state["log_simple"]) > LOG_LIMIT:
+                    del _state["log_simple"][:400]
+                if not is_detail_view:
+                    _state["log"].append(simple_line)
+                    if len(_state["log"]) > LOG_LIMIT:
+                        del _state["log"][:400]
+                if bot_disp and cat in ("消息", "判定", "错误"):
+                    _log_dedup[dkey] = {
+                        "ts": now,
+                        "bots": set([bot_disp]),
+                        "line": simple_line,
+                        "stamp": stamp,
+                        "body": body,
+                    }
+                    _log_dedup.move_to_end(dkey)
+                    while len(_log_dedup) > 64:
+                        _log_dedup.popitem(last=False)
+
+    # stdout 按当前视角打印一次（简洁合并更新不重刷）
+    if is_detail_view:
+        print(detail_line)
+        sys.stdout.flush()
+    elif want_simple and merged_pair is None:
+        print(simple_line)
+        sys.stdout.flush()
+
+    # 两份文件各自独立落盘与轮转，任一失败绝不影响另一份
+    dpath = _detail_log_path()
+    if dpath:
+        _log_append_file(dpath, detail_line)
+    if want_simple and _log_path:
+        if merged_pair is not None:
             _log_replace_recent_file(_log_path, merged_pair[0], merged_pair[1])
-        return
-    print(line)
-    sys.stdout.flush()
-    if _log_path:
-        _log_append_file(_log_path, line)
+        else:
+            _log_append_file(_log_path, simple_line)
 
 
 def _bot_dir(base, appid):
@@ -2271,9 +2514,8 @@ def verify_reasoning_effort(api, key, model, effort, base_dir=""):
     import urllib.error
     import urllib.request
 
-    global _log_path
-    if not _log_path and base_dir:
-        _log_path = os.path.join(str(base_dir), "local_bot.log")
+    if base_dir:
+        _ensure_log_paths(base_dir, banner=False)
 
     def _out(state, line, detail=""):
         log("思考强度验证：%s" % line, cat="系统")
@@ -8247,7 +8489,10 @@ def _sender_of(botdir, message, roster=None):
         if left > 0:
             _gate_state["who_log"] = left - 1
     if left > 0:
-        who_id = _person_label(botdir, oid, message=message, roster=roster) if oid else "(无)"
+        who_id = _person_label(
+            botdir, oid, message=message,
+            gid=str(getattr(message, "group_openid", "") or ""),
+            roster=roster) if oid else "(无)"
         log("发言人识别：%s → %s" % (
             who_id,
             ("bot(%s)" % out[0]) if out[3] else "真人"), "", cat="系统", lv="detail")
@@ -9777,8 +10022,8 @@ async def _post_group(api, appid, gid, mid, content="", markdown=None, at_names=
         bdir_post = _botdir_ro(appid)
         name_map = at_names or {}
         raw_shown = _QQBOT_AT_LOG_RE.sub(
-            lambda m: "@" + (name_map.get(m.group(1))
-                             or _person_label(bdir_post, m.group(1), gid=gid)),
+            lambda m: "@" + _person_label(
+                bdir_post, m.group(1), nick=name_map.get(m.group(1), ""), gid=gid),
             str(raw_shown))
     shown = _snip(raw_shown)
     log("发到%s：%s（%d 字）"
@@ -10084,6 +10329,16 @@ _GM_KICK_CODES = {
     "40103011": "踢出失败（40103011）：机器人管理端没开「移除群成员」，去 QQ 开放平台管理端打开",
     "40103012": "踢出失败（40103012）：群主没给机器人「移除群成员」权限，让群主在群设置里授权",
 }
+# 官方文档「群成员批量移除」的错误码原话（2026-12 核对）：
+#   40103011「操作失败, 机器人已经关闭操作权限」→ WEB 管理端给机器人开「移除群成员」开关
+#   40103012「操作失败, 群主已经关闭操作权限」→ 群主在群设置里授权
+# botpy 只把 body.message 抬进异常、丢 code，真机 20:49 那条日志的 msg 就是 40103011 的原话、
+# code 却是「无」→ 只会退化成泛泛一句。所以按原话反查码，两条路都要认。
+_GM_KICK_MSG_CODES = (
+    ("机器人已经关闭操作权限", "40103011"),
+    ("群主已经关闭操作权限", "40103012"),
+)
+_GM_KICK_TARGET_ADMIN = "不可操作：%s不能被机器人移除（平台只允许移除普通成员）"
 _GM_ZW = "\u200b\u200c\u200d\ufeff\u2060"     # 零宽字符：有人用它拆词绕关键词
 _GM_ADMIN_ROLES = ("owner", "admin", "administrator", "群主", "管理员")
 _GM_DEFAULT_STEP = {"n": 1, "mute_min": 10}
@@ -11183,6 +11438,8 @@ async def _gm_bot_state(api, appid, gid):
             appid, cat="系统", lv="detail")
         return False, {}
     role = str((data or {}).get("member_role") or "") if isinstance(data, dict) else ""
+    if role:
+        _note_bot_group_role(gid, appid, role, _botdir_ro(appid))
     text = _gm_role_text(role)
     recv = str((data or {}).get("recv_msg_setting") or "").strip().lower() if isinstance(data, dict) else ""
     recv_text = _gm_scope_text(recv)
@@ -11228,6 +11485,9 @@ async def _gm_member_lookup(api, appid, gid, nick):
                 continue
             uname = str(m.get("username") or "").strip()
             moid = str(m.get("member_openid") or "").strip()
+            mrole = _role_of_obj(m)
+            if moid and mrole:
+                _note_member_role(gid, moid, mrole)
             if uname == nick and moid:
                 if moid not in matches:
                     matches.append(moid)
@@ -11284,10 +11544,25 @@ def _gm_kick_body(member_oids):
     return {"member_openids": out}
 
 
-def _gm_kick_fail_text(info):
-    """踢出失败的人话提示：40103011 / 40103012 各指明谁去开、在哪开。"""
+def _gm_kick_code_of(info):
+    """失败信息里的官方错误码：先认字段，再按平台原话反查（botpy 只抬 message，code 常丢）。"""
     info = info or {}
     code = str(info.get("code") or "").strip()
+    if code:
+        return code
+    msg = str(info.get("msg") or "")
+    for word, c in _GM_KICK_MSG_CODES:
+        if word and word in msg:
+            return c
+    return ""
+
+
+def _gm_kick_fail_text(info):
+    """踢出失败的人话提示：目标身份 > 40103011 / 40103012 > 平台原话。"""
+    info = info or {}
+    if str(info.get("reason") or "") == "target_admin":
+        return _GM_KICK_TARGET_ADMIN % (_gm_role_text(info.get("target_role")) or "群主 / 管理员")
+    code = _gm_kick_code_of(info)
     if code in _GM_KICK_CODES:
         return _GM_KICK_CODES[code]
     if code:
@@ -11298,12 +11573,42 @@ def _gm_kick_fail_text(info):
     return "踢出失败（可能没有移除群成员权限）"
 
 
-async def _gm_kick_ex(api, appid, gid, member_oid, botdir="", target_name=""):
-    """移除群成员（官方 POST /v2/groups/{group_openid}/batch_remove_members）→ (成功?, info)。"""
+def _gm_kick_short_reason(info):
+    """踢出失败的一句话原因（塞进群警告文案，不能整段）：认不出来 → ""。"""
+    info = info or {}
+    if str(info.get("reason") or "") == "target_admin":
+        return "%s不能移除" % (_gm_role_text(info.get("target_role")) or "群主 / 管理员")
+    return {
+        "40103011": "管理端没开「移除群成员」",
+        "40103012": "群主没授权「移除群成员」",
+    }.get(_gm_kick_code_of(info), "")
+
+
+async def _gm_kick_ex(api, appid, gid, member_oid, botdir="", target_name="",
+                      target_role=""):
+    """移除群成员（官方 POST /v2/groups/{group_openid}/batch_remove_members）→ (成功?, info)。
+
+    target_role：目标在群里的身份（owner/admin/member，"" = 不知道）。群主 / 管理员平台
+    根本不允许移除，先判身份就不打这一次接口 —— 真机 20:49 那两次失败正是「请求合法、
+    平台按权限开关拒绝」，但群里看到的是「踢出失败 → 最长禁言」，用户以为代码坏了。
+    """
     body = _gm_kick_body(member_oid)
     if not (str(gid or "") and body["member_openids"]):
         log("群管理：踢出缺少 group_openid / member_openid → 跳过", appid, cat="错误")
         return False, {"code": "", "msg": "缺少 group_openid / member_openid", "http": ""}
+    role = str(target_role or "").strip().lower()
+    if role in ("owner", "admin"):
+        bdir0 = _botdir_ro(appid, botdir)
+        glabel0 = _group_label(bdir0, gid)
+        ulabel0 = target_name or _person_label(bdir0, body["member_openids"][0], gid=gid)
+        info = {"code": "", "msg": "目标是%s，平台不允许移除" % _gm_role_text(role),
+                "http": "", "reason": "target_admin", "target_role": role}
+        log("群管理：%s踢出「%s」不可操作（%s）→ 不发请求、不改禁言"
+            % (glabel0, ulabel0, _gm_role_text(role)),
+            appid, cat="判定",
+            detail="群管理：踢出跳过（%s｜对象=%s｜群内身份=%s）→ 平台不允许移除群主/管理员，未发请求"
+            % (glabel0, ulabel0, role))
+        return False, info
     ok, data, denied, info = await _gm_call(
         api, "POST", _GM_KICK_PATH, body=body, group_openid=str(gid))
     if ok:
@@ -11314,7 +11619,11 @@ async def _gm_kick_ex(api, appid, gid, member_oid, botdir="", target_name=""):
                 "msg": "remove_members_result=%s" % (res or str(data)[:80]),
                 "http": ""}
     info = dict(info or {})
-    code = str(info.get("code") or "").strip()
+    if not info.get("target_role") and role:
+        info["target_role"] = role
+    code = _gm_kick_code_of(info)          # 平台丢了 code 就按原话反查（40103011 / 40103012）
+    if code:
+        info["code"] = code
     hint = _GM_KICK_CODES.get(code, "")
     no_perm = denied or code in _GM_KICK_CODES
     bdir = _botdir_ro(appid, botdir)
@@ -11910,6 +12219,29 @@ def _msg_idx_find(botdir, idx):
         return str(_gm_msg_idx_table(botdir).get(idx) or "")
 
 
+def _self_visible(appid, botdir, message):
+    """这条 payload 里能不能看到本 bot 自己（mentions 或正文的 <@id>）→ True/False。
+
+    只服务「平台 @ 事件 + is_you 全是 false」这一种情况：官方文档写明群@事件的
+    mentions 不含@机器人自身、content 也去掉了@机器人的前缀，拿不到自己是**正常的**；
+    但全量消息事件里本该看得见 —— 看得见才是「平台明确说没叫我」，看不见就只能按
+    事件类型放行。
+    """
+    mentions = _mentions_of(message) or []
+    own = set(str(x).upper() for x in _own_mention_ids(appid, botdir, mentions))
+    own |= set(str(x).upper() for x in _candidates(appid, botdir))
+    own.discard("")
+    if not own:
+        return False
+    for e in mentions:
+        if str(_mention_id(e) or "").upper() in own:
+            return True
+    for m in _MENTION_RE.finditer(str(getattr(message, "content", "") or "")):
+        if str(m.group(1) or "").upper() in own:
+            return True
+    return False
+
+
 def _gm_called_me(appid, botdir, message, gid, text, trusted_at=False):
     """这条消息是不是在叫本 bot（@ 本 bot，或正文点了本 bot 的名字）→ (是?, 原因)。
 
@@ -11930,6 +12262,13 @@ def _gm_called_me(appid, botdir, message, gid, text, trusted_at=False):
         return True, ("平台 @ 事件 + " + why) if trusted_at else why
     if trusted_at and state == "unknown":
         return True, "平台 @ 事件（payload 判不出，按事件类型放行：%s）" % why
+    if trusted_at and state == "no" and not _self_visible(appid, botdir, message):
+        # 官方文档（群@机器人消息）：mentions 是「不含@机器人自身」的列表，content 也已去掉
+        # @机器人的前缀 —— 被打断的范围受限群里，payload 里**根本不会有**自己，is_you=false
+        # 只是说「这个 mention 不是我」。这不能当「不是叫我」，否则 #禁言 全部静默失败
+        # （真机：只 @ 目标 + #禁言 10 一点反应都没有）。
+        return True, ("平台 @ 事件 + mentions/正文都不含本 bot 的 openid"
+                      "（官方：群@事件 mentions 不含@机器人自身）→ 按事件类型放行")
     name = str(_my_name(appid) or "").strip()
     if name and name in str(text or ""):
         return True, "正文点名（%s）" % name
@@ -12008,14 +12347,39 @@ def _gm_other_at(appid, botdir, message, text):
 
 
 def _gm_target_oid(message, appid, botdir):
-    """#禁言 / #解禁 的对象：先看 @ 了谁（最可靠），再看引用消息里的作者。"""
+    """#禁言 / #解禁 的对象：@ 的第一个人 > 正文 <@id> 的第一个 > 引用消息的作者。
+
+    官方文档（群@机器人消息）：mentions 是「消息中@的用户列表（**不含@机器人自身**）」，
+    content 也已去掉@机器人的前缀 —— 消息范围受限（仅 @ 机器人 / @ 最近 10 条）时
+    推来的就是这种事件，所以「@ 了谁」必须认**第一个人**，不能因为认不出哪个是自己、
+    或者认不出别人的 id 就整条放弃（2.4.0 前就是这样静默失败的）。
+    本 bot 自己（is_you=true / own_ids）和别的 bot 都要跳过：禁言一只 bot 没有意义。
+    """
     mentions = _mentions_of(message) or []
-    mine = _own_mention_ids(appid, botdir, mentions)
+    mine = set(str(x).upper() for x in _own_mention_ids(appid, botdir, mentions))
+    bots = set(str(x).upper() for x in _known_bots(botdir))
+    try:
+        bots |= set(str(x).upper() for x in (_bot_ids(botdir) or {}).keys())
+    except Exception:
+        bots = bots
+
+    def _usable(oid, is_bot=False):
+        t = str(oid or "").strip()
+        if not t or is_bot or t.upper() in mine or t.upper() in bots:
+            return ""
+        return t
+
     for e in mentions:
-        oid = _mention_id(e)
-        if oid and oid.upper() not in set(str(x).upper() for x in mine) and \
-                _mention_flag(e, "is_you", "isYou") is not True:
-            return oid
+        if _mention_flag(e, "is_you", "isYou") is True:
+            continue
+        hit = _usable(_mention_id(e), _mention_flag(e, "bot", "is_bot", "isBot") is True)
+        if hit:
+            return hit
+    # mentions 判不出来（范围受限 / 平台漏推）→ 正文里的 <@!openid>
+    for m in _MENTION_RE.finditer(str(getattr(message, "content", "") or "")):
+        hit = _usable(m.group(1))
+        if hit:
+            return hit
     raw = getattr(message, "raw", None)
     if isinstance(raw, dict):
         for holder in (raw, raw.get("d"), raw.get("message")):
@@ -12539,13 +12903,24 @@ async def _gm_punish(appid, botdir, message, gid, conf, v, key, nick, shared, mi
         recall_ok, _recall_info = await _gm_recall(api, appid, gid, mid, botdir)
     action = ""
     if kick_at > 0 and n >= kick_at and oid:
-        kicked, _kinfo = await _gm_kick_ex(api, appid, gid, oid, botdir=botdir, target_name=who_u)
+        tgt_role = _lookup_member_role(botdir, oid, message=message, gid=gid,
+                                       mentions=_mentions_of(message), appid=appid)
+        kicked, kinfo = await _gm_kick_ex(api, appid, gid, oid, botdir=botdir,
+                                          target_name=who_u, target_role=tgt_role)
         if kicked:
             action = "踢出"
+        elif str((kinfo or {}).get("reason") or "") == "target_admin":
+            # 群主 / 管理员平台不允许移除：说明白，不拿禁言冒充处理过
+            action = "不可操作（%s，平台不允许移除）" % (
+                _gm_role_text((kinfo or {}).get("target_role")) or "群主 / 管理员")
         else:
             minutes = max(minutes, _gm_longest_minutes(conf.get("steps")))
             muted = await _gm_mute(api, appid, gid, oid, minutes, botdir=botdir, target_name=who_u)
-            action = "踢出失败 → 最长禁言 %d 分钟%s" % (minutes, "" if muted else "（禁言也失败）")
+            tail = "" if muted else "（禁言也失败）"
+            short = _gm_kick_short_reason(kinfo)
+            if short:
+                tail += "（原因：%s）" % short
+            action = "踢出失败 → 最长禁言 %d 分钟%s" % (minutes, tail)
     elif oid:
         muted = await _gm_mute(api, appid, gid, oid, minutes, botdir=botdir, target_name=who_u)
         action = "禁言 %d 分钟%s" % (minutes, "" if muted else "（失败）")
@@ -12649,8 +13024,23 @@ async def _handle_group(appid, botdir, message, tag):
     roster = _enabled_roster(_base_dir)
     my_name = _my_name(appid)
     from_name, _from_appid, author_oid, from_bot = _sender_of(botdir, message, roster)
-    who_log = from_name if from_bot else _person_label(
-        botdir, author_oid, message=message, gid=gid, roster=roster)
+    if gid:
+        _arole = _gm_member_role(message)
+        if author_oid and _arole:
+            _note_member_role(gid, author_oid, _arole)
+        for _me in _mentions_of(message):
+            _moid = _mention_id(_me)
+            _mrole = _role_of_obj(_me)
+            if _moid and _mrole:
+                _note_member_role(gid, _moid, _mrole)
+    who_log = (
+        _apply_role_prefix(
+            from_name,
+            _lookup_member_role(botdir, author_oid, message=message, gid=gid, appid=_from_appid),
+        )
+        if from_bot else _person_label(
+            botdir, author_oid, message=message, gid=gid, roster=roster)
+    )
     brief = "%s｜%s：%s" % (
         glabel, who_log, _msg_summary(text, _my_id_set(appid, botdir)))
     body = _strip_mentions(text)
@@ -13587,13 +13977,7 @@ def start_one(appid, secret, base_dir):
         _heal_own_author(botdir, appid)
     except Exception as e:
         log("own_author.json 自愈出错（忽略）：%r" % e, appid, cat="错误")
-    if not _log_path:
-        _log_path = os.path.join(base_dir, "local_bot.log")
-        try:
-            with open(_log_path, "a", encoding="utf-8") as f:
-                f.write("\n===== %s 启动 =====\n" % _stamp())
-        except Exception:
-            pass
+    _ensure_log_paths(base_dir, banner=True)
     # 消息存档：开库（顺带探测设备 SQLite 有没有 FTS5）、滚动清理一次、起 flush 线程。
     # 放在 _log_path 之后：探测结果要进日志文件（「日志」页和验收都要看得见）。
     try:
@@ -13708,8 +14092,7 @@ def start_all(bots_json, base_dir):
         bots_json = []
     # 总模型的名单兜底：localbots.json 读不到时用这份（字段与 localbots.json 同名）
     _state["bots_json"] = [b for b in bots_json if isinstance(b, dict)]
-    if not _log_path:
-        _log_path = os.path.join(base_dir, "local_bot.log")
+    _ensure_log_paths(base_dir, banner=True)
     results = []
     for b in bots_json or []:
         appid = str(b.get("appid") or "").strip()
@@ -13792,9 +14175,39 @@ def is_running(appid=""):
         return any(i.get("alive") for i in _bots.values())
 
 
-def log_text(n=120):
+def _tail_file_lines(path, n):
+    """读日志文件最后 n 行（避免整文件读爆内存，失败返回 None）。"""
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        n = max(1, int(n))
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            sz = f.tell()
+            take = min(sz, max(65536, n * 640))
+            f.seek(sz - take)
+            data = f.read(take)
+        lines = data.decode("utf-8", "replace").splitlines()
+        if take < sz and lines:
+            lines = lines[1:]
+        return "\n".join(lines[-n:])
+    except Exception:
+        return None
+
+
+def log_text(n=120, level="simple"):
+    """读最近 n 行日志：simple → local_bot.log；detail → local_bot.detail.log。"""
+    n = max(1, int(n))
+    want_detail = (str(level or "").strip().lower() == _LOG_DETAIL)
+    path = _detail_log_path() if want_detail else _log_path
+    from_file = _tail_file_lines(path, n)
+    if from_file is not None:
+        return from_file
     with _lock:
-        return "\n".join(_state["log"][-int(n):])
+        buf = _state["log_detail"] if want_detail else _state["log_simple"]
+        if not buf and _state["log"]:
+            buf = _state["log"]
+        return "\n".join(buf[-n:])
 
 
 def probe():
