@@ -10420,9 +10420,13 @@ _GM_PUNISH_ATTR_RE = re.compile(
     re.I,
 )
 _GM_BOT_PUNISH_HINT_HEAD = (
-    "【主动处置能力】本群允许你在确信某位普通群成员正在发广告、外挂、刷屏或严重违规时，"
-    "在回复末尾附带一条指令标记主动处置（平时正常聊天绝不要用，群主和管理员一律不能动）：\n"
-    '- 禁言：<punish action="mute" minutes=10 target="<昵称或@里的人>"/>（minutes 范围 1~43200 分钟，最长 30 天）\n'
+    "【主动处置能力】处置谁、要不要处置，你自己按场景判断，不需要命中什么关键词：\n"
+    "- 有人发广告、外挂、刷屏、刷屏式复读或严重违规 → 可以直接处置；\n"
+    "- 有人明确要你处置他自己（「禁言我 10 分钟」「把我踢了」）→ 照做；\n"
+    "- 群主要你处置某人 → 照做。\n"
+    "想处置就在回复末尾写一条标记（发出去前会自动剥离，群里看不到）：\n"
+    '- 禁言：<punish action="mute" minutes=10 target="<昵称或@里的人>"/>（1~43200 分钟，最长 30 天）\n'
+    "硬边界：群主和管理员一律不能动；目标必须是你确实知道是谁的成员，不确定就别写标记。\n"
 )
 _GM_BOT_PUNISH_HINT_KICK = '- 踢出：<punish action="kick" target="<昵称或@里的人>"/>\n'
 _GM_BOT_PUNISH_HINT_TAIL = "标记发出去前会自动剥离，不会露到群里；正文照常写你想对群里说的话。"
@@ -12641,6 +12645,70 @@ def _gm_target_oid(message, appid, botdir):
     return ""
 
 
+# ── 自请求禁言：群成员自己要求「禁言我 N 分钟」→ 直接对他执行（不依赖模型吐标记）──
+_GM_SELF_MUTE_ASK_RE = re.compile(r"(?:给我|把我|对我|让我|帮我)\s*(?:禁言|静音|封禁|闭嘴)\s*(?:一下)?\s*(?:(\d{1,6})\s*(?:个)?\s*(?:分钟|分|min))?")
+_GM_SELF_MUTE_BARE_RE = re.compile(r"(?:禁言|静音|封禁|闭嘴)\s*我\s*(\d{1,6})\s*(?:个)?\s*(?:分钟|分|min)")
+_GM_SELF_MUTE_NAY_RE = re.compile(r"(别|不要|不用|不必|禁止|甭)\s*(?:再)?\s*(?:禁言|静音|封禁)")
+_GM_SELF_NOTE = {}      # gid -> (fact, ts)：给本轮回复注入一句事实，10 秒内没发出去就过期
+
+
+def _gm_self_mute_minutes(text):
+    """「禁言我 / 给我禁言 10 分钟」→ 分钟数；不是自请求 → 0。"""
+    s = _strip_mentions(str(text or "")).strip()
+    if not s or _GM_SELF_MUTE_NAY_RE.search(s):
+        return 0
+    m = _GM_SELF_MUTE_BARE_RE.search(s)
+    if m:
+        return max(1, min(int(m.group(1)), _GM_MUTE_MAX_MIN))
+    m = _GM_SELF_MUTE_ASK_RE.search(s)
+    if m:
+        if m.group(1):
+            return max(1, min(int(m.group(1)), _GM_MUTE_MAX_MIN))
+        # 没写时长：问句（「给我禁言干嘛？」）不算请求，其余默认 10 分钟
+        if re.search(r"[吗么嘛？?]\s*$", s):
+            return 0
+        return 10
+    return 0
+
+
+async def _gm_self_mute_request(appid, botdir, message, gid, text, trusted_at=False):
+    """群成员明确要求禁言他自己 → 对他执行，并把结果作为事实注入本轮回复。"""
+    minutes = _gm_self_mute_minutes(text)
+    if not minutes:
+        return False
+    if _attr(getattr(message, "author", None), "bot", "is_bot", "isBot") is True:
+        return False
+    caller, why = _gm_called_me(appid, botdir, message, gid, text, trusted_at)
+    if not caller:
+        return False
+    oid = _member_openid_of(message)
+    if not oid:
+        return False
+    glabel = _group_label(botdir, gid)
+    who = _person_label(botdir, oid, message=message, gid=gid)
+    api = getattr(message, "_api", None)
+    ok, info = await _gm_mute_ex(api, appid, gid, oid, minutes,
+                                 botdir=botdir, target_name=who)
+    log("群管理：%s按「%s」自己的要求禁言 %d 分钟%s"
+        % (glabel, who, minutes, "成功" if ok else "失败"),
+        appid, cat="判定",
+        detail="群管理：自请求禁言（%s｜对象=%s｜oid=%s｜minutes=%d）→ ok=%s｜ret=%s"
+        % (glabel, who, _oid8(oid), minutes, ok, info))
+    _GM_SELF_NOTE[str(gid)] = (
+        "【群管理事实】「%s」刚刚自己要求你禁言他 %d 分钟，%s。别再说做不到。"
+        % (who, minutes, "你已执行" if ok else "你尝试执行但失败了"), time.time())
+    return True
+
+
+def _gm_self_note_take(gid):
+    """取走本群那条一次性事实（10 秒内有效，避免串到下一轮）。"""
+    rec = _GM_SELF_NOTE.pop(str(gid or ""), None)
+    if not rec:
+        return ""
+    fact, ts = rec
+    return fact if (time.time() - float(ts)) <= 10.0 else ""
+
+
 async def group_admin_cmd(appid, botdir, message, gid, text, mid="", trusted_at=False, tag=""):
     """#撤回 / #禁言 / #解禁 → True = 这条已经处理完（调用方直接 return）。
 
@@ -13234,6 +13302,12 @@ async def _group_admin_tick(appid, botdir, message, gid, text, mid="", trusted_a
         return True
     if await group_admin_cmd(appid, botdir, message, gid, text, mid, trusted_at, tag):
         return True
+    try:
+        # 自请求禁言（「禁言我 10 分钟」）：只动请求者本人，成功与否都当事实注入本轮回复，
+        # 回复照常走 —— 不抢话、不吞掉这条消息。
+        await _gm_self_mute_request(appid, botdir, message, gid, text, trusted_at)
+    except Exception as _e:
+        log("群管理：自请求禁言处理异常 %r" % _e, appid, cat="错误")
     if not conf.get("enabled"):
         return False
     mode = str(conf.get("mode") or "keyword+model")
@@ -14233,6 +14307,10 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
             kick_on = bool(group_admin_conf(botdir, gid_key).get("bot_kick_enabled"))
             msgs[0]["content"] = (msgs[0]["content"] + chr(10) + chr(10)
                                   + _gm_bot_punish_hint(kick_on))
+        if gid_key:
+            _self_note = _gm_self_note_take(gid_key)
+            if _self_note:
+                msgs[0]["content"] = msgs[0]["content"] + chr(10) + chr(10) + _self_note
         # 表情候选：只给「正常回复」注入（#搜 / #读 / 回时间 / 命令在 _reply 之前就分流了），
         # 频道的会话键是 c 开头、平台也没给频道侧的上传口子 → 只对群 g 和私聊 p 注入。
         hint, cands = _sticker_hint(botdir) if str(key or "")[:1] in ("g", "p") else ("", [])

@@ -2425,6 +2425,68 @@ def case_kick_raw():
         br._GM_RAW_BUF.clear()
 
 
+# ── SM 自请求禁言（「禁言我 10 分钟」）────────────────
+
+def case_self_mute():
+    """群成员明确要求禁言他自己 → 直接执行；否定句/问句/没有「我」一律不动。"""
+    try:
+        d = botdir(BOT_A)
+        write_owner(d)
+        write_admin(d, GID_A)
+        write_names(d, GID_A)
+        br._member_roles.clear()
+        # 解析：该认的认，不该认的不认
+        cases = [
+            ("@我 给我禁言10分钟", 10),
+            ("禁言我 5 分钟", 5),
+            ("把我静音半小时", 10),      # 不认识「半小时」→ 没数字→默认 10
+            ("让我闭嘴 30 分钟", 30),
+            ("禁言我 999999 分钟", 43200),  # 钳到 30 天
+            ("别禁言我", 0),
+            ("给我禁言干嘛？", 0),
+            ("禁言别人 10 分钟", 0),
+        ]
+        got = [(t, br._gm_self_mute_minutes(t)) for t, _ in cases]
+        check("SM1 自请求禁言解析：认「禁言我N分钟」、否定句与问句与「禁言别人」一律不认",
+              all(br._gm_self_mute_minutes(t) == exp for t, exp in cases),
+              "%s" % (got,))
+
+        # 执行：真发禁言请求，且返回 True
+        reset()
+        write_owner(d)
+        write_admin(d, GID_A)
+        write_names(d, GID_A)
+        msg = FakeMsg("sm1", "@我 给我禁言10分钟", FakeAuthor(HUMAN, "苏"), GID_A,
+                      mentions=[{"id": SELF_OID, "member_openid": SELF_OID, "is_you": True}])
+        done = asyncio.run(br._gm_self_mute_request(BOT_A, d, msg, GID_A, msg.content))
+        posts = [(a, b) for (m, p, a, b) in API.http.calls
+                 if m == "POST" and p.endswith("restrict_chat_setting")]
+        body = posts[-1][1] if posts else {}
+        exp = expire_ts(body)
+        mins = ((exp - time.time()) // 60) if exp is not None else -1
+        note = br._gm_self_note_take(GID_A)
+        check("SM2 自请求禁言执行：对本人发 10 分钟禁言 + 给本轮回复留一条事实",
+              done is True and bool(posts)
+              and body["members"][0]["member_openid"] == HUMAN
+              and body["members"][0]["op"] == "add" and 9 <= mins <= 10
+              and "10 分钟" in note and "已执行" in note,
+              "done=%s mins=%s body=%s note=%r" % (done, mins, body, note))
+        check("SM3 事实是一次性的：取过一次就没有了", br._gm_self_note_take(GID_A) == "", "")
+
+        # 否定句不执行
+        reset()
+        write_owner(d)
+        write_admin(d, GID_A)
+        msg2 = FakeMsg("sm2", "@我 别禁言我", FakeAuthor(HUMAN, "苏"), GID_A,
+                       mentions=[{"id": SELF_OID, "member_openid": SELF_OID, "is_you": True}])
+        done2 = asyncio.run(br._gm_self_mute_request(BOT_A, d, msg2, GID_A, msg2.content))
+        posts2 = [c for c in API.http.calls if "restrict_chat_setting" in c[1]]
+        check("SM4 否定句不执行：不发禁言请求、不返回 True",
+              done2 is False and not posts2, "done=%s posts=%d" % (done2, len(posts2)))
+    finally:
+        br._GM_SELF_NOTE.clear()
+
+
 # ── P #权限 自检命令 ────────────────────────────────
 
 def case_perm_cmd():
@@ -2745,6 +2807,8 @@ def main():
     case_cmd()
     reset()
     case_perm_cmd()
+    reset()
+    case_self_mute()
     reset()
     case_welcome()
     reset()
