@@ -353,12 +353,20 @@ def _lookup_member_role(botdir, oid="", message=None, gid="", mentions=None, app
         if hit:
             return hit
     if gid:
-        if appid:
-            with _member_roles_lock:
-                hit = _bot_group_roles.get((gid, str(appid).strip()), "")
-            if hit:
-                return hit
         bdir = _botdir_ro(appid, botdir)
+        # 这条回退只回答「本 bot 自己在这个群是什么身份」，绝不能套到别的成员头上
+        # （否则 bot_state 缓存过一次 admin，之后任何目标都被判成管理员 → 主动处置全被拦掉）
+        if appid and oid and bdir:
+            table0 = _bot_ids(bdir)
+            is_self = (str(table0.get(oid) or "").strip() == str(appid).strip()
+                       if isinstance(table0, dict) else False)
+            if not is_self:
+                is_self = str(oid).upper() in set(str(c).upper() for c in _candidates(appid, bdir))
+            if is_self:
+                with _member_roles_lock:
+                    hit = _bot_group_roles.get((gid, str(appid).strip()), "")
+                if hit:
+                    return hit
         if bdir and oid:
             table = _bot_ids(bdir)
             target_app = table.get(oid) if isinstance(table, dict) else ""
@@ -10426,6 +10434,7 @@ _GM_BOT_PUNISH_HINT_HEAD = (
     "- 群主要你处置某人 → 照做。\n"
     "想处置就在回复末尾写一条标记（发出去前会自动剥离，群里看不到）：\n"
     '- 禁言：<punish action="mute" minutes=10 target="<昵称或@里的人>"/>（1~43200 分钟，最长 30 天）\n'
+    '- 解禁：<punish action="unmute" target="<昵称或@里的人>"/>（有人被冤枉、或本人/群主要求解禁时用）\n'
     "硬边界：群主和管理员一律不能动；目标必须是你确实知道是谁的成员，不确定就别写标记。\n"
 )
 _GM_BOT_PUNISH_HINT_KICK = '- 踢出：<punish action="kick" target="<昵称或@里的人>"/>\n'
@@ -12650,6 +12659,7 @@ _GM_SELF_MUTE_ASK_RE = re.compile(r"(?:给我|把我|对我|让我|帮我)\s*(?:
 _GM_SELF_MUTE_BARE_RE = re.compile(r"(?:禁言|静音|封禁|闭嘴)\s*我\s*(\d{1,6})\s*(?:个)?\s*(?:分钟|分|min)")
 _GM_SELF_MUTE_NAY_RE = re.compile(r"(别|不要|不用|不必|禁止|甭)\s*(?:再)?\s*(?:禁言|静音|封禁)")
 _GM_SELF_NOTE = {}      # gid -> (fact, ts)：给本轮回复注入一句事实，10 秒内没发出去就过期
+_GM_SELF_DONE = {}      # (gid, oid) -> (ts, mid)：同一轮消息里兜底规则已执行过，模型的同名标记不再重复执行
 
 
 def _gm_self_mute_minutes(text):
@@ -12695,8 +12705,13 @@ async def _gm_self_mute_request(appid, botdir, message, gid, text, trusted_at=Fa
         detail="群管理：自请求禁言（%s｜对象=%s｜oid=%s｜minutes=%d）→ ok=%s｜ret=%s"
         % (glabel, who, _oid8(oid), minutes, ok, info))
     _GM_SELF_NOTE[str(gid)] = (
-        "【群管理事实】「%s」刚刚自己要求你禁言他 %d 分钟，%s。别再说做不到。"
+        "【群管理事实】「%s」刚刚自己要求你禁言他 %d 分钟，%s。别再说做不到，也别再补一条同样的指令标记。"
         % (who, minutes, "你已执行" if ok else "你尝试执行但失败了"), time.time())
+    if ok:
+        _GM_SELF_DONE[(str(gid), str(oid).upper())] = (
+            time.time(), str((_unique_msg_id(message) or ("", ""))[1] or ""))
+        while len(_GM_SELF_DONE) > 256:
+            _GM_SELF_DONE.pop(next(iter(_GM_SELF_DONE)))
     return True
 
 
@@ -13541,7 +13556,8 @@ async def _gm_exec_bot_punish(appid, botdir, message, gid, cmd, mid="", reply_te
       2) 目标按优先级解析（正文 @ openid → mentions → 最近发送者昵称唯一匹配），解析不到不执行只记日志；
       3) 目标必须是普通成员（群主 / 管理员一律不动，只记日志）；
       4) 禁言时长 ≤ 43200 分钟（超过 30 天钳制）；
-      5) 踢人失败（含 40103011 未加白名单）按现有 _gm_kick_fail_text 提示用户。
+      5) 踢人失败（含 40103011 未加白名单）按现有 _gm_kick_fail_text 提示用户；
+      6) 解禁（unmute）不需要时长，也不受踢人开关限制。
     """
     gid = str(gid or "").strip()
     conf = group_admin_conf(botdir, gid)
@@ -13551,7 +13567,7 @@ async def _gm_exec_bot_punish(appid, botdir, message, gid, cmd, mid="", reply_te
     action = str(cmd.get("action") or "").strip().lower()
     raw_target = str(cmd.get("target") or "").strip()
     raw_min = cmd.get("minutes")
-    if action not in ("mute", "kick"):
+    if action not in ("mute", "kick", "unmute"):
         log("群管理：%s自主处置动作无效（%s），未执行" % (glabel, action or "空"),
             appid, cat="判定",
             detail="群管理：bot 自主处置跳过（%s｜action=%r｜target=%r｜minutes=%r）→ 动作不支持"
@@ -13562,7 +13578,7 @@ async def _gm_exec_bot_punish(appid, botdir, message, gid, cmd, mid="", reply_te
             detail="群管理：bot 自主处置跳过（%s｜action=kick｜bot_kick_enabled=False｜cmd=%s）"
             % (glabel, cmd))
         return False, {"reason": "kick_disabled"}
-    verb = "禁言" if action == "mute" else "踢出"
+    verb = {"mute": "禁言", "kick": "踢出", "unmute": "解禁"}.get(action, action)
     oid, nick, src, resolve_why = _gm_resolve_punish_target(
         appid, botdir, gid, message, raw_target, reply_text=reply_text)
     if not oid:
@@ -13593,7 +13609,27 @@ async def _gm_exec_bot_punish(appid, botdir, message, gid, cmd, mid="", reply_te
     api = getattr(message, "_api", None) if message is not None else None
     mid = str(mid or (_unique_msg_id(message)[1] if message is not None else "") or "")
 
+    if action == "unmute":
+        ok, info = await _gm_mute_ex(api, appid, gid, oid, 0,
+                                     botdir=botdir, target_name=target_name)
+        log("群管理：%s自主解禁「%s」%s" % (glabel, target_name, "成功" if ok else "失败"),
+            appid, cat="判定",
+            detail="群管理：bot 自主处置（%s｜action=unmute｜target=%r→%s(%s)｜oid=%s｜role=%s）→ ok=%s｜ret=%s"
+            % (glabel, raw_target, target_name, src, _oid8(oid), tgt_role or "未知", ok, info))
+        return ok, info
+
     if action == "mute":
+        prev = _GM_SELF_DONE.get((str(gid), str(oid).upper()))
+        prev_ts = float(prev[0]) if prev else 0.0
+        prev_mid = str(prev[1] or "") if prev else ""
+        if prev and prev_mid and prev_mid == str(mid or "") and (time.time() - prev_ts) <= 120.0:
+            # 兜底规则刚按本人的要求禁言过：模型又补一条同样的标记，不重复打接口
+            log("群管理：%s「%s」刚刚按自己的要求被禁言过，忽略重复标记"
+                % (glabel, target_name), appid, cat="判定",
+                detail="群管理：bot 自主处置跳过（%s｜action=mute｜target=%r→%s(%s)｜oid=%s）"
+                "→ 120 秒内已按自请求执行过，忽略重复标记"
+                % (glabel, raw_target, target_name, src, _oid8(oid)))
+            return False, {"reason": "duplicate"}
         if raw_min is None or str(raw_min).strip() == "":
             minutes = 10
         else:

@@ -2483,8 +2483,72 @@ def case_self_mute():
         posts2 = [c for c in API.http.calls if "restrict_chat_setting" in c[1]]
         check("SM4 否定句不执行：不发禁言请求、不返回 True",
               done2 is False and not posts2, "done=%s posts=%d" % (done2, len(posts2)))
+
+        # SM5 同一轮去重：兜底规则已禁言，模型再补一条同样的标记不再打接口
+        reset()
+        write_owner(d)
+        write_admin(d, GID_A)
+        write_names(d, GID_A)
+        br._member_roles.clear()
+        msg5 = FakeMsg("sm5", "@我 给我禁言10分钟", FakeAuthor(HUMAN, "苏"), GID_A, role="member",
+                       mentions=[{"id": SELF_OID, "member_openid": SELF_OID, "is_you": True}])
+        asyncio.run(br._gm_self_mute_request(BOT_A, d, msg5, GID_A, msg5.content))
+        first = [c for c in API.http.calls if "restrict_chat_setting" in c[1]]
+        dup_ok, dup_info = asyncio.run(br._gm_exec_bot_punish(
+            BOT_A, d, msg5, GID_A, {"action": "mute", "minutes": "10", "target": "苏"}, mid="sm5"))
+        print("   SM5 debug: dup=(%s,%s) first=%d" % (dup_ok, dup_info, len(first)))
+        allr = [c for c in API.http.calls if "restrict_chat_setting" in c[1]]
+        check("SM5 同一轮去重：兜底规则禁言后，模型同名标记不再打第二次接口",
+              len(first) == 1 and len(allr) == 1
+              and dup_ok is False and dup_info.get("reason") == "duplicate"
+              and any("忽略重复标记" in x for x in br._state["log_simple"]),
+              "first=%d all=%d dup=(%s,%s)" % (len(first), len(allr), dup_ok, dup_info))
+
+        # SM6 自主解禁：action=unmute → op=del（不带 mute_expire_at）
+        reset()
+        write_owner(d)
+        write_admin(d, GID_A)
+        write_names(d, GID_A)
+        br._member_roles.clear()
+        API.http.bot_state = {"member_role": "admin"}
+        msg6 = FakeMsg("sm6", "解禁他吧", FakeAuthor(MASTER, "主人"), GID_A, role="member",
+                       mentions=[{"id": TARGET, "member_openid": TARGET, "username": "甲"},
+                                 {"id": SELF_OID, "member_openid": SELF_OID, "is_you": True}])
+        ok6, _i6 = asyncio.run(br._gm_exec_bot_punish(
+            BOT_A, d, msg6, GID_A, {"action": "unmute", "target": "甲"}, mid="sm6"))
+        posts6 = [(a, b) for (m, p, a, b) in API.http.calls
+                  if m == "POST" and p.endswith("restrict_chat_setting")]
+        body6 = posts6[-1][1] if posts6 else {}
+        check("SM6 自主解禁：action=unmute → op=del 且不带 mute_expire_at，并写双轨日志",
+              ok6 is True and len(posts6) == 1
+              and body6.get("members", [{}])[0].get("op") == "del"
+              and "mute_expire_at" not in body6.get("members", [{}])[0]
+              and body6["members"][0]["member_openid"] == TARGET
+              and any("自主解禁" in x and "成功" in x for x in br._state["log_simple"]),
+              "ok=%s info=%s posts=%d body=%s" % (ok6, _i6, len(posts6), body6))
+
+        # SM7 bot_state 缓存过 admin 之后，普通成员目标不能被当成管理员（否则主动处置全被拦）
+        reset()
+        write_owner(d)
+        write_admin(d, GID_A)
+        write_names(d, GID_A)
+        br._member_roles.clear()
+        br._bot_group_roles.clear()
+        br._bot_group_roles[(GID_A, BOT_A)] = "admin"     # 本 bot 自己是管理员
+        msg7 = FakeMsg("sm7", "解禁他吧", FakeAuthor(MASTER, "主人"), GID_A, role="member",
+                       mentions=[{"id": TARGET, "member_openid": TARGET, "username": "甲"},
+                                 {"id": SELF_OID, "member_openid": SELF_OID, "is_you": True}])
+        role7 = br._lookup_member_role(BOT_A, TARGET, message=msg7, gid=GID_A)
+        ok7, _i7 = asyncio.run(br._gm_exec_bot_punish(
+            BOT_A, d, msg7, GID_A, {"action": "unmute", "target": "甲"}, mid="sm7"))
+        posts7 = [c for c in API.http.calls if "restrict_chat_setting" in c[1]]
+        check("SM7 bot 自己的 admin 身份不外溢：缓存过 bot_state=admin 后，普通成员目标照常执行",
+              role7 == "" and ok7 is True and len(posts7) == 1,
+              "role7=%r ok=%s posts=%d" % (role7, ok7, len(posts7)))
     finally:
         br._GM_SELF_NOTE.clear()
+        br._GM_SELF_DONE.clear()
+        API.http.bot_state = None
 
 
 # ── P #权限 自检命令 ────────────────────────────────
