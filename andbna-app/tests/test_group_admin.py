@@ -217,6 +217,8 @@ def reset():
     br._gm_msg_ts.clear()
     br._gm_msg_idx_miss.clear()
     br._gm_welcome_mem.clear()
+    br._gm_recent_senders.clear()
+    br._bot_punish_pending.set(None)
     del MODEL_CALLS[:]
     del FACTS[:]
     for d in (botdir(BOT_A), botdir(BOT_B)):
@@ -2359,10 +2361,14 @@ def case_kick_raw():
               and br._gm_kick_code_of({"code": "", "msg": "机器人不是群管理员"}) == "11703",
               br._gm_kick_fail_text({"code": "11703"}))
 
-        # KS7 40103011 除了「管理端开关」还要提醒群主群内单独授权（用户截图底部那行字）
+        # KS7 40103011 除了「管理端开关」还要提醒群主群内那层（新版 QQ 的精确路径）
         t11 = br._gm_kick_fail_text({"code": "40103011"})
-        check("KS7 40103011 文案：管理端开关按群生效 + 群主在群内单独授权",
-              "QQ 开放平台管理端" in t11 and "群内单独授权" in t11 and "按群生效" in t11, t11)
+        t12 = br._gm_kick_fail_text({"code": "40103012"})
+        check("KS7 40103011/40103012 文案：管理端按群生效 + 群内「设为管理员 → 机器人管理员权限设置 → 移除群成员」",
+              "QQ 开放平台管理端" in t11 and "按群生效" in t11
+              and "设为管理员" in t11 and "机器人管理员权限设置" in t11
+              and "设为管理员" in t12 and "移除群成员" in t12 and "旧版手机QQ" in t12,
+              t11 + " || " + t12)
 
         # KS9 真 5xx（无业务码）→ 重试一次再判定失败
         reset()
@@ -2418,6 +2424,305 @@ def case_kick_raw():
         br._bot_group_roles.clear()
         br._GM_RAW_BUF.clear()
 
+
+# ── P #权限 自检命令 ────────────────────────────────
+
+def case_perm_cmd():
+    """#权限 = 只读自检：报当前 bot_state + 踢人两层开关路径，不发任何写请求。"""
+    real_reply = br._reply
+    try:
+        d = botdir(BOT_A)
+        write_owner(d)
+        write_admin(d, GID_A)
+        br._reply = stub_reply()
+        API.http.bot_state = {"member_role": "admin", "recv_msg_setting": "all"}
+        msg = FakeMsg("p1", "#权限", FakeAuthor(MASTER, "主人"), GID_A,
+                      mentions=[{"id": SELF_OID, "member_openid": SELF_OID, "is_you": True}])
+        handled = asyncio.run(br.group_admin_cmd(BOT_A, d, msg, GID_A, msg.content, msg.id))
+        said = "".join(str(k.get("content") or "") for k in API.sent)
+        writes = [c for c in API.http.calls if str(c[0]).upper() != "GET"]
+        check("P1 #权限 → 回两层权限路径 + 当前 bot_state，且不发任何写请求",
+              handled is True
+              and "群内身份=管理员" in said and "消息范围=" in said
+              and "设为管理员" in said and "机器人管理员权限设置" in said and "移除群成员" in said
+              and "旧版没有这个面板" in said
+              and not writes,
+              "said=%r writes=%d" % (said[:160], len(writes)))
+
+        reset()
+        write_owner(d)
+        write_admin(d, GID_A)
+        br._reply = stub_reply()
+        API.http.bot_state = {"member_role": "admin", "recv_msg_setting": "all"}
+        msg2 = FakeMsg("p2", "#权限", FakeAuthor(HUMAN, "路人"), GID_A,
+                       mentions=[{"id": SELF_OID, "member_openid": SELF_OID, "is_you": True}])
+        asyncio.run(br.group_admin_cmd(BOT_A, d, msg2, GID_A, msg2.content, msg2.id))
+        said2 = "".join(str(k.get("content") or "") for k in API.sent)
+        check("P2 #权限 无管理权限 → 只回「没有群管理权限」，不透露清单",
+              said2 == br._GM_NO_PERM, "said=%r" % (said2,))
+    finally:
+        br._reply = real_reply
+        API.http.bot_state = None
+
+
+# ── BP bot 自主处置（禁言 / 踢人，禁言常开 / 踢人受 bot_kick_enabled 控制）────────
+
+def case_bot_punish():
+    """覆盖：禁言常开（无开关）、踢人受 bot_kick_enabled 控制、标记剥离、30天上限、
+    目标解析优先级、目标不可解析不执行、群主/管理员动不到、踢人失败走 40103011 文案、
+    纯标记回复、Kotlin 契约与文案。"""
+    real_llm = br._call_llm_sync
+    real_delay = br._reply_delay
+    captured = []
+    next_out = [""]
+
+    def fake_llm(conf, msgs, *a, **kw):
+        captured.append([dict(m) for m in msgs])
+        return next_out[0]
+
+    async def fast_delay(*a, **kw):
+        return True
+
+    def write_llm():
+        with open(os.path.join(BASE, "llm.json"), "w", encoding="utf-8") as f:
+            json.dump({
+                "log_level": "detail",
+                "api": "http://127.0.0.1:1/v1",
+                "key": "sk-test",
+                "model": "test-model",
+                "web_search_enabled": False,
+                "search_auto_decide": False,
+            }, f)
+        br._log_level_cache.clear()
+        br._llm.clear()
+
+    def slogs():
+        return list(br._state["log_simple"])
+
+    try:
+        d = botdir(BOT_A)
+        br._call_llm_sync = fake_llm
+        br._reply_delay = fast_delay
+
+        # BP1 禁言常开：踢人开关没写（默认关）时，能力说明照样注入但不含踢出，禁言照常执行
+        reset()
+        write_llm()
+        write_admin(d, GID_A)
+        write_names(d, GID_A)
+        conf0 = br.group_admin_conf(d, GID_A)
+        next_out[0] = '别再发刷屏广告了。<punish action="mute" minutes=15 target="苏"/>'
+        del captured[:]
+        msg1 = FakeMsg("bp1", "刷屏测试", FakeAuthor(HUMAN, "苏"), GID_A)
+        out1 = asyncio.run(br._group_send(BOT_A, d, msg1, GID_A, "", "刷屏测试"))
+        mutes1 = [(a, b) for (m, p, a, b) in API.http.calls
+                  if m == "POST" and p.endswith("restrict_chat_setting")]
+        exp1 = expire_ts(mutes1[0][1] if mutes1 else None)
+        mins1 = ((exp1 - time.time()) // 60) if exp1 is not None else -1
+        sys1 = captured[0][0]["content"] if captured else ""
+        sent1 = sent_texts()
+        check("BP1 禁言常开（踢人默认关）：注入禁言说明但不含踢出、标记剥离、禁言 15 分钟落地",
+              conf0.get("bot_kick_enabled") is False
+              and "【主动处置能力】" in sys1 and "禁言：" in sys1 and "踢出：" not in sys1
+              and "<punish" not in out1
+              and sent1 and all("<punish" not in s for s in sent1) and "别再发刷屏广告了" in sent1[0]
+              and len(mutes1) == 1 and mutes1[0][1]["members"][0]["member_openid"] == HUMAN
+              and 14 <= mins1 <= 15
+              and any("自主禁言" in x and "15 分钟成功" in x for x in slogs())
+              and any("bot 自主处置" in x and "action=mute" in x and "minutes=15" in x for x in dlogs()),
+              "kick=%s has_kick_line=%s sent=%s mins=%s" % (
+                  conf0.get("bot_kick_enabled"), "踢出：" in sys1, sent1, mins1))
+
+        # BP2 踢人开关关：踢人标记照样剥离（绝不露到群里），但不发请求、只记日志
+        reset()
+        write_llm()
+        write_admin(d, GID_A)
+        write_names(d, GID_A)
+        next_out[0] = '违规严重，移出本群。<punish action="kick" target="苏"/>'
+        del captured[:]
+        msg2 = FakeMsg("bp2", "发外挂链接", FakeAuthor(HUMAN, "苏"), GID_A)
+        out2 = asyncio.run(br._group_send(BOT_A, d, msg2, GID_A, "", "发外挂链接"))
+        kicks2 = [c for c in API.http.calls if c[1].endswith("batch_remove_members")]
+        sent2 = sent_texts()
+        check("BP2 踢人开关关：标记剥离不发进群、不调 batch_remove_members、写「未开启」日志",
+              "<punish" not in out2
+              and sent2 and all("<punish" not in s for s in sent2) and "移出本群" in sent2[0]
+              and len(kicks2) == 0
+              and any("自主踢出未开启" in x for x in slogs())
+              and any("bot 自主处置跳过" in x and "bot_kick_enabled=False" in x for x in dlogs()),
+              "sent=%s kicks=%d" % (sent2, len(kicks2)))
+
+        # BP3 踢人开关开：能力说明带上踢出，踢人标记剥离后真发 batch_remove_members
+        reset()
+        write_llm()
+        write_admin(d, GID_A, bot_kick_enabled=True)
+        write_names(d, GID_A)
+        br._member_roles.clear()
+        next_out[0] = '违规严重，移出本群。<punish action="kick" target="苏"/>'
+        del captured[:]
+        msg3 = FakeMsg("bp3", "发外挂链接", FakeAuthor(HUMAN, "苏"), GID_A)
+        out3 = asyncio.run(br._group_send(BOT_A, d, msg3, GID_A, "", "发外挂链接"))
+        kicks3 = [(p, b) for (m, p, _a, b) in API.http.calls
+                  if m == "POST" and p.endswith("batch_remove_members")]
+        sys3 = captured[0][0]["content"] if captured else ""
+        sent3 = sent_texts()
+        check("BP3 踢人开关开：能力说明含踢出、标记剥离、真调 batch_remove_members 并记日志",
+              "踢出：" in sys3 and "<punish" not in out3
+              and sent3 and all("<punish" not in s for s in sent3)
+              and len(kicks3) == 1 and kicks3[0][1] == {"member_openids": [HUMAN]}
+              and any("自主踢出" in x and "成功" in x for x in slogs()),
+              "has_kick_line=%s sent=%s kicks=%s" % ("踢出：" in sys3, sent3, kicks3))
+
+        # BP3 单次禁言上限 30 天（43200 分钟）：超限自动钳到 43200 分钟
+        reset()
+        write_llm()
+        write_admin(d, GID_A, bot_kick_enabled=True)
+        write_names(d, GID_A)
+        msg3 = FakeMsg("bp3", "超长禁言", FakeAuthor(HUMAN, "苏"), GID_A)
+        ok3, _info3 = asyncio.run(br._gm_exec_bot_punish(
+            BOT_A, d, msg3, GID_A,
+            {"action": "mute", "minutes": "99999", "target": "苏"}, mid="bp3"))
+        mutes3 = [(a, b) for (m, p, a, b) in API.http.calls
+                  if m == "POST" and p.endswith("restrict_chat_setting")]
+        exp3 = expire_ts(mutes3[0][1] if mutes3 else None)
+        span3 = (exp3 - time.time()) if exp3 is not None else -1
+        check("BP4 单次禁言超过 43200 分钟 → 钳制到 30 天（43200 分钟）",
+              ok3 is True and len(mutes3) == 1
+              and abs(span3 - 43200 * 60) < 90
+              and any("43200" in x and "钳到30天" in x for x in dlogs()),
+              "ok=%s span_min=%s" % (ok3, int(span3 // 60) if span3 > 0 else -1))
+
+        # BP4 目标解析优先级：正文 @ openid > mentions > 最近发送者昵称唯一匹配；重名不执行
+        reset()
+        write_admin(d, GID_A, bot_kick_enabled=True)
+        br._gm_note_recent_sender(GID_A, "OID_RECENT_1", "小红")
+        # 4a 正文 @ openid 优先于 mentions
+        m4a = FakeMsg("bp4a", "<@!%s> <@!%s> 禁言" % (SELF_OID, HEX_TARGET),
+                      FakeAuthor(HUMAN, "苏"), GID_A,
+                      mentions=[{"id": SELF_OID, "member_openid": SELF_OID, "is_you": True},
+                                {"id": TARGET, "member_openid": TARGET, "username": "甲"}])
+        oid4a, _n4a, src4a, _w4a = br._gm_resolve_punish_target(BOT_A, d, GID_A, m4a, "")
+        # 4b 无正文 @ → mentions 优先于最近发送者
+        m4b = FakeMsg("bp4b", "禁言甲", FakeAuthor(HUMAN, "苏"), GID_A,
+                      mentions=[{"id": SELF_OID, "member_openid": SELF_OID, "is_you": True},
+                                {"id": TARGET, "member_openid": TARGET, "username": "甲"}])
+        oid4b, _n4b, src4b, _w4b = br._gm_resolve_punish_target(BOT_A, d, GID_A, m4b, "甲")
+        # 4c 无正文 @ 无 mentions → 最近发送者昵称唯一匹配
+        m4c = FakeMsg("bp4c", "禁言小红", FakeAuthor(HUMAN, "苏"), GID_A)
+        oid4c, _n4c, src4c, _w4c = br._gm_resolve_punish_target(BOT_A, d, GID_A, m4c, "小红")
+        # 4d 最近发送者重名 → 歧义不执行
+        br._gm_note_recent_sender(GID_A, "OID_RECENT_2", "小红")
+        oid4d, _n4d, _s4d, w4d = br._gm_resolve_punish_target(BOT_A, d, GID_A, m4c, "小红")
+        check("BP5 目标解析优先级（正文@ > mentions > 最近发送者唯一匹配；重名拒绝）",
+              oid4a == HEX_TARGET and src4a == "body_at"
+              and oid4b == TARGET and src4b == "mentions"
+              and oid4c == "OID_RECENT_1" and src4c == "recent_nick"
+              and oid4d == "" and "ambiguous" in w4d,
+              "a=(%s,%s) b=(%s,%s) c=(%s,%s) d=(%s,%s)" % (
+                  oid4a, src4a, oid4b, src4b, oid4c, src4c, oid4d, w4d))
+
+        # BP5 目标不可解析 → 不发任何禁言/踢人请求，只记日志
+        reset()
+        write_llm()
+        write_admin(d, GID_A, bot_kick_enabled=True)
+        write_names(d, GID_A)
+        next_out[0] = '我看看。<punish action="mute" minutes=10 target="查无此人"/>'
+        msg5 = FakeMsg("bp5", "随便聊聊", FakeAuthor(HUMAN, "苏"), GID_A)
+        out5 = asyncio.run(br._group_send(BOT_A, d, msg5, GID_A, "", "随便聊聊"))
+        mutes5 = [c for c in API.http.calls if c[1].endswith("restrict_chat_setting")]
+        kicks5 = [c for c in API.http.calls if c[1].endswith("batch_remove_members")]
+        check("BP6 目标不可解析：标记已剥离、不发禁言/踢人请求、只记日志",
+              "<punish" not in out5
+              and len(mutes5) == 0 and len(kicks5) == 0
+              and any("找不到目标" in x for x in slogs())
+              and any("bot 自主处置跳过" in x and "not_found" in x for x in dlogs()),
+              "mutes=%d kicks=%d logs=%s" % (len(mutes5), len(kicks5), slogs()[-2:]))
+
+        # BP6 群主与管理员永不被 bot 处置（禁言和踢人都跳过、零请求、写日志）
+        reset()
+        write_llm()
+        write_admin(d, GID_A, bot_kick_enabled=True)
+        write_names(d, GID_A)
+        br._member_roles.clear()
+        msg_owner = FakeMsg("bp6a", "我是群主", FakeAuthor("OWNER_OID_6", "群主大人"), GID_A, role="owner")
+        ok6a, info6a = asyncio.run(br._gm_exec_bot_punish(
+            BOT_A, d, msg_owner, GID_A,
+            {"action": "mute", "minutes": "10", "target": "群主大人"}, mid="bp6a"))
+        ok6b, info6b = asyncio.run(br._gm_exec_bot_punish(
+            BOT_A, d, msg_owner, GID_A,
+            {"action": "kick", "target": "群主大人"}, mid="bp6a"))
+        msg_adm = FakeMsg("bp6c", "我是管理", FakeAuthor("ADMIN_OID_6", "管理甲"), GID_A, role="admin")
+        ok6c, info6c = asyncio.run(br._gm_exec_bot_punish(
+            BOT_A, d, msg_adm, GID_A,
+            {"action": "mute", "minutes": "10", "target": "管理甲"}, mid="bp6c"))
+        calls6 = [c for c in API.http.calls
+                  if c[1].endswith("restrict_chat_setting") or c[1].endswith("batch_remove_members")]
+        check("BP7 群主与管理员永不被 bot 禁言或踢出（零请求 + 写跳过日志）",
+              ok6a is False and ok6b is False and ok6c is False
+              and info6a.get("reason") == "target_admin"
+              and info6b.get("reason") == "target_admin"
+              and info6c.get("reason") == "target_admin"
+              and len(calls6) == 0
+              and any("是群主，不能动" in x for x in slogs())
+              and any("是管理员，不能动" in x for x in slogs()),
+              "calls=%d infos=%s" % (len(calls6), (info6a, info6b, info6c)))
+
+        # BP7 自主踢人失败（40103011，不在管理端白名单）→ 走现有 40103011 文案提示用户，不重试
+        reset()
+        write_llm()
+        write_admin(d, GID_A, bot_kick_enabled=True)
+        write_names(d, GID_A)
+        br._member_roles.clear()
+        API.http.fail = {"batch_remove_members": ForbiddenError("操作失败, 机器人已经关闭操作权限", 40103011)}
+        next_out[0] = '违规严重，移出本群。<punish action="kick" target="苏"/>'
+        msg7 = FakeMsg("bp7", "发外挂链接", FakeAuthor(HUMAN, "苏"), GID_A)
+        out7 = asyncio.run(br._group_send(BOT_A, d, msg7, GID_A, "", "发外挂链接"))
+        kicks7 = [c for c in API.http.calls if c[1].endswith("batch_remove_members")]
+        sent7 = sent_texts()
+        check("BP8 自主踢人失败（40103011）→ 剥离标记 + 走现有 40103011 文案提示用户 + 双轨日志",
+              "<punish" not in out7
+              and len(kicks7) == 1
+              and any("40103011" in s and "QQ 开放平台管理端" in s and "群管理白名单" in s for s in sent7)
+              and any("自主踢出" in x and "失败" in x for x in slogs())
+              and any("bot 自主处置" in x and "action=kick" in x and "40103011" in x for x in dlogs()),
+              "kicks=%d sent=%s" % (len(kicks7), sent7))
+
+        # BP8 自主踢人成功 + 仅含标记的回复（不发空正文，但照常执行踢人）
+        reset()
+        write_llm()
+        write_admin(d, GID_A, bot_kick_enabled=True)
+        write_names(d, GID_A)
+        br._member_roles.clear()
+        next_out[0] = '<punish action="kick" target="苏"/>'
+        msg8 = FakeMsg("bp8", "继续刷挂", FakeAuthor(HUMAN, "苏"), GID_A)
+        out8 = asyncio.run(br._group_send(BOT_A, d, msg8, GID_A, "", "继续刷挂"))
+        kicks8 = [(p, b) for (m, p, _a, b) in API.http.calls
+                  if m == "POST" and p.endswith("batch_remove_members")]
+        check("BP9 仅含标记的自主踢人：不发空正文、成功调用 batch_remove_members 并记日志",
+              out8 == "" and len(API.sent) == 0
+              and len(kicks8) == 1 and kicks8[0][1] == {"member_openids": [HUMAN]}
+              and any("自主踢出" in x and "成功" in x for x in slogs()),
+              "sent=%d kicks=%s" % (len(API.sent), kicks8))
+
+        # BP9 Kotlin 侧契约：GroupAdmin.kt + GroupAdminScreen.kt
+        kt_admin = open(os.path.join(ROOT, "app", "src", "main", "java", "com", "wjljh",
+                                     "andbna", "local", "GroupAdmin.kt"), encoding="utf-8").read()
+        kt_ui = open(os.path.join(ROOT, "app", "src", "main", "java", "com", "wjljh",
+                                  "andbna", "ui", "GroupAdminScreen.kt"), encoding="utf-8").read()
+        check("BP10 Kotlin 契约：bot_kick_enabled + resetViolations + 界面文案与二次确认",
+              "bot_kick_enabled" in kt_admin and "fun resetViolations" in kt_admin
+              and "group_admin_shared" in kt_admin and "violations.json" in kt_admin
+              and "允许 bot 主动踢人" in kt_ui
+              and "命中不确定时，bot 可自己踢人；禁言始终允许" in kt_ui
+              and "重置次数" in kt_ui and "已重置本群违规次数" in kt_ui
+              and "PanelConfirmDialog" in kt_ui,
+              "kotlin contract")
+    finally:
+        br._call_llm_sync = real_llm
+        br._reply_delay = real_delay
+        br._member_roles.clear()
+        br._gm_recent_senders.clear()
+        br._bot_punish_pending.set(None)
+
 def main():
     write_roster()
     reset()
@@ -2438,6 +2743,8 @@ def main():
     case_denied()
     reset()
     case_cmd()
+    reset()
+    case_perm_cmd()
     reset()
     case_welcome()
     reset()
@@ -2468,6 +2775,8 @@ def main():
     case_kick_real()
     reset()
     case_kick_raw()
+    reset()
+    case_bot_punish()
     reset()
     case_wired()
     shutil.rmtree(FILES_DIR, ignore_errors=True)

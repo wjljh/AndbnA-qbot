@@ -10059,9 +10059,10 @@ async def _group_send(appid, botdir, message, gid, who, model_in, images=None,
             _member_openid_ctx.reset(tok)
         pend = _sticker_take()      # _reply 挑好的表情；正文为空 = 只发图
         parts = _reply_parts_take() # _reply 产出的多段列表（多条连发开且模型拆分时非空）
+        punish_cmd = _bot_punish_take()  # _reply 摘出的自主处置标记（非群聊 / 违规警告轮恒为 None）
         segments = parts if parts else ([reply] if reply else [])
         lost = "id 不在候选" if (not pend and _sticker_lost.get()) else ""
-        if not segments and not pend:
+        if not segments and not pend and not punish_cmd:
             if lost:
                 # 正文和标记都空了：至少让它说一句图没发出去，别整轮无声
                 await _sticker_lost_say(appid, message._api, botdir, "g" + gid, gid,
@@ -10124,10 +10125,14 @@ async def _group_send(appid, botdir, message, gid, who, model_in, images=None,
         if lost_why:
             # 说了要发却没发出去：补一句「图上不去了」，别让下一句继续假装发过
             await _sticker_lost_say(appid, message._api, botdir, "g" + gid, gid, mid, lost_why)
+        if punish_cmd:
+            await _gm_exec_bot_punish(appid, botdir, message, gid, punish_cmd, mid=mid,
+                                      reply_text=reply)
     except Exception as e:
         log("回群失败：%r" % e, appid, cat="错误")
         return ""
-    _speech_mark(skey, appid, _my_name(appid), plain)
+    if plain:
+        _speech_mark(skey, appid, _my_name(appid), plain)
     if closing:
         me = str(closing.get("bot") or "")
         target = str(closing.get("target") or "")
@@ -10276,6 +10281,15 @@ _GM_WELCOME_TTL = 300.0           # 同一 (群, 成员) 5 分钟内只欢迎一
 _GM_WELCOME_GENERIC = "（抬眼）来了？随便坐，别拘束。"
 _GM_WARN_FALLBACK = "这条内容涉及外挂/脚本，请不要在本群发布。"
 _GM_NO_PERM = "没有群管理权限"
+# #权限：踢人/禁言到底要哪些开关（2026-12 真机截图确认的新版路径，旧版手机QQ没有第②层的面板）
+_GM_PERM_HELP = (
+    "踢人要过两层：\n"
+    "① 开放平台管理端：把本群加进群管理白名单并开通「移除群成员」\n"
+    "② 群主在群里开：群设置 → 群机器人 → 我 → 设为管理员 → 机器人管理员权限设置"
+    " → 打开「移除群成员」\n"
+    "②只在较新版本的手机QQ里有，旧版没有这个面板，要先升级。\n"
+    "禁言不受①限制：只要我是管理员就能用。"
+)
 _GM_RECALL_ASK = "要撤哪条？回复它再说 #撤回"   # 没有引用时的引导语（绝不撤自己的）
 # 有 ref_msg_idx 但本地表里没有：这不是「太早」，是本进程没收到过 —— msg_idx.json 只记
 # 启动后收到的消息，启动前发出的那条既没有事件、也拿不到 id。2 分钟窗口是平台的事，
@@ -10330,11 +10344,12 @@ _GM_KICK_CODES = {
     # 2026-12 实测：这个开关按 (bot, 群) 生效 —— 同一只 bot「sudo rm -rf /bug」回 40103012、
     # 「云裳谷地」回 40103011，两边 bot_state 都是 admin。所以白名单里没有本群时也是它。
     "40103011": "踢出失败（40103011）：机器人管理端没开「移除群成员」（按群生效：去 QQ 开放平台"
-                "管理端把本群加进群管理白名单并勾上），另外需要群主在群内单独授权"
-                "（群设置里给机器人管理员）",
-    "40103012": "踢出失败（40103012）：群主没给机器人「移除群成员」权限，"
-                "让群主在群设置里单独授权（群设置里给机器人管理员）",
-    "11703": "踢出失败（11703）：%s（群设置里给机器人管理员）" % _GM_NOT_ADMIN_TIP,
+                "管理端把本群加进群管理白名单并勾上）；开了这层之后还要群主在群内开"
+                "「设为管理员 → 机器人管理员权限设置 → 移除群成员」",
+    "40103012": "踢出失败（40103012）：群主还没开我的「移除群成员」。"
+                "让群主点：群设置 → 群机器人 → 我 → 设为管理员 → 机器人管理员权限设置"
+                " → 打开「移除群成员」（旧版手机QQ没有这个面板，要先升级）",
+    "11703": "踢出失败（11703）：%s（群设置里把机器人设为管理员）" % _GM_NOT_ADMIN_TIP,
 }
 # 三层权限，平台用三个码分开（2026-12 用真机 token 直接打 batch_remove_members 实测）：
 #   40103011「操作失败, 机器人已经关闭操作权限」→ 机器人侧开关（WEB 管理端「群聊管理能力」
@@ -10389,6 +10404,33 @@ _gm_msg_idx_ts = {}       # 同一路径 -> 上次落盘时间（合并窗口用
 _gm_msg_ts = {}           # 同一路径 -> OrderedDict{message id: 收到 / 发出的 epoch 秒}
 _gm_msg_idx_miss = set()  # 没有 msg_idx 的 payload 提示过哪些表（每 bot 只提示一次）
 _gm_welcome_mem = {}      # (appid, gid, member) -> ts：事件的 5 分钟去重
+
+# ── bot 自主处置（禁言常开；踢人受 bot_kick_enabled 每群开关控制，默认关）──────
+_bot_punish_pending = contextvars.ContextVar("andbna_bot_punish_pending", default=None)
+_in_gm_warn = contextvars.ContextVar("andbna_in_gm_warn", default=False)
+_GM_RECENT_SENDERS_MAX = 512
+_gm_recent_senders = collections.OrderedDict()  # (gid, oid.upper()) -> {"oid","nick","ts"}
+_GM_HEX_OID_RE = re.compile(r"^[0-9a-fA-F]{16,64}$")
+_GM_PUNISH_TAG_RE = re.compile(
+    r"""<\s*punish\b((?:"[^"]*"|'[^']*'|[^>"'])*)(?:/\s*>|>\s*</\s*punish\s*>|>)""",
+    re.I | re.S,
+)
+_GM_PUNISH_ATTR_RE = re.compile(
+    r"""([a-z_][a-z0-9_]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'/>]+))""",
+    re.I,
+)
+_GM_BOT_PUNISH_HINT_HEAD = (
+    "【主动处置能力】本群允许你在确信某位普通群成员正在发广告、外挂、刷屏或严重违规时，"
+    "在回复末尾附带一条指令标记主动处置（平时正常聊天绝不要用，群主和管理员一律不能动）：\n"
+    '- 禁言：<punish action="mute" minutes=10 target="<昵称或@里的人>"/>（minutes 范围 1~43200 分钟，最长 30 天）\n'
+)
+_GM_BOT_PUNISH_HINT_KICK = '- 踢出：<punish action="kick" target="<昵称或@里的人>"/>\n'
+_GM_BOT_PUNISH_HINT_TAIL = "标记发出去前会自动剥离，不会露到群里；正文照常写你想对群里说的话。"
+
+
+def _gm_bot_punish_hint(kick_on):
+    """能力说明：禁言常开，踢人只在 bot_kick_enabled 开启时写进提示词。"""
+    return _GM_BOT_PUNISH_HINT_HEAD + (_GM_BOT_PUNISH_HINT_KICK if kick_on else "") + _GM_BOT_PUNISH_HINT_TAIL
 
 
 # ── 规则文件（Kotlin 侧写，这里只读）──────────────────────
@@ -10454,6 +10496,7 @@ def _gm_conf_of(raw, base_welcome=None):
         "kick_at": _gm_int(raw.get("kick_at"), 0, 10 ** 4, 0),
         "warn_enabled": bool(raw.get("warn_enabled", True)),
         "recall_enabled": bool(raw.get("recall_enabled", True)),
+        "bot_kick_enabled": bool(raw.get("bot_kick_enabled", False)),
         "welcome": {"enabled": bool(_w("enabled", False)),
                     "at": bool(_w("at", True)),
                     "text": str(_w("text", "") or "")},
@@ -11740,7 +11783,7 @@ def _gm_role_fail_hint(base, role):
         return base
     if r in ("admin", "owner"):
         return "%s（群内身份=%s：权限已具备，可能是别的原因）" % (base, text)
-    return "%s（%s：群设置里给机器人管理员）" % (base, _GM_NOT_ADMIN_TIP)
+    return "%s（%s：群设置里把机器人设为管理员）" % (base, _GM_NOT_ADMIN_TIP)
 
 
 def _gm_kick_fail_text(info):
@@ -12006,7 +12049,7 @@ def _gm_user_key(message, appid):
 
 # ── 管理命令：#撤回 / #禁言 / #解禁 ──────────────────
 
-_GM_CMD_RE = re.compile(r"^#\s*(撤回|禁言|解禁)\s*(自己|上一条|\d{1,4})?$")
+_GM_CMD_RE = re.compile(r"^#\s*(撤回|禁言|解禁|权限)\s*(自己|上一条|\d{1,4})?$")
 _GM_CMD_AT_PRE_RE = re.compile(r"^@(\S+)\s+#\s*(禁言|解禁)(?:\s+(\d{1,4}))?$")
 _GM_CMD_AT_POST_RE = re.compile(r"^#\s*(禁言|解禁)\s+@(\S+)(?:\s+(\d{1,4}))?$")
 _GM_RECALL_SELF = ("自己", "上一条")   # #撤回自己 / #撤回自己 上一条：唯一的「撤本 bot」入口
@@ -12644,6 +12687,20 @@ async def group_admin_cmd(appid, botdir, message, gid, text, mid="", trusted_at=
             % (cmd, op_glabel, op_who, _gm_member_role(message) or "未知", _GM_NO_PERM))
         await _gm_say(api, appid, gid, mid, _GM_NO_PERM)
         return True
+    if cmd == "权限":
+        # #权限：只读自检 —— 报当前 bot_state + 踢人/禁言需要的开关，不发任何写请求。
+        ok, st = await _gm_bot_state(api, appid, gid)
+        if ok and st:
+            role_t = _gm_role_text(st.get("role")) or "未知"
+            scope_t = _gm_scope_text(st.get("recv_msg_setting"))
+            state_line = "我现在：群内身份=%s%s" % (role_t, ("｜消息范围=%s" % scope_t) if scope_t else "")
+        else:
+            state_line = "我现在：查不到群内状态（bot_state 接口没返回）"
+        say = state_line + "\n" + _GM_PERM_HELP
+        log("群管理：#权限 自检 → 已回权限清单（%s）" % _group_label(botdir, gid),
+            appid, cat="判定", detail="群管理：#权限 自检（bot_state ok=%s｜%s）" % (ok, st or {}))
+        await _gm_say(api, appid, gid, mid, say)
+        return True
     if cmd == "撤回":
         # 目标只有两个来源，且**绝不互相退化**（2.0.1 真机事故：用户要撤群员的消息，
         # 引用解析不到 → 撤掉了本 bot 自己的消息）：
@@ -13064,8 +13121,12 @@ async def _gm_warn(appid, botdir, message, gid, nick, v, n, action, oid, mid):
              "已处理：%s。请用你的语气对他说一句，提醒他别再发这类内容，语气由你决定。"
              % (hit or "无", "" if model in ("", "不问") else "，判定模型：%s" % model, n, action))
     try:
-        say = await _reply(appid, botdir, "g" + str(gid), "",
-                           str(getattr(message, "content", "") or ""), extra_sys=facts)
+        wtok = _in_gm_warn.set(True)
+        try:
+            say = await _reply(appid, botdir, "g" + str(gid), "",
+                               str(getattr(message, "content", "") or ""), extra_sys=facts)
+        finally:
+            _in_gm_warn.reset(wtok)
     except Exception as e:
         log("群管理：警告生成失败 %r → 退回一句中性提醒" % e, appid, cat="错误")
         say = ""
@@ -13196,6 +13257,318 @@ async def _group_admin_tick(appid, botdir, message, gid, text, mid="", trusted_a
     return await _gm_punish(appid, botdir, message, gid, conf, v, key, nick, shared, mid)
 
 
+# ── bot 自主处置（解析 / 剥离 / 目标解析 / 校验 / 执行）──────────
+
+def _bot_punish_take():
+    """取出并清空本轮 _reply 摘出的自主处置指令；没有或开关关闭时为 None。"""
+    cmd = _bot_punish_pending.get()
+    _bot_punish_pending.set(None)
+    return cmd
+
+
+def _gm_note_recent_sender(gid, oid, nick="", now=None):
+    """记录群内最近发言的真人成员 (gid, oid) -> 昵称，供 bot 自主处置按昵称唯一匹配。"""
+    gid = str(gid or "").strip()
+    oid = str(oid or "").strip()
+    if not (gid and oid):
+        return
+    now = time.time() if now is None else float(now)
+    nick = str(nick or "").strip()
+    key = (gid, oid.upper())
+    with _gm_lock:
+        prev = _gm_recent_senders.get(key)
+        keep_nick = nick or (str(prev.get("nick") or "") if isinstance(prev, dict) else "")
+        _gm_recent_senders[key] = {"oid": oid, "nick": keep_nick, "ts": now}
+        _gm_recent_senders.move_to_end(key)
+        while len(_gm_recent_senders) > _GM_RECENT_SENDERS_MAX:
+            _gm_recent_senders.popitem(last=False)
+
+
+def _gm_parse_punish_tag(text):
+    """解析并剥离回复里的 <punish .../> 标记 → (剥离后的正文, 第一条解析结果 dict 或 None)。
+
+    群聊每轮都会剥离（禁言常开）；能不能真执行由 _gm_exec_bot_punish 按动作再校验。
+    """
+    s = str(text or "")
+    if not s or not _GM_PUNISH_TAG_RE.search(s):
+        return s, None
+    cmd = None
+    for m in _GM_PUNISH_TAG_RE.finditer(s):
+        if cmd is not None:
+            continue
+        attrs = {}
+        for am in _GM_PUNISH_ATTR_RE.finditer(m.group(1) or ""):
+            k = str(am.group(1) or "").strip().lower()
+            v = (am.group(2) if am.group(2) is not None
+                 else (am.group(3) if am.group(3) is not None else (am.group(4) or "")))
+            if k:
+                attrs[k] = str(v).strip()
+        cmd = {
+            "action": str(attrs.get("action") or "").strip().lower(),
+            "target": str(attrs.get("target") or "").strip(),
+            "minutes": attrs.get("minutes"),
+            "raw": m.group(0),
+        }
+    clean = _GM_PUNISH_TAG_RE.sub("", s)
+    clean = re.sub(r"[ \t]+\n", "\n", clean)
+    clean = re.sub(r"\n{3,}", "\n\n", clean).strip()
+    return clean, cmd
+
+
+def _gm_resolve_punish_target(appid, botdir, gid, message, target, reply_text=""):
+    """解析 bot 自主处置目标 → (oid, display_nick, source, reason)。
+
+    优先级：正文里 @ 的 openid → mentions → 最近发送者昵称唯一匹配；
+    解析不到或存在重名歧义一律返回 ("", "", "", reason)，调用方不执行只记日志。
+    """
+    gid = str(gid or "").strip()
+    raw_target = str(target or "").strip()
+    clean_target = raw_target.lstrip("@").strip()
+    mentions = _mentions_of(message) if message is not None else []
+    mine = set(str(x).upper() for x in _own_mention_ids(appid, botdir, mentions))
+    bots = set(str(x).upper() for x in _known_bots(botdir))
+    try:
+        bots |= set(str(x).upper() for x in (_bot_ids(botdir) or {}).keys())
+    except Exception:
+        pass
+
+    def _usable(oid, is_bot=False):
+        t = str(oid or "").strip()
+        if not t or is_bot or t.upper() in mine or t.upper() in bots:
+            return ""
+        return t
+
+    def _target_id_hint(s):
+        t = str(s or "").strip().lstrip("@").strip()
+        if t.startswith("用户"):
+            t = t[2:].strip()
+        if len(t) >= 4 and re.fullmatch(r"[0-9a-zA-Z_-]+", t):
+            return t
+        return ""
+
+    def _matches_oid(oid, nick=""):
+        if not clean_target:
+            return False
+        ou = oid.upper()
+        if clean_target.upper() == ou:
+            return True
+        hint = _target_id_hint(clean_target)
+        if hint and ou.startswith(hint.upper()):
+            return True
+        if nick and nick.strip().lower() == clean_target.lower():
+            return True
+        return False
+
+    mention_list = []
+    mention_nicks = {}
+    for e in mentions:
+        if _mention_flag(e, "is_you", "isYou") is True:
+            continue
+        oid = _usable(_mention_id(e), _mention_flag(e, "bot", "is_bot", "isBot") is True)
+        if not oid:
+            continue
+        mnick = _mention_name([e], oid)
+        if mnick:
+            mention_nicks[oid.upper()] = mnick
+        if oid not in [x[0] for x in mention_list]:
+            mention_list.append((oid, mnick))
+
+    # ① 正文里 @ 的 openid（target 本身 / 回复正文 / 原消息正文里的 <@!oid>）
+    for src_text, src_name in (
+        (raw_target, "target_at"),
+        (str(reply_text or ""), "reply_at"),
+    ):
+        if not src_text:
+            continue
+        for pat in (_AT_ANY_RE, _AT_OUT_RE):
+            for m in pat.finditer(src_text):
+                tok = str(m.group(1) or "").strip()
+                oid = _usable(tok)
+                if oid:
+                    full = [mo for mo, _ in mention_list if mo.upper().startswith(oid.upper())]
+                    if len(full) == 1:
+                        oid = full[0]
+                    return oid, mention_nicks.get(oid.upper(), ""), src_name, "ok"
+    if _GM_HEX_OID_RE.match(clean_target):
+        oid = _usable(clean_target)
+        if oid:
+            return oid, mention_nicks.get(oid.upper(), ""), "target_oid", "ok"
+
+    msg_content = str(getattr(message, "content", "") or "") if message is not None else ""
+    body_oids = []
+    for m in _AT_ANY_RE.finditer(msg_content):
+        oid = _usable(m.group(1))
+        if oid and oid not in body_oids:
+            body_oids.append(oid)
+    if body_oids:
+        matched = [o for o in body_oids if _matches_oid(o, mention_nicks.get(o.upper(), ""))]
+        if len(matched) == 1:
+            o = matched[0]
+            return o, mention_nicks.get(o.upper(), ""), "body_at", "ok"
+        if len(body_oids) == 1:
+            o = body_oids[0]
+            known_nick = mention_nicks.get(o.upper(), "")
+            if not clean_target or not known_nick or known_nick.lower() == clean_target.lower():
+                return o, known_nick, "body_at", "ok"
+
+    # ② mentions
+    if mention_list:
+        matched = [(o, n) for (o, n) in mention_list if _matches_oid(o, n)]
+        if len(matched) == 1:
+            return matched[0][0], matched[0][1], "mentions", "ok"
+        if len(mention_list) == 1:
+            o, n = mention_list[0]
+            if not clean_target or not n or n.lower() == clean_target.lower():
+                return o, n, "mentions", "ok"
+
+    # ③ 最近发送者昵称唯一匹配（含当前消息的真人作者）
+    if not clean_target:
+        return "", "", "", "empty_target"
+    recent = {}
+    if gid:
+        with _gm_lock:
+            for (rgid, _roid_u), rec in _gm_recent_senders.items():
+                if rgid != gid:
+                    continue
+                roid = _usable(rec.get("oid"))
+                if roid:
+                    recent[roid.upper()] = (roid, str(rec.get("nick") or "").strip())
+    if message is not None:
+        aoid = _usable(_member_openid_of(message),
+                       _attr(getattr(message, "author", None), "bot", "is_bot", "isBot") is True)
+        if aoid:
+            anick = _gm_nickname(message)
+            prev_n = recent.get(aoid.upper(), (aoid, ""))[1]
+            recent[aoid.upper()] = (aoid, anick or prev_n)
+
+    nick_hits = [(o, n) for (o, n) in recent.values()
+                 if n and n.strip().lower() == clean_target.lower()]
+    if len(nick_hits) == 1:
+        return nick_hits[0][0], nick_hits[0][1], "recent_nick", "ok"
+    if len(nick_hits) > 1:
+        return "", "", "", "ambiguous_nick(%d)" % len(nick_hits)
+
+    hint = _target_id_hint(clean_target)
+    if hint and len(hint) >= 6:
+        id_hits = [(o, n) for (o, n) in recent.values() if o.upper().startswith(hint.upper())]
+        if len(id_hits) == 1:
+            return id_hits[0][0], id_hits[0][1], "recent_id", "ok"
+        if len(id_hits) > 1:
+            return "", "", "", "ambiguous_id(%d)" % len(id_hits)
+
+    return "", "", "", "not_found"
+
+
+async def _gm_exec_bot_punish(appid, botdir, message, gid, cmd, mid="", reply_text=""):
+    """执行 bot 自主处置（禁言 / 踢人）→ (成功?, info)。
+
+    校验清单：
+      1) action ∈ ("mute", "kick")；禁言常开，踢人要求本群 bot_kick_enabled=true；
+      2) 目标按优先级解析（正文 @ openid → mentions → 最近发送者昵称唯一匹配），解析不到不执行只记日志；
+      3) 目标必须是普通成员（群主 / 管理员一律不动，只记日志）；
+      4) 禁言时长 ≤ 43200 分钟（超过 30 天钳制）；
+      5) 踢人失败（含 40103011 未加白名单）按现有 _gm_kick_fail_text 提示用户。
+    """
+    gid = str(gid or "").strip()
+    conf = group_admin_conf(botdir, gid)
+    glabel = _group_label(botdir, gid)
+    if not isinstance(cmd, dict):
+        return False, {"reason": "empty_cmd"}
+    action = str(cmd.get("action") or "").strip().lower()
+    raw_target = str(cmd.get("target") or "").strip()
+    raw_min = cmd.get("minutes")
+    if action not in ("mute", "kick"):
+        log("群管理：%s自主处置动作无效（%s），未执行" % (glabel, action or "空"),
+            appid, cat="判定",
+            detail="群管理：bot 自主处置跳过（%s｜action=%r｜target=%r｜minutes=%r）→ 动作不支持"
+            % (glabel, action, raw_target, raw_min))
+        return False, {"reason": "bad_action"}
+    if action == "kick" and not conf.get("bot_kick_enabled"):
+        log("群管理：%s自主踢出未开启，忽略标记（禁言不受此开关限制）" % glabel, appid, cat="判定",
+            detail="群管理：bot 自主处置跳过（%s｜action=kick｜bot_kick_enabled=False｜cmd=%s）"
+            % (glabel, cmd))
+        return False, {"reason": "kick_disabled"}
+    verb = "禁言" if action == "mute" else "踢出"
+    oid, nick, src, resolve_why = _gm_resolve_punish_target(
+        appid, botdir, gid, message, raw_target, reply_text=reply_text)
+    if not oid:
+        log("群管理：%s自主%s未执行（找不到目标「%s」）" % (glabel, verb, raw_target or "空"),
+            appid, cat="判定",
+            detail="群管理：bot 自主处置跳过（%s｜action=%s｜target=%r｜minutes=%r｜原因=%s）→ 未发请求"
+            % (glabel, action, raw_target, raw_min, resolve_why))
+        return False, {"reason": "unresolved", "why": resolve_why}
+
+    mentions = _mentions_of(message) if message is not None else []
+    tgt_role = _lookup_member_role(botdir, oid, message=message, gid=gid,
+                                   mentions=mentions, appid=appid)
+    if not tgt_role and message is not None:
+        m_oid = _member_openid_of(message) or (_author_ids(message) or [""])[0]
+        if m_oid and oid.upper() == str(m_oid).upper():
+            tgt_role = _gm_member_role(message)
+    target_name = _person_label(botdir, oid, message=message, nick=nick,
+                                gid=gid, mentions=mentions)
+    if str(tgt_role or "").strip().lower() in _GM_ADMIN_ROLES:
+        rtext = _gm_role_text(tgt_role) or ("群主" if "群主" in str(tgt_role) else "管理员")
+        log("群管理：%s自主%s跳过：「%s」是%s，不能动" % (glabel, verb, target_name, rtext),
+            appid, cat="判定",
+            detail="群管理：bot 自主处置跳过（%s｜action=%s｜target=%r→%s(%s)｜oid=%s｜role=%s）"
+            "→ 群主/管理员一律不动，未发请求"
+            % (glabel, action, raw_target, target_name, src, _oid8(oid), tgt_role))
+        return False, {"reason": "target_admin", "target_role": tgt_role}
+
+    api = getattr(message, "_api", None) if message is not None else None
+    mid = str(mid or (_unique_msg_id(message)[1] if message is not None else "") or "")
+
+    if action == "mute":
+        if raw_min is None or str(raw_min).strip() == "":
+            minutes = 10
+        else:
+            try:
+                minutes = int(str(raw_min).strip())
+            except (TypeError, ValueError):
+                log("群管理：%s自主禁言时长无效（%s），未执行" % (glabel, raw_min),
+                    appid, cat="判定",
+                    detail="群管理：bot 自主处置跳过（%s｜action=mute｜target=%r→%s(%s)｜minutes=%r）→ 时长非整数"
+                    % (glabel, raw_target, target_name, src, raw_min))
+                return False, {"reason": "bad_minutes"}
+        if minutes <= 0:
+            log("群管理：%s自主禁言时长须大于 0，未执行" % glabel, appid, cat="判定",
+                detail="群管理：bot 自主处置跳过（%s｜action=mute｜target=%r→%s(%s)｜minutes=%d）→ 时长<=0"
+                % (glabel, raw_target, target_name, src, minutes))
+            return False, {"reason": "bad_minutes"}
+        clamped = False
+        if minutes > _GM_MUTE_MAX_MIN:
+            minutes = _GM_MUTE_MAX_MIN
+            clamped = True
+        ok, info = await _gm_mute_ex(api, appid, gid, oid, minutes,
+                                     botdir=botdir, target_name=target_name)
+        log("群管理：%s自主禁言「%s」%d 分钟%s"
+            % (glabel, target_name, minutes, "成功" if ok else "失败"),
+            appid, cat="判定",
+            detail="群管理：bot 自主处置（%s｜action=mute｜target=%r→%s(%s)｜oid=%s｜minutes=%d%s｜role=%s）"
+            "→ ok=%s｜ret=%s"
+            % (glabel, raw_target, target_name, src, _oid8(oid), minutes,
+               "(钳到30天)" if clamped else "", tgt_role or "未知", ok, info))
+        return ok, info
+
+    ok, kinfo = await _gm_kick_ex(api, appid, gid, oid, botdir=botdir,
+                                  target_name=target_name, target_role=tgt_role)
+    if ok:
+        log("群管理：%s自主踢出「%s」成功" % (glabel, target_name),
+            appid, cat="判定",
+            detail="群管理：bot 自主处置（%s｜action=kick｜target=%r→%s(%s)｜oid=%s｜role=%s）→ ok=True｜ret=%s"
+            % (glabel, raw_target, target_name, src, _oid8(oid), tgt_role or "未知", kinfo))
+        return True, kinfo
+    fail_text = _gm_kick_fail_text(kinfo)
+    log("群管理：%s自主踢出「%s」失败（%s）"
+        % (glabel, target_name, _gm_kick_short_reason(kinfo) or fail_text),
+        appid, cat="判定",
+        detail="群管理：bot 自主处置（%s｜action=kick｜target=%r→%s(%s)｜oid=%s｜role=%s）→ ok=False｜ret=%s｜提示=%s"
+        % (glabel, raw_target, target_name, src, _oid8(oid), tgt_role or "未知", kinfo, fail_text))
+    await _gm_say(api, appid, gid, mid, fail_text)
+    return False, kinfo
+
+
 
 async def _handle_group(appid, botdir, message, tag):
     """群消息的唯一处理入口：@ 事件和普通群消息都走这里。
@@ -13232,11 +13605,16 @@ async def _handle_group(appid, botdir, message, tag):
         _arole = _gm_member_role(message)
         if author_oid and _arole:
             _note_member_role(gid, author_oid, _arole)
+        if author_oid and not from_bot:
+            _gm_note_recent_sender(gid, author_oid, _gm_nickname(message))
         for _me in _mentions_of(message):
             _moid = _mention_id(_me)
             _mrole = _role_of_obj(_me)
             if _moid and _mrole:
                 _note_member_role(gid, _moid, _mrole)
+            if (_moid and _mention_flag(_me, "is_you", "isYou") is not True
+                    and _mention_flag(_me, "bot", "is_bot", "isBot") is not True):
+                _gm_note_recent_sender(gid, _moid, _mention_name([_me], _moid))
     who_log = (
         _apply_role_prefix(
             from_name,
@@ -13802,6 +14180,7 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
     _sticker_pending.set(None)       # 每轮重新决定，上一轮挑的图绝不许漏到这一轮
     _sticker_lost.set(False)         # 本轮写下的标记到底发没发出去，由发送方收尾
     _reply_parts_ctx.set(None)       # 多条连发的分段结果（每轮独立）
+    _bot_punish_pending.set(None)    # bot 自主处置指令（每轮独立，默认开关关时恒为 None）
     if images and not incoming:
         incoming = "（发了张图）"
     conf = _llm_conf(_base_dir) if _base_dir else None
@@ -13847,6 +14226,13 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
         multi_on = _multi_reply_on(_base_dir) and str(key or "")[:1] in ("g", "p")
         if multi_on:
             msgs[0]["content"] = msgs[0]["content"] + chr(10) + chr(10) + _MULTI_REPLY_HINT
+        # bot 自主处置：群聊（且非违规警告生成）每轮都注入；禁言常开，踢人是否写进提示词
+        # 由该群 bot_kick_enabled 决定。私聊 / 频道不注入。
+        punish_on = bool(gid_key and not _in_gm_warn.get())
+        if punish_on:
+            kick_on = bool(group_admin_conf(botdir, gid_key).get("bot_kick_enabled"))
+            msgs[0]["content"] = (msgs[0]["content"] + chr(10) + chr(10)
+                                  + _gm_bot_punish_hint(kick_on))
         # 表情候选：只给「正常回复」注入（#搜 / #读 / 回时间 / 命令在 _reply 之前就分流了），
         # 频道的会话键是 c 开头、平台也没给频道侧的上传口子 → 只对群 g 和私聊 p 注入。
         hint, cands = _sticker_hint(botdir) if str(key or "")[:1] in ("g", "p") else ("", [])
@@ -13952,6 +14338,13 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
             log("本条不发：模型没有返回正文", appid, cat="错误",
                 detail="本条不发：模型返回空正文（reasoning_content 不回填，见上方丢弃日志）")
             return ""
+        # bot 自主处置：<punish .../> 只在开关打开时解析并剥离（发到群里前必须去掉）；
+        # 开关关闭时不解析、不剥离，保持零行为变化。
+        punish_cmd = None
+        if punish_on and text:
+            text, punish_cmd = _gm_parse_punish_tag(text)
+            if punish_cmd is not None:
+                _bot_punish_pending.set(punish_cmd)
         # 表情：<sticker>id</sticker> 先摘出来（剩下的正文照旧走清洗），id 再过候选 / 频率 / 冷却。
         # 标记本身永远不给用户看 —— 开关关掉时也照摘，只是不选图。
         sk = _STICKER_MARK_RE.search(text or "")
@@ -13979,6 +14372,9 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
                     _arc_reply_by_key(botdir, key, "（发了个表情）")
                     user_saved = True
                     log("表情：正文只剩标记，只发图（%s）" % pick["id"], appid, cat="回复", lv="detail")
+                    return ""
+                if punish_cmd is not None:
+                    log("群管理：回复只含自主处置标记，正文为空 → 只执行处置", appid, cat="判定", lv="detail")
                     return ""
                 log("出站清洗：内容为空，丢弃", appid, cat="回复")
                 return ""
@@ -14018,6 +14414,9 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
                     _arc_reply_by_key(botdir, key, "（发了个表情）")
                     user_saved = True
                     log("表情：正文只剩标记，只发图（%s）" % pick["id"], appid, cat="回复", lv="detail")
+                    return ""
+                if punish_cmd is not None:
+                    log("群管理：回复只含自主处置标记，正文为空 → 只执行处置", appid, cat="判定", lv="detail")
                     return ""
                 log("出站清洗：内容为空，丢弃", appid, cat="回复")
                 return ""

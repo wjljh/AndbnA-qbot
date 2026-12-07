@@ -36,6 +36,7 @@ import com.wjljh.andbna.local.GroupConfig
 import com.wjljh.andbna.local.GroupNames
 import com.wjljh.andbna.ui.component.BotFormSwitchRow
 import com.wjljh.andbna.ui.component.PanelArrowRow
+import com.wjljh.andbna.ui.component.PanelConfirmDialog
 import com.wjljh.andbna.ui.component.PanelDropdown
 import com.wjljh.andbna.ui.component.PanelEmptyState
 import com.wjljh.andbna.ui.component.PanelIconPillButton
@@ -269,6 +270,7 @@ private fun AdminRuleScreen(
     var stats by remember(gid) { mutableStateOf<GroupAdmin.Stats?>(null) }
     // 「自定义禁言…」摊开输入框的是第几级（-1 = 没有）
     var customStep by remember(gid) { mutableStateOf(-1) }
+    var confirmReset by remember(gid) { mutableStateOf(false) }
 
     LaunchedEffect(gid) {
         val (r, s) = withContext(Dispatchers.IO) {
@@ -305,6 +307,20 @@ private fun AdminRuleScreen(
         }
     }
 
+    fun resetCounts() {
+        scope.launch {
+            val err = withContext(Dispatchers.IO) {
+                GroupAdmin.resetViolations(ctx, appid, gid, name)
+            }
+            if (err == null) {
+                stats = withContext(Dispatchers.IO) { GroupAdmin.stats(ctx, appid, gid) }
+                AppToast.show("已重置本群违规次数")
+            } else {
+                AppToast.show(err)
+            }
+        }
+    }
+
     AdminShell(
         metrics = metrics,
         title = "群管理",
@@ -335,6 +351,13 @@ private fun AdminRuleScreen(
                 checked = r.warnEnabled,
                 onCheckedChange = { v -> edit { it.copy(warnEnabled = v) } },
                 icon = Icons.Filled.Speed,
+            )
+            AdminSwitchRow(
+                title = "允许 bot 主动踢人",
+                summary = "命中不确定时，bot 可自己踢人；禁言始终允许",
+                checked = r.botKickEnabled,
+                onCheckedChange = { v -> edit { it.copy(botKickEnabled = v) } },
+                icon = Icons.Filled.Tune,
             )
             HorizontalDivider(
                 modifier = Modifier.padding(vertical = 2.dp),
@@ -514,6 +537,17 @@ private fun AdminRuleScreen(
                 color = PanelColors.onSurfaceVariantSummary,
                 modifier = Modifier.padding(start = 4.dp),
             )
+            HorizontalDivider(
+                modifier = Modifier.padding(vertical = 2.dp),
+                thickness = PanelTokens.Divider,
+                color = PanelColors.dividerLine,
+            )
+            PanelArrowRow(
+                title = "重置次数",
+                summary = "清空本群累计次数和统计",
+                icon = MiuixIcons.Delete,
+                onClick = { confirmReset = true },
+            )
         }
 
         Text(
@@ -554,6 +588,18 @@ private fun AdminRuleScreen(
             }
         },
         onDismiss = { customStep = -1 },
+    )
+
+    PanelConfirmDialog(
+        show = confirmReset,
+        title = "重置违规次数",
+        body = "清空本群违规次数？清完从头再计。",
+        confirmLabel = "重置",
+        onConfirm = {
+            confirmReset = false
+            resetCounts()
+        },
+        onDismiss = { confirmReset = false },
     )
 }
 

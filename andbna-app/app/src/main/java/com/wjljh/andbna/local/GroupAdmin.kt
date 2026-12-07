@@ -4,6 +4,8 @@ import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.text.Normalizer
+import java.util.Locale
 
 /**
  * 群管理规则：<botdir>/group_admin/<group_openid>.json。
@@ -37,6 +39,10 @@ object GroupAdmin {
     /** 共享计数文件（运行侧写，这里只读）。 */
     const val STATS_FILE = "_stats.json"
 
+    /** 跨 bot 共享违规目录与文件名（与 Python _GM_SHARED 一致）。 */
+    const val SHARED_DIR = "group_admin_shared"
+    const val VIOLATIONS_FILE = "violations.json"
+
     /** 默认词库：契约里那一组。 */
     val DEFAULT_KEYWORDS = listOf("卖挂", "开挂", "外挂", "挂机脚本", "辅助脚本")
 
@@ -68,6 +74,8 @@ object GroupAdmin {
         val kickAt: Int = DEFAULT_KICK_AT,
         val warnEnabled: Boolean = true,
         val recallEnabled: Boolean = true,
+        /** bot 自主踢人：默认关。禁言不受它控制（常开）。 */
+        val botKickEnabled: Boolean = false,
         val welcome: Welcome = Welcome(),
     )
 
@@ -109,6 +117,8 @@ object GroupAdmin {
             else o.optBoolean("warn_enabled", base.warnEnabled),
             recallEnabled = if (o.isNull("recall_enabled")) base.recallEnabled
             else o.optBoolean("recall_enabled", base.recallEnabled),
+            botKickEnabled = if (o.isNull("bot_kick_enabled")) base.botKickEnabled
+            else o.optBoolean("bot_kick_enabled", base.botKickEnabled),
             // 本群文件里没有 welcome 就用 bot 级默认（「问候 › 进群欢迎」写的那份）
             welcome = if (o.isNull("welcome")) base.welcome
             else welcome(o.optJSONObject("welcome"), base.welcome),
@@ -133,6 +143,7 @@ object GroupAdmin {
             .put("kick_at", rule.kickAt.coerceIn(0, 99))
             .put("warn_enabled", rule.warnEnabled)
             .put("recall_enabled", rule.recallEnabled)
+            .put("bot_kick_enabled", rule.botKickEnabled)
             .put("welcome", welcomeJson(rule.welcome))
         return if (AtomicFile.write(file(ctx, appid, key), o.toString(2))) null
         else "写入 " + DIR + "/" + key + ".json 失败"
@@ -175,6 +186,69 @@ object GroupAdmin {
         val users = row.optInt("users", row.optInt("violators", 0))
         val hits = row.optInt("hits", row.optInt("count", 0))
         return Stats(users.coerceAtLeast(0), hits.coerceAtLeast(0))
+    }
+
+    private val AT_TAG_RE = Regex("<@!?[^>]*>")
+    private val WS_RE = Regex("\\s+")
+    private val UNDERSCORE_RE = Regex("_+")
+    private const val ZW_CHARS = "\u200b\u200c\u200d\ufeff\u2060"
+
+    /** 群名转共享目录名（与 Python _gm_slug 同口径）。 */
+    fun groupSlug(name: String): String {
+        var s = Normalizer.normalize(name, Normalizer.Form.NFKC)
+        s = AT_TAG_RE.replace(s, "")
+        s = WS_RE.replace(s, "").lowercase(Locale.ROOT)
+        for (ch in ZW_CHARS) s = s.replace(ch.toString(), "")
+        val sb = StringBuilder(s.length)
+        for (ch in s) {
+            sb.append(if (ch.isLetterOrDigit() || ch == '-' || ch == '_') ch else '_')
+        }
+        return UNDERSCORE_RE.replace(sb.toString(), "_").trim('_').take(60)
+    }
+
+    /**
+     * 清零本群两处违规计数：
+     *  · files/localbot/group_admin_shared/<群名>/violations.json（及本 bot 独立退化文件）
+     *  · files/localbot/<appid>/group_admin/_stats.json → <gid>.{users:0, hits:0}
+     * 返回 null = 成功，否则是给人看的原因。
+     */
+    fun resetViolations(ctx: Context, appid: String, gid: String, groupName: String = ""): String? {
+        val key = gid.trim()
+        if (key.isBlank()) return "没有群 openid，重置不了"
+        val resolvedName = groupName.trim().ifBlank {
+            GroupNames.load(ctx, appid)[key]?.name.orEmpty().trim()
+        }
+        val emptyViolations = JSONObject().put("users", JSONObject()).toString(2)
+        val targets = LinkedHashSet<File>()
+        if (resolvedName.isNotBlank()) {
+            val sharedRoot = File(BotHost.dataDir(ctx), SHARED_DIR)
+            val slug = groupSlug(resolvedName)
+            if (slug.isNotBlank()) {
+                targets.add(File(File(sharedRoot, slug), VIOLATIONS_FILE))
+            }
+            if (resolvedName != slug && !resolvedName.contains('/') && !resolvedName.contains('\\') &&
+                resolvedName != "." && resolvedName != ".."
+            ) {
+                val rawFile = File(File(sharedRoot, resolvedName), VIOLATIONS_FILE)
+                if (rawFile.isFile) targets.add(rawFile)
+            }
+        }
+        val localFile = File(dir(ctx, appid), key.take(64).ifBlank { "nogid" } + "." + VIOLATIONS_FILE)
+        if (localFile.isFile) targets.add(localFile)
+        for (vf in targets) {
+            if (vf.isFile && !AtomicFile.write(vf, emptyViolations)) {
+                return "重置失败：写盘没成功"
+            }
+        }
+        val statsFile = File(dir(ctx, appid), STATS_FILE)
+        val statsObj = if (statsFile.isFile) {
+            runCatching { JSONObject(statsFile.readText(Charsets.UTF_8)) }.getOrNull() ?: JSONObject()
+        } else {
+            JSONObject()
+        }
+        statsObj.put(key, JSONObject().put("users", 0).put("hits", 0))
+        return if (AtomicFile.write(statsFile, statsObj.toString(2))) null
+        else "重置失败：写盘没成功"
     }
 
     /** 判定方式归一：只认契约里的三个值，其余（含空串）按推荐的 keyword+model。 */
