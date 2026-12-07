@@ -10435,7 +10435,8 @@ _GM_BOT_PUNISH_HINT_HEAD = (
     "想处置就在回复末尾写一条标记（发出去前会自动剥离，群里看不到）：\n"
     '- 禁言：<punish action="mute" minutes=10 target="<昵称或@里的人>"/>（1~43200 分钟，最长 30 天）\n'
     '- 解禁：<punish action="unmute" target="<昵称或@里的人>"/>（有人被冤枉、或本人/群主要求解禁时用）\n'
-    "硬边界：群主和管理员一律不能动；目标必须是你确实知道是谁的成员，不确定就别写标记。\n"
+    "硬边界：群主和管理员一律不能动；目标必须是你确实知道是谁的成员，不确定就别写标记；\n"
+    "只有群主/管理员能让你处置别人（禁言别人、解禁、踢人），普通成员只能要求处置他自己。\n"
 )
 _GM_BOT_PUNISH_HINT_KICK = '- 踢出：<punish action="kick" target="<昵称或@里的人>"/>\n'
 _GM_BOT_PUNISH_HINT_TAIL = "标记发出去前会自动剥离，不会露到群里；正文照常写你想对群里说的话。"
@@ -12707,6 +12708,13 @@ async def _gm_unmute_request(appid, botdir, message, gid, text, trusted_at=False
     caller, _why = _gm_called_me(appid, botdir, message, gid, text, trusted_at)
     if not caller:
         return False
+    if not (_is_master_msg(botdir, gid, message) or _gm_is_admin(message)):
+        log("群管理：%s解禁请求被拒（要求者不是群主/管理员）" % _group_label(botdir, gid),
+            appid, cat="判定",
+            detail="群管理：自然语言解禁跳过（%s｜要求者=%s｜member_role=%s）→ 未发请求"
+            % (_group_label(botdir, gid), _oid8(_member_openid_of(message) or ""),
+               _gm_member_role(message) or "未知"))
+        return False
     oid, nick, src, why = _gm_resolve_punish_target(appid, botdir, gid, message, "",
                                                     reply_text=str(text or ""))
     if not oid:
@@ -13760,6 +13768,19 @@ async def _gm_exec_bot_punish(appid, botdir, message, gid, cmd, mid="", reply_te
                       str(mid or (_unique_msg_id(message)[1] if message is not None else "") or ""),
                       "没认出来要%s谁，@ 一下他（或引用他的消息）再说一遍" % verb)
         return False, {"reason": "unresolved", "why": resolve_why}
+
+    # 谁能要求处置谁：普通成员只能要求处置他自己；处置别人 / 解禁 / 踢出一律要群主·管理员
+    _req_oid = str(_member_openid_of(message) or "") if message is not None else ""
+    _req_priv = bool(message is not None and (
+        _is_master_msg(botdir, gid, message) or _gm_is_admin(message)))
+    _target_is_self = bool(_req_oid) and str(oid).upper() == _req_oid.upper()
+    _need_priv = action in ("kick", "unmute") or not _target_is_self
+    if _need_priv and not _req_priv:
+        log("群管理：%s自主%s未执行（要求者是普通成员，只能处置他自己）" % (glabel, verb),
+            appid, cat="判定",
+            detail="群管理：bot 自主处置跳过（%s｜action=%s｜target=%r→%s｜要求者=%s，非群主/管理员）"
+            "→ 未发请求" % (glabel, action, raw_target, _oid8(oid), _oid8(_req_oid)))
+        return False, {"reason": "requester_no_perm"}
 
     mentions = _mentions_of(message) if message is not None else []
     tgt_role = _lookup_member_role(botdir, oid, message=message, gid=gid,

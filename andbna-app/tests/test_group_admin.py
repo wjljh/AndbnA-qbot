@@ -2663,6 +2663,60 @@ def case_self_mute():
         check("SM14 认不出解禁谁 → 不猜，回一句让他 @ / 引用",
               done13 is True and any("没认出来要解禁谁" in s for s in said13),
               "said=%s" % (said13,))
+
+        # SM15 普通成员 @ 别人让禁言他 → 不执行；管理员同样的话 → 执行
+        reset()
+        write_owner(d)
+        write_admin(d, GID_A)
+        write_names(d, GID_A)
+        br._member_roles.clear()
+        mem_mentions = [{"id": TARGET, "member_openid": TARGET, "username": "甲"},
+                        {"id": SELF_OID, "member_openid": SELF_OID, "is_you": True}]
+        m15a = FakeMsg("sm15a", "@我 禁言甲 10 分钟", FakeAuthor(HUMAN, "路人"), GID_A,
+                       role="member", mentions=mem_mentions)
+        ok15a, info15a = asyncio.run(br._gm_exec_bot_punish(
+            BOT_A, d, m15a, GID_A, {"action": "mute", "minutes": "10", "target": "甲"}, mid="sm15a"))
+        posts15a = [c for c in API.http.calls if "restrict_chat_setting" in c[1]]
+        m15b = FakeMsg("sm15b", "@我 禁言甲 10 分钟", FakeAuthor(HUMAN, "管理甲"), GID_A,
+                       role="admin", mentions=mem_mentions)
+        ok15b, _i15b = asyncio.run(br._gm_exec_bot_punish(
+            BOT_A, d, m15b, GID_A, {"action": "mute", "minutes": "10", "target": "甲"}, mid="sm15b"))
+        posts15b = [c for c in API.http.calls if "restrict_chat_setting" in c[1]]
+        check("SM15 禁言别人：普通成员要求不执行，管理员要求执行",
+              ok15a is False and info15a.get("reason") == "requester_no_perm" and not posts15a
+              and ok15b is True and len(posts15b) == 1
+              and posts15b[0][3]["members"][0]["member_openid"] == TARGET,
+              "a=(%s,%s,%d) b=(%s,%d)" % (ok15a, info15a.get("reason"), len(posts15a),
+                                          ok15b, len(posts15b)))
+
+        # SM16 普通成员要求解禁 → 不执行（解禁只给群主/管理员）
+        reset()
+        write_owner(d)
+        write_admin(d, GID_A)
+        write_names(d, GID_A)
+        br._GM_LAST_PUNISHED[GID_A] = TARGET
+        m16 = FakeMsg("sm16", "@我 给他解禁", FakeAuthor(HUMAN, "路人"), GID_A, role="member",
+                      mentions=[{"id": SELF_OID, "member_openid": SELF_OID, "is_you": True}])
+        done16 = asyncio.run(br._gm_unmute_request(BOT_A, d, m16, GID_A, m16.content))
+        posts16 = [c for c in API.http.calls if "restrict_chat_setting" in c[1]]
+        check("SM16 普通成员要求解禁 → 不执行、不发请求",
+              done16 is False and not posts16,
+              "done=%s posts=%d" % (done16, len(posts16)))
+
+        # SM17 普通成员踢人（哪怕踢自己）→ 不执行；管理员踢别人 → 执行
+        reset()
+        write_owner(d)
+        write_admin(d, GID_A, bot_kick_enabled=True)
+        write_names(d, GID_A)
+        br._member_roles.clear()
+        m17a = FakeMsg("sm17a", "@我 踢了甲", FakeAuthor(HUMAN, "路人"), GID_A, role="member",
+                       mentions=mem_mentions)
+        ok17a, info17a = asyncio.run(br._gm_exec_bot_punish(
+            BOT_A, d, m17a, GID_A, {"action": "kick", "target": "甲"}, mid="sm17a"))
+        kicks17 = [c for c in API.http.calls if "batch_remove_members" in c[1]]
+        check("SM17 踢人：普通成员要求不执行（踢人也只给群主/管理员）",
+              ok17a is False and info17a.get("reason") == "requester_no_perm" and not kicks17,
+              "a=(%s,%s,%d)" % (ok17a, info17a.get("reason"), len(kicks17)))
     finally:
         br._GM_SELF_NOTE.clear()
         br._GM_SELF_DONE.clear()
@@ -2802,9 +2856,11 @@ def case_bot_punish():
         write_admin(d, GID_A, bot_kick_enabled=True)
         write_names(d, GID_A)
         br._member_roles.clear()
-        next_out[0] = '违规严重，移出本群。<punish action="kick" target="苏"/>'
+        next_out[0] = '违规严重，移出本群。<punish action="kick" target="甲"/>'
         del captured[:]
-        msg3 = FakeMsg("bp3", "发外挂链接", FakeAuthor(HUMAN, "苏"), GID_A)
+        msg3 = FakeMsg("bp3", "发外挂链接", FakeAuthor(HUMAN, "苏"), GID_A, role="admin",
+                       mentions=[{"id": TARGET, "member_openid": TARGET, "username": "甲"},
+                                 {"id": SELF_OID, "member_openid": SELF_OID, "is_you": True}])
         out3 = asyncio.run(br._group_send(BOT_A, d, msg3, GID_A, "", "发外挂链接"))
         kicks3 = [(p, b) for (m, p, _a, b) in API.http.calls
                   if m == "POST" and p.endswith("batch_remove_members")]
@@ -2813,7 +2869,7 @@ def case_bot_punish():
         check("BP3 踢人开关开：能力说明含踢出、标记剥离、真调 batch_remove_members 并记日志",
               "踢出：" in sys3 and "<punish" not in out3
               and sent3 and all("<punish" not in s for s in sent3)
-              and len(kicks3) == 1 and kicks3[0][1] == {"member_openids": [HUMAN]}
+              and len(kicks3) == 1 and kicks3[0][1] == {"member_openids": [TARGET]}
               and any("自主踢出" in x and "成功" in x for x in slogs()),
               "has_kick_line=%s sent=%s kicks=%s" % ("踢出：" in sys3, sent3, kicks3))
 
@@ -2822,10 +2878,12 @@ def case_bot_punish():
         write_llm()
         write_admin(d, GID_A, bot_kick_enabled=True)
         write_names(d, GID_A)
-        msg3 = FakeMsg("bp3", "超长禁言", FakeAuthor(HUMAN, "苏"), GID_A)
+        msg3 = FakeMsg("bp3", "超长禁言", FakeAuthor(HUMAN, "苏"), GID_A, role="admin",
+                       mentions=[{"id": TARGET, "member_openid": TARGET, "username": "甲"},
+                                 {"id": SELF_OID, "member_openid": SELF_OID, "is_you": True}])
         ok3, _info3 = asyncio.run(br._gm_exec_bot_punish(
             BOT_A, d, msg3, GID_A,
-            {"action": "mute", "minutes": "99999", "target": "苏"}, mid="bp3"))
+            {"action": "mute", "minutes": "99999", "target": "甲"}, mid="bp3"))
         mutes3 = [(a, b) for (m, p, a, b) in API.http.calls
                   if m == "POST" and p.endswith("restrict_chat_setting")]
         exp3 = expire_ts(mutes3[0][1] if mutes3 else None)
@@ -2918,8 +2976,10 @@ def case_bot_punish():
         write_names(d, GID_A)
         br._member_roles.clear()
         API.http.fail = {"batch_remove_members": ForbiddenError("操作失败, 机器人已经关闭操作权限", 40103011)}
-        next_out[0] = '违规严重，移出本群。<punish action="kick" target="苏"/>'
-        msg7 = FakeMsg("bp7", "发外挂链接", FakeAuthor(HUMAN, "苏"), GID_A)
+        next_out[0] = '违规严重，移出本群。<punish action="kick" target="甲"/>'
+        msg7 = FakeMsg("bp7", "发外挂链接", FakeAuthor(HUMAN, "苏"), GID_A, role="admin",
+                       mentions=[{"id": TARGET, "member_openid": TARGET, "username": "甲"},
+                                 {"id": SELF_OID, "member_openid": SELF_OID, "is_you": True}])
         out7 = asyncio.run(br._group_send(BOT_A, d, msg7, GID_A, "", "发外挂链接"))
         kicks7 = [c for c in API.http.calls if c[1].endswith("batch_remove_members")]
         sent7 = sent_texts()
@@ -2937,14 +2997,16 @@ def case_bot_punish():
         write_admin(d, GID_A, bot_kick_enabled=True)
         write_names(d, GID_A)
         br._member_roles.clear()
-        next_out[0] = '<punish action="kick" target="苏"/>'
-        msg8 = FakeMsg("bp8", "继续刷挂", FakeAuthor(HUMAN, "苏"), GID_A)
+        next_out[0] = '<punish action="kick" target="甲"/>'
+        msg8 = FakeMsg("bp8", "继续刷挂", FakeAuthor(HUMAN, "苏"), GID_A, role="admin",
+                       mentions=[{"id": TARGET, "member_openid": TARGET, "username": "甲"},
+                                 {"id": SELF_OID, "member_openid": SELF_OID, "is_you": True}])
         out8 = asyncio.run(br._group_send(BOT_A, d, msg8, GID_A, "", "继续刷挂"))
         kicks8 = [(p, b) for (m, p, _a, b) in API.http.calls
                   if m == "POST" and p.endswith("batch_remove_members")]
         check("BP9 仅含标记的自主踢人：不发空正文、成功调用 batch_remove_members 并记日志",
               out8 == "" and len(API.sent) == 0
-              and len(kicks8) == 1 and kicks8[0][1] == {"member_openids": [HUMAN]}
+              and len(kicks8) == 1 and kicks8[0][1] == {"member_openids": [TARGET]}
               and any("自主踢出" in x and "成功" in x for x in slogs()),
               "sent=%d kicks=%s" % (len(API.sent), kicks8))
 
