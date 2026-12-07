@@ -2717,6 +2717,36 @@ def case_self_mute():
         check("SM17 踢人：普通成员要求不执行（踢人也只给群主/管理员）",
               ok17a is False and info17a.get("reason") == "requester_no_perm" and not kicks17,
               "a=(%s,%s,%d)" % (ok17a, info17a.get("reason"), len(kicks17)))
+
+        # SM18 身份落盘：新成员第一次被记到就立刻写盘（含身份），冷启动能灌回角色缓存
+        reset()
+        write_owner(d)
+        write_admin(d, GID_A)
+        write_names(d, GID_A)
+        br._gm_members_pending.clear()
+        br._gm_members_last.clear()
+        br._gm_members_seeded.clear()
+        br._member_roles.clear()
+        try:
+            os.remove(br._gm_members_path(d, GID_A))
+        except OSError:
+            pass
+        br._gm_members_note(d, GID_A, "NEWBIE_OID_9", "新来的", "admin")
+        disk18 = json.load(open(br._gm_members_path(d, GID_A), encoding="utf-8"))
+        rec18 = disk18.get("NEWBIE_OID_9") or []
+        br._member_roles.clear()
+        br._gm_members_seed_roles(d, GID_A)
+        role18 = br._lookup_member_role(BOT_A, "NEWBIE_OID_9", gid=GID_A)
+        check("SM18 新成员第一次出现即落盘（昵称+身份），冷启动把身份灌回角色缓存",
+              len(rec18) == 3 and rec18[1] == "新来的" and rec18[2] == "admin"
+              and role18 == "admin",
+              "rec=%s role=%r" % (rec18, role18))
+        try:
+            os.remove(br._gm_members_path(d, GID_A))
+        except OSError:
+            pass
+        br._gm_members_seeded.clear()
+        br._member_roles.clear()
     finally:
         br._GM_SELF_NOTE.clear()
         br._GM_SELF_DONE.clear()
