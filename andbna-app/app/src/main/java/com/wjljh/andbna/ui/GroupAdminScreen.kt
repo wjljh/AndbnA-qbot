@@ -3,16 +3,9 @@ package com.wjljh.andbna.ui
 import android.util.Log
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Forum
 import androidx.compose.material.icons.filled.Notes
@@ -34,36 +27,37 @@ import androidx.compose.ui.unit.sp
 import com.wjljh.andbna.local.GroupAdmin
 import com.wjljh.andbna.local.GroupConfig
 import com.wjljh.andbna.local.GroupNames
-import com.wjljh.andbna.ui.component.BotFormSwitchRow
-import com.wjljh.andbna.ui.component.PanelArrowRow
+import com.wjljh.andbna.ui.component.AppToast
 import com.wjljh.andbna.ui.component.PanelConfirmDialog
-import com.wjljh.andbna.ui.component.PanelDropdown
 import com.wjljh.andbna.ui.component.PanelEmptyState
 import com.wjljh.andbna.ui.component.PanelIconPillButton
-import com.wjljh.andbna.ui.component.PanelListRow
-import com.wjljh.andbna.ui.component.AppToast
 import com.wjljh.andbna.ui.component.PanelNotice
 import com.wjljh.andbna.ui.component.PanelPillRow
 import com.wjljh.andbna.ui.component.PanelPrimaryButton
 import com.wjljh.andbna.ui.component.PanelSecondaryButton
 import com.wjljh.andbna.ui.component.PanelTextField
 import com.wjljh.andbna.ui.component.PanelTokens
+import com.wjljh.andbna.ui.component.PrefArrowRow
+import com.wjljh.andbna.ui.component.PrefBasicRow
+import com.wjljh.andbna.ui.component.PrefCardContent
+import com.wjljh.andbna.ui.component.PrefDivider
+import com.wjljh.andbna.ui.component.PrefDropdownRow
+import com.wjljh.andbna.ui.component.PrefFooterHint
+import com.wjljh.andbna.ui.component.PrefNote
+import com.wjljh.andbna.ui.component.PrefSection
+import com.wjljh.andbna.ui.component.PrefSwitchRow
+import com.wjljh.andbna.ui.component.SecondaryPrefScaffold
 import com.wjljh.andbna.ui.component.miuix.EditText
 import com.wjljh.andbna.ui.util.PredictiveBackGate
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import top.yukonga.miuix.kmp.basic.HorizontalDivider
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.IconButton
-import top.yukonga.miuix.kmp.basic.Scaffold
-import top.yukonga.miuix.kmp.basic.Switch
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
-import top.yukonga.miuix.kmp.basic.TopAppBar
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.extended.Add
-import top.yukonga.miuix.kmp.icon.extended.Back
 import top.yukonga.miuix.kmp.icon.extended.Delete
 import top.yukonga.miuix.kmp.layout.DialogMotion
 import top.yukonga.miuix.kmp.nav.core.NavDisplay
@@ -182,42 +176,46 @@ private fun AdminListPage(
     onPick: (String) -> Unit,
     onBack: () -> Unit,
 ) {
-    AdminShell(
+    SecondaryPrefScaffold(
         metrics = metrics,
         title = "群管理",
         subtitle = "AppID " + appid,
         onBack = onBack,
     ) {
         // 使用前提：常驻、不折叠（这些是平台/群主那边的权限，不是这边的开关）
-        SectionCard(metrics, title = PREREQ_TITLE, gap = 8.dp) {
-            Text(
-                text = PREREQ_INTRO,
-                fontSize = 13.sp,
-                color = PanelColors.onSurface,
-            )
-            PREREQ_ITEMS.forEach { line ->
+        PrefSection(title = PREREQ_TITLE) {
+            PrefCardContent(gap = 8.dp) {
                 Text(
-                    text = line,
+                    text = PREREQ_INTRO,
                     fontSize = 13.sp,
-                    color = PanelColors.onSurfaceVariantSummary,
+                    color = PanelColors.onSurface,
                 )
+                PREREQ_ITEMS.forEach { line ->
+                    Text(
+                        text = line,
+                        fontSize = 13.sp,
+                        color = PanelColors.onSurfaceVariantSummary,
+                    )
+                }
             }
         }
 
         if (loaded && rows.isEmpty()) {
-            SectionCard(metrics) {
-                PanelEmptyState(
-                    icon = Icons.Filled.Forum,
-                    title = "还没有记录到群",
-                    body = "让 bot 在群里被 @ 一次，再回来就能挑群设规则。",
-                )
+            PrefSection {
+                PrefCardContent {
+                    PanelEmptyState(
+                        icon = Icons.Filled.Forum,
+                        title = "还没有记录到群",
+                        body = "让 bot 在群里被 @ 一次，再回来就能挑群设规则。",
+                    )
+                }
             }
         }
 
         if (rows.isNotEmpty()) {
-            SectionCard(metrics, title = "群 · " + rows.size, gap = 10.dp) {
+            PrefSection(title = "群 · " + rows.size) {
                 rows.forEach { row ->
-                    PanelArrowRow(
+                    PrefArrowRow(
                         title = adminGroupTitle(row.gid, names[row.gid]),
                         summary = adminGroupStatus(row),
                         icon = Icons.Filled.Forum,
@@ -282,7 +280,7 @@ private fun AdminRuleScreen(
     }
     val r = rule
     if (r == null) {
-        AdminShell(metrics, "群管理", adminGroupTitle(gid, null), onBack) {
+        SecondaryPrefScaffold(metrics, "群管理", adminGroupTitle(gid, null), onBack) {
             PanelNotice("读规则…")
         }
         return
@@ -321,7 +319,7 @@ private fun AdminRuleScreen(
         }
     }
 
-    AdminShell(
+    SecondaryPrefScaffold(
         metrics = metrics,
         title = "群管理",
         subtitle = if (name.isBlank()) "群 " + gid.take(8) else name + " · " + gid.take(8),
@@ -329,8 +327,8 @@ private fun AdminRuleScreen(
     ) {
         // ① 开关 + 判定方式：同一张卡里两段（细线分隔）。
         //    以前「判定方式」自己一张卡（卡里只有一个下拉），一屏五张卡就是这么堆出来的。
-        SectionCard(metrics, title = "开关与判定", gap = 10.dp) {
-            AdminSwitchRow(
+        PrefSection(title = "开关与判定") {
+            PrefSwitchRow(
                 title = "启用本群管理",
                 summary = if (r.enabled) "开启 · 命中就按下面的阶梯处理"
                 else "关闭 · 这个群不管，规则还留着",
@@ -338,39 +336,34 @@ private fun AdminRuleScreen(
                 onCheckedChange = { v -> edit { it.copy(enabled = v) } },
                 icon = Icons.Filled.Notes,
             )
-            AdminSwitchRow(
+            PrefSwitchRow(
                 title = "命中后撤回该消息",
                 summary = if (r.recallEnabled) "开启 · 先撤那条违规消息" else "关闭 · 只警告，消息留在群里",
                 checked = r.recallEnabled,
                 onCheckedChange = { v -> edit { it.copy(recallEnabled = v) } },
                 icon = Icons.Filled.Tune,
             )
-            AdminSwitchRow(
+            PrefSwitchRow(
                 title = "撤回后 @ 对方警告",
                 summary = if (r.warnEnabled) "开启 · 撤回后在群里 @ 他一句" else "关闭 · 不 @ 也不说话，只处罚",
                 checked = r.warnEnabled,
                 onCheckedChange = { v -> edit { it.copy(warnEnabled = v) } },
                 icon = Icons.Filled.Speed,
             )
-            AdminSwitchRow(
+            PrefSwitchRow(
                 title = "允许 bot 主动踢人",
-                summary = "命中不确定时，bot 可自己踢人；禁言始终允许",
+                summary = "注意：踢人具有不确定性，谨慎给予该权限",
                 checked = r.botKickEnabled,
                 onCheckedChange = { v -> edit { it.copy(botKickEnabled = v) } },
                 icon = Icons.Filled.Tune,
             )
-            HorizontalDivider(
-                modifier = Modifier.padding(vertical = 2.dp),
-                thickness = PanelTokens.Divider,
-                color = PanelColors.dividerLine,
-            )
+            PrefDivider()
             val modeIdx = modeIndex(r.mode)
             val emptyKeywords = r.keywords.isEmpty() && r.mode != GroupAdmin.MODE_MODEL
-            PanelDropdown(
-                insideMargin = PanelTokens.PrefInside,
+            PrefDropdownRow(
                 title = "怎么判定违规",
                 summary = MODE_SUMMARIES[modeIdx],
-                startAction = { RowIcon(Icons.Filled.Forum, PanelColors.onSurfaceVariantSummary) },
+                icon = Icons.Filled.Forum,
                 items = MODE_LABELS,
                 selectedIndex = modeIdx,
                 onSelectedIndexChange = { i ->
@@ -391,78 +384,76 @@ private fun AdminRuleScreen(
                     }
                 },
             )
-            Text(
+            PrefNote(
                 text = if (emptyKeywords) {
                     "词库为空：添加关键词或改用「只用模型」"
                 } else {
                     MODE_HINTS[modeIdx]
                 },
-                fontSize = 13.sp,
                 color = if (emptyKeywords) PanelColors.error
                 else PanelColors.onSurfaceVariantSummary,
-                modifier = Modifier.padding(start = 4.dp),
             )
         }
 
         // ③ 关键词：一行一个词 + 删除按钮 + 底部「添加关键词」
-        SectionCard(metrics, title = "关键词 · " + r.keywords.size + " 个", gap = 6.dp) {
-            if (r.keywords.isEmpty()) {
-                Text(
-                    text = "词库为空：点下面「添加关键词」添加",
-                    fontSize = 13.sp,
-                    color = PanelColors.onSurfaceVariantSummary,
-                    modifier = Modifier.padding(start = 4.dp, bottom = 4.dp),
-                )
-            }
-            r.keywords.forEachIndexed { i, word ->
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    PanelTextField(
-                        value = word,
-                        onValueChange = { v ->
-                            edit { cur ->
-                                if (i in cur.keywords.indices) {
-                                    cur.copy(keywords = cur.keywords.toMutableList().also { it[i] = v })
-                                } else cur
-                            }
-                        },
-                        label = "关键词 " + (i + 1),
-                        modifier = Modifier.weight(1f),
+        PrefSection(title = "关键词 · " + r.keywords.size + " 个") {
+            PrefCardContent(gap = 8.dp) {
+                if (r.keywords.isEmpty()) {
+                    Text(
+                        text = "词库为空：点下面「添加关键词」添加",
+                        fontSize = 13.sp,
+                        color = PanelColors.onSurfaceVariantSummary,
                     )
-                    IconButton(
-                        onClick = {
-                            edit { cur ->
-                                if (i in cur.keywords.indices) {
-                                    cur.copy(keywords = cur.keywords.toMutableList().also { it.removeAt(i) })
-                                } else cur
-                            }
-                        },
-                    ) {
-                        Icon(
-                            imageVector = MiuixIcons.Delete,
-                            contentDescription = "删除此关键词",
-                            tint = PanelColors.error,
+                }
+                r.keywords.forEachIndexed { i, word ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        PanelTextField(
+                            value = word,
+                            onValueChange = { v ->
+                                edit { cur ->
+                                    if (i in cur.keywords.indices) {
+                                        cur.copy(keywords = cur.keywords.toMutableList().also { it[i] = v })
+                                    } else cur
+                                }
+                            },
+                            label = "关键词 " + (i + 1),
+                            modifier = Modifier.weight(1f),
                         )
+                        IconButton(
+                            onClick = {
+                                edit { cur ->
+                                    if (i in cur.keywords.indices) {
+                                        cur.copy(keywords = cur.keywords.toMutableList().also { it.removeAt(i) })
+                                    } else cur
+                                }
+                            },
+                        ) {
+                            Icon(
+                                imageVector = MiuixIcons.Delete,
+                                contentDescription = "删除此关键词",
+                                tint = PanelColors.error,
+                            )
+                        }
                     }
                 }
-            }
-            PanelPillRow {
-                PanelIconPillButton(
-                    text = "添加关键词",
-                    icon = MiuixIcons.Add,
-                    onClick = { edit { it.copy(keywords = it.keywords + "") } },
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                PanelPillRow {
+                    PanelIconPillButton(
+                        text = "添加关键词",
+                        icon = MiuixIcons.Add,
+                        onClick = { edit { it.copy(keywords = it.keywords + "") } },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
             }
         }
 
         // ④ 惩罚阶梯：每级一行（第 N 次 → 禁言 X 分钟），末尾一行「踢出群（含不踢出）」
-        SectionCard(metrics, title = "惩罚阶梯", gap = 10.dp) {
+        PrefSection(title = "惩罚阶梯") {
             r.steps.forEachIndexed { i, step ->
-                PanelDropdown(
-                    insideMargin = PanelTokens.PrefInside,
+                PrefDropdownRow(
                     title = "第 " + step.n + " 次",
                     summary = "禁言 " + muteText(step.muteMin) + " · 点这里改，最后一项是删掉",
-                    startAction = { RowIcon(Icons.Filled.Speed, PanelColors.onSurfaceVariantSummary) },
+                    icon = Icons.Filled.Speed,
                     items = muteItems(step.muteMin),
                     selectedIndex = muteIndexOf(step.muteMin),
                     onSelectedIndexChange = { sel ->
@@ -490,33 +481,35 @@ private fun AdminRuleScreen(
                     },
                 )
             }
-            PanelPillRow {
-                PanelIconPillButton(
-                    text = "添加一级",
-                    icon = MiuixIcons.Add,
-                    onClick = {
-                        edit { cur ->
-                            val next = (cur.steps.maxOfOrNull { it.n } ?: 0) + 1
-                            cur.copy(
-                                steps = renumber(
-                                    cur.steps + GroupAdmin.Step(
-                                        n = next,
-                                        muteMin = cur.steps.lastOrNull()?.muteMin ?: 10,
+            PrefCardContent {
+                PanelPillRow {
+                    PanelIconPillButton(
+                        text = "添加一级",
+                        icon = MiuixIcons.Add,
+                        onClick = {
+                            edit { cur ->
+                                val next = (cur.steps.maxOfOrNull { it.n } ?: 0) + 1
+                                cur.copy(
+                                    steps = renumber(
+                                        cur.steps + GroupAdmin.Step(
+                                            n = next,
+                                            muteMin = cur.steps.lastOrNull()?.muteMin ?: 10,
+                                        ),
                                     ),
-                                ),
-                            )
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                                )
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
             }
+            PrefDivider()
             // 踢出群：可选「不踢出」（kick_at = 0）或第 1~10 次移出本群
-            PanelDropdown(
-                insideMargin = PanelTokens.PrefInside,
+            PrefDropdownRow(
                 title = "踢出群",
                 summary = if (r.kickAt <= 0) "不踢出，只按上面禁言"
                 else "累计第 " + r.kickAt + " 次移出本群",
-                startAction = { RowIcon(Icons.Filled.Notes, PanelColors.onSurfaceVariantSummary) },
+                icon = Icons.Filled.Notes,
                 items = KICK_LABELS,
                 selectedIndex = r.kickAt.coerceIn(0, KICK_LABELS.size - 1),
                 onSelectedIndexChange = { i -> edit { it.copy(kickAt = i) } },
@@ -524,25 +517,16 @@ private fun AdminRuleScreen(
         }
 
         // ⑤ 该群的累计统计（共享计数文件读得到才有数，读不到显示「—」）
-        SectionCard(metrics, title = "近期违规", gap = 6.dp) {
+        PrefSection(title = "近期违规") {
             val s = stats
-            PanelListRow(
+            PrefBasicRow(
                 title = if (s == null) "—" else s.users.toString() + " 人 / 共 " + s.hits + " 次",
-                meta = if (s == null) "还没统计到这一行，跑一阵就有了"
+                summary = if (s == null) "还没统计到这一行，跑一阵就有了"
                 else "本群最近统计：group_admin/_stats.json",
             )
-            Text(
-                text = "这一页改规则，不动计数",
-                fontSize = 13.sp,
-                color = PanelColors.onSurfaceVariantSummary,
-                modifier = Modifier.padding(start = 4.dp),
-            )
-            HorizontalDivider(
-                modifier = Modifier.padding(vertical = 2.dp),
-                thickness = PanelTokens.Divider,
-                color = PanelColors.dividerLine,
-            )
-            PanelArrowRow(
+            PrefNote(text = "这一页改规则，不动计数")
+            PrefDivider()
+            PrefArrowRow(
                 title = "重置次数",
                 summary = "清空本群累计次数和统计",
                 icon = MiuixIcons.Delete,
@@ -550,12 +534,7 @@ private fun AdminRuleScreen(
             )
         }
 
-        Text(
-            text = "权限不够时会降级成「撤回 + 警告」",
-            fontSize = 13.sp,
-            color = PanelColors.onSurfaceVariantSummary,
-            modifier = Modifier.padding(start = 4.dp),
-        )
+        PrefFooterHint(text = "权限不够时会降级成「撤回 + 警告」")
 
         PanelPillRow {
             PanelPrimaryButton(text = "保存", onClick = { save() }, modifier = Modifier.weight(1f))
@@ -657,76 +636,6 @@ private fun MuteCustomDialog(
             }
         },
     )
-}
-
-/**
- * 页面外壳：miuix / material 两套 body（顶栏与底色各归自己的设计语言），
- * 中间的内容区共用同一份 [content]。
- */
-@Composable
-private fun AdminShell(
-    metrics: Metrics,
-    title: String,
-    subtitle: String,
-    onBack: () -> Unit,
-    content: @Composable ColumnScope.() -> Unit,
-) {
-    Scaffold(
-        containerColor = MiuixTheme.colorScheme.surface,
-        topBar = {
-            TopAppBar(
-                title = title,
-                largeTitle = title,
-                subtitle = subtitle,
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(
-                            imageVector = MiuixIcons.Back,
-                            contentDescription = "返回",
-                            tint = MiuixTheme.colorScheme.onBackground,
-                        )
-                    }
-                },
-            )
-        },
-    ) { pad ->
-        Column(
-            Modifier
-                .fillMaxSize()
-                .padding(pad)
-                .verticalScroll(rememberScrollState()),
-        ) {
-            PageColumn(metrics) { content() }
-        }
-    }
-}
-
-/** 开关行：miuix / material 两套（material 用 M3Switch，miuix 走 kit 的 [Switch]）。 */
-@Composable
-private fun AdminSwitchRow(
-    title: String,
-    summary: String,
-    checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit,
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = PanelColors.onSurfaceVariantSummary,
-            modifier = Modifier.width(24.dp),
-        )
-        Spacer(Modifier.width(12.dp))
-        Column(Modifier.weight(1f)) {
-            BotFormSwitchRow(
-                title = title,
-                summary = summary,
-                checked = checked,
-                onCheckedChange = onCheckedChange,
-            )
-        }
-    }
 }
 
 /** 群列表页顶部那张「使用前提」卡的标题与文案（逐字照用户给的稿，别改写语气）。 */

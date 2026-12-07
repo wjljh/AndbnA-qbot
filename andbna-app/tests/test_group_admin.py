@@ -3019,7 +3019,7 @@ def case_bot_punish():
               "bot_kick_enabled" in kt_admin and "fun resetViolations" in kt_admin
               and "group_admin_shared" in kt_admin and "violations.json" in kt_admin
               and "允许 bot 主动踢人" in kt_ui
-              and "命中不确定时，bot 可自己踢人；禁言始终允许" in kt_ui
+              and "注意：踢人具有不确定性，谨慎给予该权限" in kt_ui
               and "重置次数" in kt_ui and "已重置本群违规次数" in kt_ui
               and "PanelConfirmDialog" in kt_ui,
               "kotlin contract")
