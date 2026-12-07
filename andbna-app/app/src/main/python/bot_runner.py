@@ -13512,8 +13512,9 @@ def _gm_parse_punish_tag(text):
 # ── 群成员昵称表：冷启动后按昵称/前缀认人（每分钟最多落盘一次）──────
 _GM_MEMBERS_FLUSH_SEC = 60.0
 _GM_MEMBERS_MAX = 800
-_gm_members_pending = {}   # (botdir, gid) -> {OID: [oid, nick]}
+_gm_members_pending = {}   # (botdir, gid) -> {OID: [oid, nick, role]}
 _gm_members_last = {}      # (botdir, gid) -> ts
+_gm_members_seeded = set() # (botdir, gid)：冷启动灌过一次身份
 
 
 def _gm_members_path(botdir, gid):
@@ -13526,30 +13527,61 @@ def _gm_members_load(botdir, gid):
 
 
 def _gm_members_known(botdir, gid):
-    """→ [(oid, nick)]：这个群见过的成员（昵称表）。"""
+    """→ [(oid, nick, role)]：这个群记下来的成员（昵称表，身份可能为空）。"""
     out = []
     for k, v in (_gm_members_load(botdir, gid) or {}).items():
         if isinstance(v, list) and len(v) >= 2:
-            out.append((str(v[0] or k), str(v[1] or "")))
+            out.append((str(v[0] or k), str(v[1] or ""),
+                        str(v[2] or "") if len(v) > 2 else ""))
         elif isinstance(v, str) and v:
-            out.append((str(k), v))
+            out.append((str(k), v, ""))
     return out
 
 
-def _gm_members_note(botdir, gid, oid, nick):
-    """记一条「谁在这个群叫什么」；同一群 60 秒内最多落盘一次，冷启动靠它按昵称认人。"""
+def _gm_members_seed_roles(botdir, gid):
+    """冷启动：把落盘的身份灌回内存角色缓存（每个 (botdir, gid) 只做一次）。"""
+    key = (str(botdir or ""), str(gid or ""))
+    if key in _gm_members_seeded:
+        return
+    _gm_members_seeded.add(key)
+    for oid, _nick, role in _gm_members_known(botdir, gid):
+        if role:
+            _note_member_role(gid, oid, role)
+
+
+def _gm_members_note(botdir, gid, oid, nick, role=""):
+    """记一条「谁在这个群叫什么、什么身份」。
+
+    没见过的成员第一次被记到就立刻落盘（用户要的「第一次就记住」）；
+    已知成员改名之类走 60 秒合并窗口，别每条消息都写盘。
+    """
     b = str(botdir or "").strip()
     gid, oid, nick = str(gid or "").strip(), str(oid or "").strip(), str(nick or "").strip()
-    if not (b and gid and oid and nick):
+    role = str(role or "").strip().lower()
+    if role not in _VALID_MEMBER_ROLES:
+        role = ""
+    if not (b and gid and oid):
         return
-    key = (b, gid)
     now = time.time()
+    key = (b, gid)
+    up = oid.upper()
     with _gm_lock:
-        _gm_members_pending.setdefault(key, {})[oid.upper()] = [oid, nick]
-        if now - float(_gm_members_last.get(key) or 0.0) < _GM_MEMBERS_FLUSH_SEC:
+        pend = _gm_members_pending.setdefault(key, {})
+        prev = pend.get(up)
+        if prev is None:
+            disk = _gm_members_load(b, gid) or {}
+            prev = disk.get(up)
+        known = bool(prev)
+        keep_role = role or (str(prev[2] or "") if isinstance(prev, list) and len(prev) > 2 else "")
+        keep_nick = nick or (str(prev[1] or "") if isinstance(prev, list) and len(prev) > 1 else "")
+        if not (keep_nick or keep_role):
+            return
+        pend[up] = [oid, keep_nick, keep_role]
+        first_sight = not known
+        if not first_sight and (now - float(_gm_members_last.get(key) or 0.0)) < _GM_MEMBERS_FLUSH_SEC:
             return
         _gm_members_last[key] = now
-        snap = dict(_gm_members_pending.get(key) or {})
+        snap = dict(pend)
         _gm_members_pending[key] = {}
     cur = _gm_members_load(b, gid)
     cur.update(snap)
@@ -13735,7 +13767,7 @@ def _gm_resolve_punish_target(appid, botdir, gid, message, target, reply_text=""
             recent[aoid.upper()] = (aoid, anick or prev_n)
 
     # 重启后 recent 是空的：把持久化的成员表补进来（带昵称 → 按昵称或 oid 前缀都能命中）
-    for (_mo, _mn) in _gm_members_known(botdir, gid):
+    for (_mo, _mn, _role) in _gm_members_known(botdir, gid):
         _mu = str(_mo).upper()
         if not _mu or _mu in recent:
             continue
@@ -13957,7 +13989,8 @@ async def _handle_group(appid, botdir, message, tag):
             _note_member_role(gid, author_oid, _arole)
         if author_oid and not from_bot:
             _gm_note_recent_sender(gid, author_oid, _gm_nickname(message))
-            _gm_members_note(botdir, gid, author_oid, _gm_nickname(message))
+            _gm_members_seed_roles(botdir, gid)
+            _gm_members_note(botdir, gid, author_oid, _gm_nickname(message), _arole or "")
         for _me in _mentions_of(message):
             _moid = _mention_id(_me)
             _mrole = _role_of_obj(_me)
@@ -13966,7 +13999,7 @@ async def _handle_group(appid, botdir, message, tag):
             if (_moid and _mention_flag(_me, "is_you", "isYou") is not True
                     and _mention_flag(_me, "bot", "is_bot", "isBot") is not True):
                 _gm_note_recent_sender(gid, _moid, _mention_name([_me], _moid))
-                _gm_members_note(botdir, gid, _moid, _mention_name([_me], _moid))
+                _gm_members_note(botdir, gid, _moid, _mention_name([_me], _moid), _mrole or "")
     who_log = (
         _apply_role_prefix(
             from_name,
