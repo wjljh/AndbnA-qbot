@@ -2581,9 +2581,92 @@ def case_self_mute():
               ok9 is False and info9.get("reason") == "unresolved"
               and any("没认出来" in s and "@" in s for s in said9),
               "info=%s said=%s" % (info9, said9))
+
+        # SM10 冷启动按昵称认人：昵称表落盘后，不用 @ 也能「给小红解禁」
+        reset()
+        write_owner(d)
+        write_admin(d, GID_A)
+        write_names(d, GID_A)
+        br._member_roles.clear()
+        br._gm_recent_senders.clear()
+        br._gm_members_pending.clear()
+        br._gm_members_last.clear()
+        br._gm_members_note(d, GID_A, TARGET, "小红")
+        br._gm_members_last[(d, GID_A)] = 0.0        # 强制下一次立刻落盘
+        br._gm_members_note(d, GID_A, TARGET, "小红")
+        import json as _json
+        disk = _json.load(open(br._gm_members_path(d, GID_A), encoding="utf-8"))
+        msg10 = FakeMsg("sm10", "给小红解禁", FakeAuthor(MASTER, "主人"), GID_A, role="member",
+                        mentions=[{"id": SELF_OID, "member_openid": SELF_OID, "is_you": True}])
+        oid10, _n10, src10, why10 = br._gm_resolve_punish_target(BOT_A, d, GID_A, msg10, "小红")
+        check("SM10 冷启动按昵称认人：昵称表落盘后「给小红解禁」能命中",
+              bool(disk) and oid10.upper() == TARGET.upper() and why10 == "ok",
+              "disk=%s oid=%r src=%s why=%s" % (list(disk)[:3], oid10, src10, why10))
+        try:
+            os.remove(br._gm_members_path(d, GID_A))   # 别让昵称表串到后面「重名歧义」那些用例
+        except OSError:
+            pass
+        br._gm_members_pending.clear()
+        br._gm_members_last.clear()
+
+        # SM11 引用谁就处置谁：被引用那条的作者（ref_idx → author:*）
+        reset()
+        write_owner(d)
+        write_admin(d, GID_A)
+        write_names(d, GID_A)
+        br._member_roles.clear()
+        br._gm_recent_senders.clear()
+        br._msg_idx_put(d, br._GM_MSG_IDX_AUTHOR + "REFIDX_9", TARGET, BOT_A, force=True)
+        msg11 = FakeMsg("sm11", "给他解禁", FakeAuthor(MASTER, "主人"), GID_A, role="member",
+                        mentions=[{"id": SELF_OID, "member_openid": SELF_OID, "is_you": True}])
+        msg11.raw = {"message_scene": {"ext": ["ref_msg_idx=REFIDX_9"]}}
+        oid11, _n11, src11, why11 = br._gm_resolve_punish_target(BOT_A, d, GID_A, msg11, "")
+        check("SM11 引用他的消息再让我做：按被引用那条的作者定位目标",
+              oid11.upper() == TARGET.upper() and src11 == "quote_author" and why11 == "ok",
+              "oid=%r src=%s why=%s" % (oid11, src11, why11))
+
+        # SM12 自然语言解禁：没点名 → 用「本群最近被禁言的那个人」
+        reset()
+        write_owner(d)
+        write_admin(d, GID_A)
+        write_names(d, GID_A)
+        br._member_roles.clear()
+        br._gm_recent_senders.clear()
+        br._GM_LAST_PUNISHED.clear()
+        msgm = FakeMsg("sm12a", "@我 禁言我10分钟", FakeAuthor(HUMAN, "苏"), GID_A, role="member",
+                       mentions=[{"id": SELF_OID, "member_openid": SELF_OID, "is_you": True}])
+        asyncio.run(br._gm_self_mute_request(BOT_A, d, msgm, GID_A, msgm.content))
+        last = br._GM_LAST_PUNISHED.get(GID_A)
+        msg12 = FakeMsg("sm12b", "@我 给他解禁", FakeAuthor(MASTER, "主人"), GID_A, role="member",
+                        mentions=[{"id": SELF_OID, "member_openid": SELF_OID, "is_you": True}])
+        done12 = asyncio.run(br._gm_unmute_request(BOT_A, d, msg12, GID_A, msg12.content))
+        dels = [(a, b) for (m, p, a, b) in API.http.calls
+                if m == "POST" and p.endswith("restrict_chat_setting")
+                and (b.get("members") or [{}])[0].get("op") == "del"]
+        check("SM12 「@bot 给他解禁」没点名 → 解禁本群最近被禁言的那个人",
+              last.upper() == HUMAN.upper() and done12 is True and bool(dels)
+              and dels[-1][1]["members"][0]["member_openid"] == HUMAN
+              and GID_A not in br._GM_LAST_PUNISHED,
+              "last=%r done=%s dels=%s" % (last, done12, dels))
+
+        # SM13 解禁的否定句不执行；认不出人时回一句
+        reset()
+        write_owner(d)
+        write_admin(d, GID_A)
+        write_names(d, GID_A)
+        br._GM_LAST_PUNISHED.clear()
+        check("SM13 「别解禁」不当成请求", br._gm_unmute_request_text("@我 别解禁他") is False, "")
+        msg13 = FakeMsg("sm13", "@我 给他解禁", FakeAuthor(MASTER, "主人"), GID_A, role="member",
+                        mentions=[{"id": SELF_OID, "member_openid": SELF_OID, "is_you": True}])
+        done13 = asyncio.run(br._gm_unmute_request(BOT_A, d, msg13, GID_A, msg13.content))
+        said13 = [str(k.get("content") or "") for k in API.sent]
+        check("SM14 认不出解禁谁 → 不猜，回一句让他 @ / 引用",
+              done13 is True and any("没认出来要解禁谁" in s for s in said13),
+              "said=%s" % (said13,))
     finally:
         br._GM_SELF_NOTE.clear()
         br._GM_SELF_DONE.clear()
+        br._GM_LAST_PUNISHED.clear()
         API.http.bot_state = None
 
 

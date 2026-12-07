@@ -11544,6 +11544,12 @@ async def _gm_mute_ex(api, appid, gid, member_oid, minutes, now=None,
         api, "POST", "/v2/groups/{group_openid}/restrict_chat_setting",
         body=body, group_openid=str(gid))
     if ok:
+        # 记「本群最近被禁言的人」：「给他解禁」这种没点名的请求靠它落地
+        gkey = str(gid or "")
+        if int(minutes or 0) > 0:
+            _GM_LAST_PUNISHED[gkey] = str(member_oid or "")
+        else:
+            _GM_LAST_PUNISHED.pop(gkey, None)
         return True, {}
     info = dict(info or {})
     info["reason"] = _gm_mute_reason(info, denied)
@@ -12660,6 +12666,7 @@ _GM_SELF_MUTE_BARE_RE = re.compile(r"(?:禁言|静音|封禁|闭嘴)\s*我\s*(\d
 _GM_SELF_MUTE_NAY_RE = re.compile(r"(别|不要|不用|不必|禁止|甭)\s*(?:再)?\s*(?:禁言|静音|封禁)")
 _GM_SELF_NOTE = {}      # gid -> (fact, ts)：给本轮回复注入一句事实，10 秒内没发出去就过期
 _GM_SELF_DONE = {}      # (gid, oid) -> (ts, mid)：同一轮消息里兜底规则已执行过，模型的同名标记不再重复执行
+_GM_LAST_PUNISHED = {}  # gid -> oid：本群最近被禁言的人（「给他解禁」没点名时用它）
 
 
 def _gm_self_mute_minutes(text):
@@ -12679,6 +12686,52 @@ def _gm_self_mute_minutes(text):
             return 0
         return 10
     return 0
+
+
+# ── 自然语言解禁：「@bot 给他解禁」→ 引用的人 / @ 的人 / 最近被禁言的人 ──────
+_GM_UNMUTE_ASK_RE = re.compile(r"(解禁|解除禁言|放出来|别再禁言了|把他放出来)")
+_GM_UNMUTE_NAY_RE = re.compile(r"(别|不要|不用|不必)\s*(解禁|解除禁言)")
+
+
+def _gm_unmute_request_text(text):
+    s = _strip_mentions(str(text or "")).strip()
+    if not s or _GM_UNMUTE_NAY_RE.search(s):
+        return False
+    return bool(_GM_UNMUTE_ASK_RE.search(s))
+
+
+async def _gm_unmute_request(appid, botdir, message, gid, text, trusted_at=False):
+    """「@bot 给他解禁」的确定性兜底：引用/被@/最近被禁言的人 → 直接解禁。"""
+    if not _gm_unmute_request_text(text):
+        return False
+    caller, _why = _gm_called_me(appid, botdir, message, gid, text, trusted_at)
+    if not caller:
+        return False
+    oid, nick, src, why = _gm_resolve_punish_target(appid, botdir, gid, message, "",
+                                                    reply_text=str(text or ""))
+    if not oid:
+        fallback = str(_GM_LAST_PUNISHED.get(str(gid)) or "")
+        if fallback:
+            oid, nick, src, why = fallback, "", "last_punished", "ok"
+    glabel = _group_label(botdir, gid)
+    api = getattr(message, "_api", None)
+    mid = str((_unique_msg_id(message) or ("", ""))[1] or "")
+    if not oid:
+        log("群管理：%s解禁未执行（认不出解禁谁）" % glabel, appid, cat="判定",
+            detail="群管理：解禁跳过（%s｜原因=%s）→ 未发请求" % (glabel, why))
+        await _gm_say(api, appid, gid, mid, "没认出来要解禁谁，@ 一下他（或引用他的消息）再说一遍")
+        return True
+    who = _person_label(botdir, oid, message=message, nick=nick, gid=gid)
+    ok, info = await _gm_mute_ex(api, appid, gid, oid, 0, botdir=botdir, target_name=who)
+    log("群管理：%s按「%s」的要求解禁「%s」%s" % (glabel, _gm_nickname(message) or "群友", who,
+                                              "成功" if ok else "失败"),
+        appid, cat="判定",
+        detail="群管理：自然语言解禁（%s｜对象=%s｜oid=%s｜来源=%s）→ ok=%s｜ret=%s"
+        % (glabel, who, _oid8(oid), src, ok, info))
+    _GM_SELF_NOTE[str(gid)] = (
+        "【群管理事实】你刚刚按「%s」的要求给「%s」解禁，%s。别再说做不到。"
+        % (_gm_nickname(message) or "群友", who, "已执行" if ok else "执行失败了"), time.time())
+    return True
 
 
 async def _gm_self_mute_request(appid, botdir, message, gid, text, trusted_at=False):
@@ -13321,8 +13374,9 @@ async def _group_admin_tick(appid, botdir, message, gid, text, mid="", trusted_a
         # 自请求禁言（「禁言我 10 分钟」）：只动请求者本人，成功与否都当事实注入本轮回复，
         # 回复照常走 —— 不抢话、不吞掉这条消息。
         await _gm_self_mute_request(appid, botdir, message, gid, text, trusted_at)
+        await _gm_unmute_request(appid, botdir, message, gid, text, trusted_at)
     except Exception as _e:
-        log("群管理：自请求禁言处理异常 %r" % _e, appid, cat="错误")
+        log("群管理：自请求处置处理异常 %r" % _e, appid, cat="错误")
     if not conf.get("enabled"):
         return False
     mode = str(conf.get("mode") or "keyword+model")
@@ -13402,6 +13456,60 @@ def _gm_parse_punish_tag(text):
     clean = re.sub(r"[ \t]+\n", "\n", clean)
     clean = re.sub(r"\n{3,}", "\n\n", clean).strip()
     return clean, cmd
+
+
+# ── 群成员昵称表：冷启动后按昵称/前缀认人（每分钟最多落盘一次）──────
+_GM_MEMBERS_FLUSH_SEC = 60.0
+_GM_MEMBERS_MAX = 800
+_gm_members_pending = {}   # (botdir, gid) -> {OID: [oid, nick]}
+_gm_members_last = {}      # (botdir, gid) -> ts
+
+
+def _gm_members_path(botdir, gid):
+    return os.path.join(str(botdir or ""), "group_members", str(gid or "") + ".json")
+
+
+def _gm_members_load(botdir, gid):
+    d = _load_json_cached(_gm_members_path(botdir, gid), {})
+    return d if isinstance(d, dict) else {}
+
+
+def _gm_members_known(botdir, gid):
+    """→ [(oid, nick)]：这个群见过的成员（昵称表）。"""
+    out = []
+    for k, v in (_gm_members_load(botdir, gid) or {}).items():
+        if isinstance(v, list) and len(v) >= 2:
+            out.append((str(v[0] or k), str(v[1] or "")))
+        elif isinstance(v, str) and v:
+            out.append((str(k), v))
+    return out
+
+
+def _gm_members_note(botdir, gid, oid, nick):
+    """记一条「谁在这个群叫什么」；同一群 60 秒内最多落盘一次，冷启动靠它按昵称认人。"""
+    b = str(botdir or "").strip()
+    gid, oid, nick = str(gid or "").strip(), str(oid or "").strip(), str(nick or "").strip()
+    if not (b and gid and oid and nick):
+        return
+    key = (b, gid)
+    now = time.time()
+    with _gm_lock:
+        _gm_members_pending.setdefault(key, {})[oid.upper()] = [oid, nick]
+        if now - float(_gm_members_last.get(key) or 0.0) < _GM_MEMBERS_FLUSH_SEC:
+            return
+        _gm_members_last[key] = now
+        snap = dict(_gm_members_pending.get(key) or {})
+        _gm_members_pending[key] = {}
+    cur = _gm_members_load(b, gid)
+    cur.update(snap)
+    if len(cur) > _GM_MEMBERS_MAX:
+        cur = dict(list(cur.items())[-_GM_MEMBERS_MAX:])
+    path = _gm_members_path(b, gid)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        _save_json(path, cur)
+    except Exception:
+        pass
 
 
 def _gm_known_member_oids(botdir, gid):
@@ -13535,6 +13643,16 @@ def _gm_resolve_punish_target(appid, botdir, gid, message, target, reply_text=""
             if not clean_target or not known_nick or known_nick.lower() == clean_target.lower():
                 return o, known_nick, "body_at", "ok"
 
+    # ①c 引用：被他引用的那条是谁发的（ref_idx → msg_idx 的 author:*），"引用他的消息再让我做" 走这条
+    try:
+        _ridx = _gm_ref_idx(message) if message is not None else ""
+    except Exception:
+        _ridx = ""
+    if _ridx:
+        _quoted = _usable(_msg_idx_find(botdir, _GM_MSG_IDX_AUTHOR + _ridx))
+        if _quoted:
+            return _quoted, mention_nicks.get(_quoted.upper(), ""), "quote_author", "ok"
+
     # ② mentions
     if mention_list:
         matched = [(o, n) for (o, n) in mention_list if _matches_oid(o, n)]
@@ -13565,7 +13683,14 @@ def _gm_resolve_punish_target(appid, botdir, gid, message, target, reply_text=""
             prev_n = recent.get(aoid.upper(), (aoid, ""))[1]
             recent[aoid.upper()] = (aoid, anick or prev_n)
 
-    # 重启后 recent 是空的：把持久化索引里的成员补进来（昵称未知，只按 oid 前缀命中）
+    # 重启后 recent 是空的：把持久化的成员表补进来（带昵称 → 按昵称或 oid 前缀都能命中）
+    for (_mo, _mn) in _gm_members_known(botdir, gid):
+        _mu = str(_mo).upper()
+        if not _mu or _mu in recent:
+            continue
+        _moid = _usable(_mo)
+        if _moid:
+            recent[_mu] = (_moid, _mn)
     for _ko in _gm_known_member_oids(botdir, gid):
         _ku = _ko.upper()
         if _ku in recent:
@@ -13765,6 +13890,7 @@ async def _handle_group(appid, botdir, message, tag):
             _note_member_role(gid, author_oid, _arole)
         if author_oid and not from_bot:
             _gm_note_recent_sender(gid, author_oid, _gm_nickname(message))
+            _gm_members_note(botdir, gid, author_oid, _gm_nickname(message))
         for _me in _mentions_of(message):
             _moid = _mention_id(_me)
             _mrole = _role_of_obj(_me)
@@ -13773,6 +13899,7 @@ async def _handle_group(appid, botdir, message, tag):
             if (_moid and _mention_flag(_me, "is_you", "isYou") is not True
                     and _mention_flag(_me, "bot", "is_bot", "isBot") is not True):
                 _gm_note_recent_sender(gid, _moid, _mention_name([_me], _moid))
+                _gm_members_note(botdir, gid, _moid, _mention_name([_me], _moid))
     who_log = (
         _apply_role_prefix(
             from_name,
