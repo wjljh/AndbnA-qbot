@@ -1,13 +1,5 @@
 package com.wjljh.andbna.ui
 
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -23,9 +15,6 @@ import com.wjljh.andbna.local.BotStore
 import com.wjljh.andbna.local.BotStore.llmApi
 import com.wjljh.andbna.local.BotStore.llmKey
 import com.wjljh.andbna.local.BotStore.llmModel
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import com.wjljh.andbna.local.LocalBot
 import com.wjljh.andbna.local.PersonaAssets
 import com.wjljh.andbna.ui.component.AppToast
@@ -33,23 +22,18 @@ import com.wjljh.andbna.ui.component.BotFormField
 import com.wjljh.andbna.ui.component.BotFormModelSection
 import com.wjljh.andbna.ui.component.BotFormPersonaSection
 import com.wjljh.andbna.ui.component.BotFormSecretSection
-import com.wjljh.andbna.ui.component.BotFormSection
-import com.wjljh.andbna.ui.component.BotFormSwitchRow
-import com.wjljh.andbna.ui.component.PanelGroupCard
 import com.wjljh.andbna.ui.component.PanelPillRow
 import com.wjljh.andbna.ui.component.PanelPrimaryButton
 import com.wjljh.andbna.ui.component.PanelSecondaryButton
-import com.wjljh.andbna.ui.component.PanelTokens
+import com.wjljh.andbna.ui.component.PrefCardContent
+import com.wjljh.andbna.ui.component.PrefDivider
+import com.wjljh.andbna.ui.component.PrefSection
+import com.wjljh.andbna.ui.component.PrefSwitchRow
+import com.wjljh.andbna.ui.component.SecondaryPrefScaffold
 import com.wjljh.andbna.ui.component.rememberPersonaImporter
-import top.yukonga.miuix.kmp.basic.HorizontalDivider
-import top.yukonga.miuix.kmp.basic.Icon
-import top.yukonga.miuix.kmp.basic.IconButton
-import top.yukonga.miuix.kmp.basic.Scaffold
-import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.basic.TopAppBar
-import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.extended.Back
-import top.yukonga.miuix.kmp.theme.MiuixTheme
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * 新建 bot 的独立页面（Route.BotAdd）。
@@ -146,15 +130,15 @@ fun BotAddScreen(metrics: Metrics, onBack: () -> Unit, onCreated: (String) -> Un
         }
     }
 
-    val body: @Composable () -> Unit = {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = PanelTokens.PageHorizontal, vertical = PanelTokens.PageTop),
-        ) {
-            // ① 基本信息：AppID（可填）+ 名字 + 启用
-            BotFormSection(title = "基本信息") {
+    SecondaryPrefScaffold(
+        metrics = metrics,
+        title = title,
+        subtitle = "AppID 跟已有的 bot 一样，就是改那个",
+        onBack = onBack,
+    ) {
+        // ① 基本信息：AppID（可填）+ 名字 + 启用
+        PrefSection(title = "基本信息") {
+            PrefCardContent(gap = 4.dp) {
                 BotFormField(
                     label = "AppID",
                     value = appid,
@@ -171,88 +155,66 @@ fun BotAddScreen(metrics: Metrics, onBack: () -> Unit, onCreated: (String) -> Un
                     onValueChange = { name = it },
                     hint = "给你的 bot 起个名字，留空则显示 AppID",
                 )
-                HorizontalDivider(
-                    modifier = Modifier.padding(vertical = 12.dp),
-                    thickness = PanelTokens.Divider,
-                    color = PanelColors.dividerLine,
-                )
-                BotFormSwitchRow(
-                    title = "启用",
-                    summary = if (enabled) "创建完就启用，服务一起来就上线" else "关闭，创建完需手动开启",
-                    checked = enabled,
-                    onCheckedChange = { enabled = it },
-                )
             }
-
-            // ② 密钥
-            BotFormSecretSection(saved = false, value = secret, onValueChange = { secret = it })
-
-            // ③ 人格：内置档 + 自定义（导入）
-            BotFormPersonaSection(
-                personas = personas,
-                selected = persona,
-                customNames = customNames,
-                onSelect = { persona = it },
-                onImport = { openPersonaPicker() },
-                onDeleteCustom = { full ->
-                    PersonaAssets.deleteCustom(ctx, full)
-                    personas = PersonaAssets.listAll(ctx)
-                    if (persona == full) persona = ""
-                    AppToast.show("已删除人格：" + full.removePrefix(PersonaAssets.CUSTOM_PREFIX))
-                },
+            PrefDivider()
+            PrefSwitchRow(
+                title = "启用",
+                summary = if (enabled) "创建完就启用，服务一起来就上线" else "关闭，创建完需手动开启",
+                checked = enabled,
+                onCheckedChange = { enabled = it },
             )
-
-            // ④ 模型：继承开关 / 接口地址 / API Key / 模型下拉
-            BotFormModelSection(
-                inherit = inherit,
-                onInheritChange = { inherit = it },
-                globalModel = globalModel,
-                api = llmA,
-                key = llmK,
-                model = llmM,
-                onApi = { llmA = it },
-                onKey = { llmK = it },
-                onModel = { llmM = it },
-            )
-
-            // ⑤ 动作
-            PanelGroupCard {
-                PanelPillRow {
-                    PanelPrimaryButton(
-                        text = "创建",
-                        onClick = { create() },
-                        modifier = Modifier.weight(1f),
-                    )
-                    PanelSecondaryButton(
-                        text = "取消",
-                        onClick = onBack,
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-            }
-            Spacer(Modifier.height(PanelTokens.CardSpacing))
         }
-    }
 
-    Scaffold(
-        containerColor = MiuixTheme.colorScheme.surface,
-        topBar = {
-            TopAppBar(
-                title = title,
-                largeTitle = title,
-                subtitle = "AppID 跟已有的 bot 一样，就是改那个",
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(
-                            imageVector = MiuixIcons.Back,
-                            contentDescription = "返回",
-                            tint = MiuixTheme.colorScheme.onBackground,
-                        )
-                    }
-                },
+        // ② 密钥
+        BotFormSecretSection(
+            saved = false,
+            value = secret,
+            onValueChange = { secret = it },
+            bottomGap = 0.dp,
+        )
+
+        // ③ 人格：内置档 + 自定义（导入）
+        BotFormPersonaSection(
+            personas = personas,
+            selected = persona,
+            customNames = customNames,
+            onSelect = { persona = it },
+            onImport = { openPersonaPicker() },
+            onDeleteCustom = { full ->
+                PersonaAssets.deleteCustom(ctx, full)
+                personas = PersonaAssets.listAll(ctx)
+                if (persona == full) persona = ""
+                AppToast.show("已删除人格：" + full.removePrefix(PersonaAssets.CUSTOM_PREFIX))
+            },
+            bottomGap = 0.dp,
+        )
+
+        // ④ 模型：继承开关 / 接口地址 / API Key / 模型下拉
+        BotFormModelSection(
+            inherit = inherit,
+            onInheritChange = { inherit = it },
+            globalModel = globalModel,
+            api = llmA,
+            key = llmK,
+            model = llmM,
+            onApi = { llmA = it },
+            onKey = { llmK = it },
+            onModel = { llmM = it },
+            bottomGap = 0.dp,
+        )
+
+        // ⑤ 动作：与编辑页同规格，两个胶囊直接平铺
+        PanelPillRow {
+            PanelPrimaryButton(
+                text = "创建",
+                onClick = { create() },
+                modifier = Modifier.weight(1f),
             )
-        },
-    ) { pad ->
-        Box(Modifier.fillMaxSize().padding(pad)) { body() }
+            PanelSecondaryButton(
+                text = "取消",
+                onClick = onBack,
+                modifier = Modifier.weight(1f),
+            )
+        }
     }
 }

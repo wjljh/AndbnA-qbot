@@ -2,19 +2,21 @@ package com.wjljh.andbna.ui
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.wjljh.andbna.BuildConfig
 import com.wjljh.andbna.local.UpdateDownloadService
 import com.wjljh.andbna.local.Updater
 import com.wjljh.andbna.ui.component.MarkdownText
+import com.wjljh.andbna.ui.component.PanelPillRow
+import com.wjljh.andbna.ui.component.PanelPrimaryButton
+import com.wjljh.andbna.ui.component.PanelSecondaryButton
+import com.wjljh.andbna.ui.component.PanelTokens
+import com.wjljh.andbna.ui.component.PrefCardContent
+import com.wjljh.andbna.ui.component.PrefSection
 import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.layout.DialogMotion
 import top.yukonga.miuix.kmp.window.WindowDialog
 
@@ -43,29 +45,30 @@ fun UpdateFoundDialog(
         content = {
             Column(
                 modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(PanelTokens.CardSpacing),
             ) {
-                val body = newer.body.trim()
-                if (body.isEmpty()) {
-                    Text(
-                        text = "此版本没写更新说明",
-                        fontSize = 14.sp,
-                        color = PanelColors.onSurfaceVariantSummary,
-                    )
-                } else {
-                    MarkdownText(markdown = body, modifier = Modifier.fillMaxWidth())
+                PrefSection {
+                    PrefCardContent {
+                        val body = newer.body.trim()
+                        if (body.isEmpty()) {
+                            Text(
+                                text = "此版本没写更新说明",
+                                fontSize = PanelTokens.InfoValueSize,
+                                color = PanelColors.onSurfaceVariantSummary,
+                            )
+                        } else {
+                            MarkdownText(markdown = body, modifier = Modifier.fillMaxWidth())
+                        }
+                    }
                 }
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    TextButton(
+                PanelPillRow {
+                    PanelSecondaryButton(
                         text = "稍后",
                         onClick = onLater,
                         modifier = Modifier.weight(1f),
                     )
-                    TextButton(
+                    PanelPrimaryButton(
                         text = "立即更新",
                         onClick = onUpdate,
                         modifier = Modifier.weight(1f),

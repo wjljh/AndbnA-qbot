@@ -5,10 +5,12 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.unit.dp
 import com.wjljh.andbna.BuildConfig
 import com.wjljh.andbna.ui.component.MarkdownText
-import top.yukonga.miuix.kmp.basic.TextButton
+import com.wjljh.andbna.ui.component.PanelPrimaryButton
+import com.wjljh.andbna.ui.component.PanelTokens
+import com.wjljh.andbna.ui.component.PrefCardContent
+import com.wjljh.andbna.ui.component.PrefSection
 import top.yukonga.miuix.kmp.layout.DialogMotion
 import top.yukonga.miuix.kmp.window.WindowDialog
 
@@ -412,10 +414,14 @@ fun WhatsNewScreen(onDismiss: () -> Unit) {
         content = {
             Column(
                 modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(PanelTokens.CardSpacing),
             ) {
-                MarkdownText(markdown = body.trim(), modifier = Modifier.fillMaxWidth())
-                TextButton(
+                PrefSection {
+                    PrefCardContent {
+                        MarkdownText(markdown = body.trim(), modifier = Modifier.fillMaxWidth())
+                    }
+                }
+                PanelPrimaryButton(
                     text = "知道了",
                     onClick = onDismiss,
                     modifier = Modifier.fillMaxWidth(),

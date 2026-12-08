@@ -4,9 +4,6 @@ import android.Manifest
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -16,10 +13,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.PlatformTextStyle
-import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
@@ -31,18 +26,19 @@ import com.wjljh.andbna.local.RootHost
 import com.wjljh.andbna.local.RunMode
 import com.wjljh.andbna.local.ShizukuShell
 import com.wjljh.andbna.ui.component.AppToast
-import com.wjljh.andbna.ui.component.PanelChoiceRow
-import com.wjljh.andbna.ui.component.PanelGroupCard
 import com.wjljh.andbna.ui.component.PanelPillRow
 import com.wjljh.andbna.ui.component.PanelPrimaryButton
 import com.wjljh.andbna.ui.component.PanelSecondaryButton
 import com.wjljh.andbna.ui.component.PanelTokens
-import com.wjljh.andbna.ui.component.SecondaryTopBar
+import com.wjljh.andbna.ui.component.PrefCardContent
+import com.wjljh.andbna.ui.component.PrefChoiceRow
+import com.wjljh.andbna.ui.component.PrefDivider
+import com.wjljh.andbna.ui.component.PrefSection
+import com.wjljh.andbna.ui.component.SecondaryPrefScaffold
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.Text
 
 /** python 的 state_text 里哪些算「真的在跑」：与状态页同一判据（只有这两个说明 bot 已连上网关）。 */
@@ -91,7 +87,6 @@ fun HeroDetailScreen(
     var opSince by remember { mutableLongStateOf(0L) }
     // 重启的「停完该起了」标记：800ms 后才拉起，别在停的那一瞬就判失败
     var restartStarted by remember { mutableStateOf(false) }
-    val tight = PlatformTextStyle(includeFontPadding = false)
 
     val askNotif = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -209,113 +204,93 @@ fun HeroDetailScreen(
         }
     }
 
-    Scaffold(
-        containerColor = PanelColors.surface,
-        topBar = {
-            SecondaryTopBar(
-                title = "运行控制",
-                subtitle = "现在用 " + curMode.label,
-                onBack = onBack,
-            )
-        },
-    ) { pad ->
-        LazyColumn(
-            modifier = Modifier.fillMaxSize().padding(pad),
-            contentPadding = androidx.compose.foundation.layout.PaddingValues(
-                start = PanelTokens.PageHorizontal,
-                end = PanelTokens.PageHorizontal,
-                top = PanelTokens.PageTop,
-                bottom = PanelTokens.BottomBarSafetyGap,
-            ),
-            verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(
-                PanelTokens.CardSpacing
-            ),
-        ) {
-            item(key = "modes") {
-                PanelGroupCard {
-                    Text(
-                        text = "换完模式需重启服务生效",
-                        fontSize = PanelTokens.InfoValueSize,
-                        color = PanelColors.onSurfaceVariantSummary,
-                        modifier = Modifier.padding(bottom = PanelTokens.ContentGap),
-                        style = TextStyle(platformStyle = tight),
-                    )
-                    RunMode.entries.forEachIndexed { index, m ->
-                        PanelChoiceRow(
-                            title = m.label,
-                            subtitle = m.summary,
-                            selected = m == curMode,
-                            divider = index != RunMode.entries.lastIndex,
-                            onClick = { pick(m) },
-                        )
-                    }
-                }
+    SecondaryPrefScaffold(
+        metrics = metrics,
+        title = "运行控制",
+        subtitle = "现在用 " + curMode.label,
+        onBack = onBack,
+    ) {
+        PrefSection {
+            PrefCardContent(gap = 0.dp) {
+                Text(
+                    text = "换完模式需重启服务生效",
+                    fontSize = PanelTokens.InfoValueSize,
+                    color = PanelColors.onSurfaceVariantSummary,
+                )
             }
+            PrefDivider()
+            RunMode.entries.forEachIndexed { index, m ->
+                if (index > 0) PrefDivider()
+                PrefChoiceRow(
+                    title = m.label,
+                    summary = m.summary,
+                    selected = m == curMode,
+                    onClick = { pick(m) },
+                )
+            }
+        }
 
-            item(key = "control") {
-                PanelGroupCard {
-                    Text(
-                        text = "启用中的 bot：" + botCount + " 个",
-                        fontSize = PanelTokens.InfoValueSize,
-                        color = PanelColors.onSurfaceVariantSummary,
-                        modifier = Modifier.padding(bottom = PanelTokens.ButtonRowTopGap),
-                        style = TextStyle(platformStyle = tight),
+        PrefSection {
+            PrefCardContent(gap = PanelTokens.ButtonRowTopGap) {
+                Text(
+                    text = "启用中的 bot：" + botCount + " 个",
+                    fontSize = PanelTokens.InfoValueSize,
+                    color = PanelColors.onSurfaceVariantSummary,
+                )
+                // 按钮行起始对齐、间隔 8dp，不拉满宽度。
+                // 文案跟着操作态走：点了就换字并禁用，结果只由 AppToast 报（看真实状态，不看点击回调）。
+                PanelPillRow(fillWidth = false) {
+                    PanelPrimaryButton(
+                        text = if (op == "start") "启动中" else "启动",
+                        enabled = op.isBlank(),
+                        onClick = {
+                            if (botCount == 0) {
+                                AppToast.show("未启用任何 bot：可去「Bot」页添加")
+                            } else if (op.isBlank()) {
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                    askNotif.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                }
+                                BotHost.init(ctx)
+                                BotService.startByUser(ctx)
+                                op = "start"
+                                opSince = System.currentTimeMillis()
+                            }
+                        },
                     )
-                    // 按钮行起始对齐、间隔 8dp，不拉满宽度。
-                    // 文案跟着操作态走：点了就换字并禁用，结果只由 AppToast 报（看真实状态，不看点击回调）。
-                    PanelPillRow(fillWidth = false) {
-                        PanelPrimaryButton(
-                            text = if (op == "start") "启动中" else "启动",
-                            enabled = op.isBlank(),
-                            onClick = {
-                                if (botCount == 0) {
-                                    AppToast.show("未启用任何 bot：可去「Bot」页添加")
-                                } else if (op.isBlank()) {
-                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                        askNotif.launch(Manifest.permission.POST_NOTIFICATIONS)
-                                    }
+                    PanelSecondaryButton(
+                        text = if (op == "stop") "正在停止" else "停止",
+                        enabled = op.isBlank(),
+                        onClick = {
+                            if (op.isBlank()) {
+                                // 同状态页：先写停顿标记再停服务，看门狗才不会拉回
+                                BotService.stopByUser(ctx)
+                                BotHost.stopAll()
+                                op = "stop"
+                                opSince = System.currentTimeMillis()
+                            }
+                        },
+                    )
+                    PanelSecondaryButton(
+                        text = if (op == "restart") "正在重启" else "重启",
+                        enabled = op.isBlank(),
+                        onClick = {
+                            if (op.isBlank()) {
+                                // 重启也是手动意图：停这一下同样写标记（停的瞬间看门狗不去拉回），
+                                // 800ms 后再清标记拉服务 —— 结束时状态是「用户要它跑」
+                                BotService.stopByUser(ctx)
+                                BotHost.stopAll()
+                                op = "restart"
+                                opSince = System.currentTimeMillis()
+                                restartStarted = false
+                                scope.launch {
+                                    delay(800)
                                     BotHost.init(ctx)
                                     BotService.startByUser(ctx)
-                                    op = "start"
-                                    opSince = System.currentTimeMillis()
+                                    restartStarted = true
                                 }
-                            },
-                        )
-                        PanelSecondaryButton(
-                            text = if (op == "stop") "正在停止" else "停止",
-                            enabled = op.isBlank(),
-                            onClick = {
-                                if (op.isBlank()) {
-                                    // 同状态页：先写停顿标记再停服务，看门狗才不会拉回
-                                    BotService.stopByUser(ctx)
-                                    BotHost.stopAll()
-                                    op = "stop"
-                                    opSince = System.currentTimeMillis()
-                                }
-                            },
-                        )
-                        PanelSecondaryButton(
-                            text = if (op == "restart") "正在重启" else "重启",
-                            enabled = op.isBlank(),
-                            onClick = {
-                                if (op.isBlank()) {
-                                    // 重启也是手动意图：停这一下同样写标记（停的瞬间看门狗不去拉回），
-                                    // 800ms 后再清标记拉服务 —— 结束时状态是「用户要它跑」
-                                    BotService.stopByUser(ctx)
-                                    BotHost.stopAll()
-                                    op = "restart"
-                                    opSince = System.currentTimeMillis()
-                                    restartStarted = false
-                                    scope.launch {
-                                        delay(800)
-                                        BotHost.init(ctx)
-                                        BotService.startByUser(ctx)
-                                        restartStarted = true
-                                    }
-                                }
-                            },
-                        )
-                    }
+                            }
+                        },
+                    )
                 }
             }
         }

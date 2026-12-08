@@ -1,7 +1,14 @@
 package com.wjljh.andbna.ui.component
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
@@ -12,12 +19,16 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.unit.Dp
@@ -101,6 +112,7 @@ fun SecondaryPrefScaffold(
     subtitle: String? = null,
     onBack: () -> Unit,
     enableBlur: Boolean = false,
+    overlay: (@Composable BoxScope.() -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val scrollBehavior = MiuixScrollBehavior()
@@ -153,35 +165,45 @@ fun SecondaryPrefScaffold(
             }
         },
     ) { pad ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .then(
-                    if (backdrop != null) Modifier.layerBackdrop(backdrop)
-                    else Modifier.padding(pad)
-                )
-                .scrollEndHaptic()
-                .overScrollVertical()
-                .nestedScroll(scrollBehavior.nestedScrollConnection)
-                .verticalScroll(scrollState),
-            contentAlignment = Alignment.TopCenter,
-        ) {
-            Column(
+        Box(modifier = Modifier.fillMaxSize()) {
+            Box(
                 modifier = Modifier
+                    .fillMaxSize()
                     .then(
-                        if (metrics.contentMax == Dp.Unspecified) Modifier
-                        else Modifier.widthIn(max = metrics.contentMax)
+                        if (backdrop != null) Modifier.layerBackdrop(backdrop)
+                        else Modifier.padding(pad)
                     )
-                    .fillMaxWidth()
-                    .padding(
-                        start = PanelTokens.PageHorizontal,
-                        end = PanelTokens.PageHorizontal,
-                        top = PanelTokens.PageTop + if (backdrop != null) pad.calculateTopPadding() else 0.dp,
-                        bottom = PrefTokens.PageBottomPadding + if (backdrop != null) pad.calculateBottomPadding() else 0.dp,
-                    ),
-                verticalArrangement = Arrangement.spacedBy(PanelTokens.CardSpacing),
-                content = content,
-            )
+                    .scrollEndHaptic()
+                    .overScrollVertical()
+                    .nestedScroll(scrollBehavior.nestedScrollConnection)
+                    .verticalScroll(scrollState),
+                contentAlignment = Alignment.TopCenter,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .then(
+                            if (metrics.contentMax == Dp.Unspecified) Modifier
+                            else Modifier.widthIn(max = metrics.contentMax)
+                        )
+                        .fillMaxWidth()
+                        .padding(
+                            start = PanelTokens.PageHorizontal,
+                            end = PanelTokens.PageHorizontal,
+                            top = PanelTokens.PageTop + if (backdrop != null) pad.calculateTopPadding() else 0.dp,
+                            bottom = PrefTokens.PageBottomPadding + if (backdrop != null) pad.calculateBottomPadding() else 0.dp,
+                        ),
+                    verticalArrangement = Arrangement.spacedBy(PanelTokens.CardSpacing),
+                    content = content,
+                )
+            }
+            if (overlay != null) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(pad),
+                    content = overlay,
+                )
+            }
         }
     }
 }
@@ -347,6 +369,57 @@ fun PrefBasicRow(
         insideMargin = PrefTokens.RowInside,
         startAction = icon?.let { { PrefRowIcon(it) } },
         endActions = resolvedEnd,
+        onClick = onClick,
+    )
+}
+
+/** 单选行：基于 miuix 原生 [BasicComponent]，同高同内边距、右对齐单选圆点 + 选中态淡色底。 */
+@Composable
+fun PrefChoiceRow(
+    title: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    summary: String? = null,
+    enabled: Boolean = true,
+) {
+    val rowBg by animateColorAsState(
+        targetValue = if (selected) PanelColors.secondaryContainer else Color.Transparent,
+        animationSpec = tween(durationMillis = 150, easing = FastOutSlowInEasing),
+        label = "prefChoiceRowBg",
+    )
+    val dotFill by animateFloatAsState(
+        targetValue = if (selected) 1f else 0f,
+        animationSpec = tween(
+            durationMillis = if (selected) 10 else 150,
+            easing = FastOutSlowInEasing,
+        ),
+        label = "prefChoiceRowDot",
+    )
+    BasicComponent(
+        title = title,
+        summary = summary,
+        summaryColor = BasicComponentDefaults.summaryColor(color = PanelColors.onSurfaceVariantSummary),
+        enabled = enabled,
+        modifier = modifier.background(rowBg),
+        insideMargin = PrefTokens.RowInside,
+        endActions = {
+            Box(Modifier.size(PanelTokens.RadioDotSize)) {
+                Box(
+                    Modifier
+                        .matchParentSize()
+                        .graphicsLayer { alpha = 1f - dotFill }
+                        .border(PanelTokens.RadioDotStroke, PanelColors.outline, CircleShape),
+                )
+                Box(
+                    Modifier
+                        .matchParentSize()
+                        .graphicsLayer { alpha = dotFill }
+                        .clip(CircleShape)
+                        .background(PanelColors.primary),
+                )
+            }
+        },
         onClick = onClick,
     )
 }
