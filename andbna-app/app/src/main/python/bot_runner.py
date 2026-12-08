@@ -378,6 +378,25 @@ def _lookup_member_role(botdir, oid="", message=None, gid="", mentions=None, app
     return ""
 
 
+def _gm_alias_path(botdir, gid):
+    return os.path.join(str(botdir or ""), "aliases", str(gid or "") + ".json")
+
+
+def _gm_alias_of(botdir, gid, oid):
+    """这个 bot 在群里给某人的自定义称呼（界面写的）；没设 → ""。
+
+    只影响「怎么称呼」，openid / 权限 / 群名片都不动。
+    """
+    gid, oid = str(gid or "").strip(), str(oid or "").strip()
+    if not (gid and oid):
+        return ""
+    d = _load_json_cached(_gm_alias_path(botdir, gid), {})
+    if not isinstance(d, dict):
+        return ""
+    v = d.get(oid.upper()) or d.get(oid)
+    return str(v or "").strip()
+
+
 def _person_label(botdir, oid="", message=None, nick="", appid="", gid="",
                   mentions=None, roster=None):
     """日志里的人显示：[身份前缀] + (QQ 昵称 > 同机 bot 名 > known_chats 昵称 > 主人 > 某人(前4位))。
@@ -423,6 +442,10 @@ def _person_label(botdir, oid="", message=None, nick="", appid="", gid="",
             name = "主人"
         if not name and oid in _known_bots(bdir):
             name = "其他bot(%s)" % oid[:4]
+    # 界面里给这个人设的自定义称呼优先级最高（用户手填的，压过群名片）
+    _alias = _gm_alias_of(_botdir_ro(appid, botdir), gid, oid)
+    if _alias:
+        name = _alias
     if not name:
         name = ("某人(%s)" % oid[:4]) if oid else "某人"
     role = _lookup_member_role(botdir, oid, message=message, gid=gid, mentions=mentions, appid=appid)
@@ -11760,6 +11783,14 @@ def _gm_local_nick_oid(botdir, gid, nick):
         return "", 0
     low = nick.lower()
     hits = []
+    # 自定义称呼也算「他叫这个名字」
+    _al = _load_json_cached(_gm_alias_path(botdir, gid), {})
+    if isinstance(_al, dict):
+        for _k, _v in _al.items():
+            if str(_v or "").strip().lower() == low:
+                _oid = str(_k or "").strip()
+                if _oid and _oid not in hits:
+                    hits.append(_oid)
     for oid, mnick, _role in _gm_members_known(botdir, gid):
         if str(mnick or "").strip().lower() == low and oid and oid not in hits:
             hits.append(oid)

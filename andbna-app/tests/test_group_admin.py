@@ -2801,6 +2801,27 @@ def case_self_mute():
               and not [c for c in API.http.calls if "restrict_chat_setting" in c[1]]
               and not API.sent,
               "handled=%s seen=%s sent=%d" % (handled20, br._is_seen("sm20"), len(API.sent)))
+
+        # SM21 自定义称呼：界面写的称呼压过群名片，日志与「按昵称找目标」都认它
+        reset()
+        write_owner(d)
+        write_admin(d, GID_A)
+        write_names(d, GID_A)
+        br._member_roles.clear()
+        br._gm_members_pending.clear()
+        br._gm_members_last.clear()
+        os.makedirs(os.path.join(d, "aliases"), exist_ok=True)
+        with open(br._gm_alias_path(d, GID_A), "w", encoding="utf-8") as f:
+            json.dump({TARGET.upper(): "甲哥"}, f, ensure_ascii=False)
+        lab = br._person_label(d, TARGET, nick="张三丰", gid=GID_A)
+        oid21, n21 = br._gm_local_nick_oid(d, GID_A, "甲哥")
+        check("SM21 自定义称呼压过群名片：日志显示「甲哥」，按称呼也能找到人",
+              lab == "甲哥" and oid21.upper() == TARGET.upper() and n21 == 1,
+              "label=%r oid=%r" % (lab, oid21))
+        try:
+            os.remove(br._gm_alias_path(d, GID_A))
+        except OSError:
+            pass
     finally:
         br._GM_SELF_NOTE.clear()
         br._GM_SELF_DONE.clear()
