@@ -6941,6 +6941,35 @@ class _GroupMsg:
                             or _entries(p.get("attachments")))
 
 
+_at_raw_state = {"n": 0}
+
+
+def _dump_at_payload(payload):
+    """把「群@事件」的原始网关 payload 落盘（脱敏/截断/滚动 20 条）。
+
+    为什么单独一条路：botpy 解析后的 Message 对象里 mentions 是空的，光看对象分不清
+    是平台没给还是 botpy 丢了 —— 这里在解析之前抄一份，作为判定依据。
+    """
+    try:
+        base = str(_base_dir or "")
+        if not base:
+            return
+        path = os.path.join(base, "gateway_raw_at.jsonl")
+        line = json.dumps({"ts": int(time.time()), "payload": _shape(payload)},
+                          ensure_ascii=False)
+        if len(line) > 3000:
+            line = line[:3000] + "…(truncated)"
+        if _at_raw_state["n"] >= 20:
+            _at_raw_state["n"] = 0
+            with open(path, "w", encoding="utf-8"):
+                pass
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+        _at_raw_state["n"] += 1
+    except Exception:
+        pass
+
+
 def _install_group_message_parser():
     """给 botpy 的 ConnectionState 补解析器（运行时注册，幂等）。"""
     try:
@@ -6958,6 +6987,20 @@ def _install_group_message_parser():
             return None
 
         _bc.ConnectionState.parse_group_message_create = parse_group_message_create
+
+        # 群里被 @ 的事件：包一层抄原始 payload，再交给 botpy 原本的解析器。
+        _orig_at = getattr(_bc.ConnectionState, "parse_group_at_message_create", None)
+        if _orig_at and not getattr(_bc.ConnectionState, "_andbna_at_wrapped", False):
+            def parse_group_at_message_create(self, payload):
+                try:
+                    _dump_at_payload(payload)
+                except Exception:
+                    pass
+                return _orig_at(self, payload)
+
+            _bc.ConnectionState.parse_group_at_message_create = parse_group_at_message_create
+            _bc.ConnectionState._andbna_at_wrapped = True
+
         _bc.ConnectionState._andbna_group_parsed = True
         return True
     except Exception as e:
