@@ -16,8 +16,8 @@ android {
         applicationId = "com.wjljh.andbna.qbot"
         minSdk = 26
         targetSdk = 37
-        versionCode = 2401
-        versionName = "2.4.1-pre1"
+        versionCode = 2600
+        versionName = "2.6.0"
 
         // Chaquopy 版本：插件版本就是运行时依赖（com.chaquo.python.runtime:chaquopy_java）的版本，
         // 从根构建脚本的插件声明里读，避免在源码里再抄一份常量。
