@@ -11748,6 +11748,35 @@ async def _gm_bot_state(api, appid, gid):
                   "recv_msg_setting": recv, "recv_text": recv_text}
 
 
+def _gm_local_nick_oid(botdir, gid, nick):
+    """本地昵称表找 openid（不联网）：成员昵称表 > 最近发言者 → (oid, 命中数) 。
+
+    成员列表接口对不少 bot 是 11253「应用无接口访问权限」，所以「#禁言 昵称 1」
+    必须先把本地认人这条路走通，再去指望接口。
+    """
+    nick = str(nick or "").strip().lstrip("@").strip()
+    gid = str(gid or "").strip()
+    if not (nick and gid):
+        return "", 0
+    low = nick.lower()
+    hits = []
+    for oid, mnick, _role in _gm_members_known(botdir, gid):
+        if str(mnick or "").strip().lower() == low and oid and oid not in hits:
+            hits.append(oid)
+    if not hits:
+        with _gm_lock:
+            for (rgid, _u), rec in _gm_recent_senders.items():
+                if rgid != gid:
+                    continue
+                if str(rec.get("nick") or "").strip().lower() == low:
+                    oid = str(rec.get("oid") or "").strip()
+                    if oid and oid not in hits:
+                        hits.append(oid)
+    if len(hits) == 1:
+        return hits[0], 1
+    return "", len(hits)
+
+
 async def _gm_member_lookup(api, appid, gid, nick):
     """成员列表接口兜底（GET /v2/groups/{group_openid}/members）：按昵称精确唯一匹配 member_openid。
 
@@ -13114,6 +13143,18 @@ async def group_admin_cmd(appid, botdir, message, gid, text, mid="", trusted_at=
     ref_idx = _gm_ref_idx(message)
     if not oid and ref_idx:
         oid = _msg_idx_find(botdir, _GM_MSG_IDX_AUTHOR + ref_idx)
+    if not oid and nick_hint:
+        # 先查本地昵称表（零请求、不受 11253 影响），查不到再打成员列表接口
+        _loid, _ln = _gm_local_nick_oid(botdir, gid, nick_hint)
+        if _loid:
+            oid = _loid
+            log("群管理：#%s 本地昵称表命中「%s」→ %s" % (cmd, nick_hint, _oid8(_loid)),
+                appid, cat="判定", lv="detail")
+        elif _ln > 1:
+            await _gm_say(api, appid, gid, mid,
+                          "群里有 %d 个叫「%s」的成员，昵称匹配不可靠，不执行 #%s"
+                          % (_ln, nick_hint, cmd))
+            return True
     if not oid and nick_hint:
         m_status, found_oid, m_meta = await _gm_member_lookup(api, appid, gid, nick_hint)
         if m_status == "ok" and found_oid:
