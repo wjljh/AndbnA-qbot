@@ -270,7 +270,8 @@ fun LocalTextsContent(
             val chats = sessions[bot.appid].orEmpty()
             val expanded = expandedBot == bot.appid
             // 多选中把每一组都展开：跨 bot 选择时不能有「选了却看不见」的行
-            val shown = if (expanded || selecting) chats else chats.take(4)
+            // 默认不摊开会话行：一屏能排下所有 bot，点「查看」才一次性全展开
+            val shown = if (expanded || selecting) chats else emptyList()
             item(key = "bot-" + bot.appid) {
                 PrefSection {
                     // 卡片头：与 BotCard 同规格（PrefCardContent + 17sp(550) 标题 + 副标题）
@@ -337,9 +338,9 @@ fun LocalTextsContent(
                     PrefDivider()
                     PrefCardContent {
                         PanelPillRow {
-                            if (chats.size > 4) {
+                            if (chats.isNotEmpty()) {
                                 PanelSecondaryButton(
-                                    text = if (expanded) "收起" else "看全部 ${chats.size} 个",
+                                    text = if (expanded) "收起" else "查看 ${chats.size} 个",
                                     onClick = { expandedBot = if (expanded) "" else bot.appid },
                                     modifier = Modifier.weight(1f),
                                 )
