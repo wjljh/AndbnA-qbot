@@ -323,6 +323,7 @@ fun PrefBasicRow(
     summary: String? = null,
     endText: String? = null,
     icon: ImageVector? = null,
+    enabled: Boolean = true,
     endActions: (@Composable RowScope.() -> Unit)? = null,
     onClick: (() -> Unit)? = null,
 ) {
@@ -341,6 +342,7 @@ fun PrefBasicRow(
         title = title,
         summary = summary,
         summaryColor = BasicComponentDefaults.summaryColor(color = PanelColors.onSurfaceVariantSummary),
+        enabled = enabled,
         modifier = modifier,
         insideMargin = PrefTokens.RowInside,
         startAction = icon?.let { { PrefRowIcon(it) } },

@@ -26,6 +26,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.wjljh.andbna.ModelCatalog
@@ -34,7 +35,6 @@ import com.wjljh.andbna.ui.PanelColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import top.yukonga.miuix.kmp.basic.HorizontalDivider
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.basic.Switch
@@ -170,25 +170,32 @@ fun BotFormSwitchRow(
  * [saved] 只影响提示语：编辑页里已存过就不再要求重填（留空 = 不改）。
  */
 @Composable
-fun BotFormSecretSection(saved: Boolean, value: String, onValueChange: (String) -> Unit) {
-    BotFormSection(title = "密钥") {
-        BotFormField(
-            label = "AppSecret",
-            value = value,
-            onValueChange = onValueChange,
-            hint = if (saved) "已保存，留空则不修改" else "填入 AppSecret",
-            secret = true,
-            ellipsis = true,
-        )
-        Text(
+fun BotFormSecretSection(
+    saved: Boolean,
+    value: String,
+    onValueChange: (String) -> Unit,
+    bottomGap: Dp = PanelTokens.CardSpacing,
+) {
+    PrefSection(
+        title = "密钥",
+        modifier = if (bottomGap > 0.dp) Modifier.padding(bottom = bottomGap) else Modifier,
+    ) {
+        PrefCardContent {
+            BotFormField(
+                label = "AppSecret",
+                value = value,
+                onValueChange = onValueChange,
+                hint = if (saved) "已保存，留空则不修改" else "填入 AppSecret",
+                secret = true,
+                ellipsis = true,
+            )
+        }
+        PrefNote(
             text = if (saved) {
                 "已保存（Keystore AES-256/GCM 加密，落盘看不到明文）；留空保存 = 不改"
             } else {
                 "未填写 AppSecret 或丢失"
             },
-            fontSize = 13.sp,
-            color = PanelColors.onSurfaceVariantSummary,
-            modifier = Modifier.padding(start = 4.dp, top = 6.dp),
         )
     }
 }
@@ -207,11 +214,14 @@ fun BotFormPersonaSection(
     onImport: () -> Unit,
     onDeleteCustom: (String) -> Unit,
     note: String = "",
+    bottomGap: Dp = PanelTokens.CardSpacing,
 ) {
     val items = remember(personas) { personas + PERSONA_IMPORT_ITEM }
-    BotFormSection(title = "人格") {
-        PanelDropdown(
-            insideMargin = PanelTokens.PrefInside,
+    PrefSection(
+        title = "人格",
+        modifier = if (bottomGap > 0.dp) Modifier.padding(bottom = bottomGap) else Modifier,
+    ) {
+        PrefDropdownRow(
             title = "人格",
             // 没选中时右侧会显示候选首项（dropdown 自身行为），说明里点明「点开才算选中」
             summary = if (selected.isBlank()) "未选择，点右侧展开" else "当前：" + selected,
@@ -222,61 +232,49 @@ fun BotFormPersonaSection(
             },
         )
         if (customNames.isNotEmpty()) {
-            HorizontalDivider(
-                modifier = Modifier.padding(vertical = 8.dp),
-                thickness = PanelTokens.Divider,
-                color = PanelColors.dividerLine,
-            )
-            Text(
-                text = "已导入的自定义人格（点一行选中，行尾图标删除）",
-                fontSize = 13.sp,
-                color = PanelColors.onSurfaceVariantSummary,
-                modifier = Modifier.padding(start = 4.dp, bottom = 4.dp),
-            )
-            customNames.forEach { n ->
-                val full = PersonaAssets.CUSTOM_PREFIX + n
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { onSelect(full) },
-                ) {
-                    Text(
-                        text = full,
-                        fontSize = PanelTokens.InfoTitleSize,
-                        fontWeight = if (full == selected) FontWeight(600) else FontWeight(450),
-                        color = if (full == selected) PanelColors.primary else PanelColors.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+            PrefDivider()
+            PrefCardContent(gap = 4.dp) {
+                Text(
+                    text = "已导入的自定义人格（点一行选中，行尾图标删除）",
+                    fontSize = PanelTokens.SummarySize,
+                    color = PanelColors.onSurfaceVariantSummary,
+                )
+                customNames.forEach { n ->
+                    val full = PersonaAssets.CUSTOM_PREFIX + n
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
-                            .weight(1f)
-                            .padding(start = 4.dp),
-                    )
-                    IconButton(onClick = { onDeleteCustom(full) }) {
-                        Icon(
-                            imageVector = MiuixIcons.Delete,
-                            contentDescription = "删除这个自定义人格",
-                            tint = PanelColors.error,
+                            .fillMaxWidth()
+                            .clickable { onSelect(full) },
+                    ) {
+                        Text(
+                            text = full,
+                            fontSize = PanelTokens.InfoTitleSize,
+                            fontWeight = if (full == selected) FontWeight(600) else FontWeight(450),
+                            color = if (full == selected) PanelColors.primary else PanelColors.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
                         )
+                        IconButton(onClick = { onDeleteCustom(full) }) {
+                            Icon(
+                                imageVector = MiuixIcons.Delete,
+                                contentDescription = "删除这个自定义人格",
+                                tint = PanelColors.error,
+                            )
+                        }
                     }
                 }
             }
         }
-        if (note.isNotBlank()) {
-            Text(
-                text = note,
-                fontSize = 13.sp,
-                color = PanelColors.primary,
-                modifier = Modifier.padding(start = 4.dp, top = 6.dp),
-            )
-        } else {
-            Text(
-                text = "导入的 md / txt 复制到应用私有目录 files/personas/ ；上限 256KB。",
-                fontSize = 13.sp,
-                color = PanelColors.onSurfaceVariantSummary,
-                modifier = Modifier.padding(start = 4.dp, top = 6.dp),
-            )
-        }
+        PrefNote(
+            text = if (note.isNotBlank()) {
+                note
+            } else {
+                "导入的 md / txt 复制到应用私有目录 files/personas/ ；上限 256KB。"
+            },
+            color = if (note.isNotBlank()) PanelColors.primary else PanelColors.onSurfaceVariantSummary,
+        )
     }
 }
 
@@ -297,13 +295,17 @@ fun BotFormModelSection(
     onApi: (String) -> Unit,
     onKey: (String) -> Unit,
     onModel: (String) -> Unit,
+    bottomGap: Dp = PanelTokens.CardSpacing,
 ) {
     val scope = rememberCoroutineScope()
     var models by remember { mutableStateOf<List<String>>(emptyList()) }
     var fetching by remember { mutableStateOf(false) }
 
-    BotFormSection(title = "模型") {
-        BotFormSwitchRow(
+    PrefSection(
+        title = "模型",
+        modifier = if (bottomGap > 0.dp) Modifier.padding(bottom = bottomGap) else Modifier,
+    ) {
+        PrefSwitchRow(
             title = "继承模型配置",
             summary = if (inherit) "用全局模型：" + globalModel.ifBlank { "deepseek-chat" }
             else "本 bot 单独填，写入全局模型配置",
@@ -311,57 +313,52 @@ fun BotFormModelSection(
             onCheckedChange = onInheritChange,
         )
         if (!inherit) {
-            Spacer(Modifier.height(12.dp))
-            BotFormField(
-                label = "接口地址",
-                value = api,
-                onValueChange = onApi,
-                hint = "OpenAI 兼容的 base url",
-                ellipsis = true,
-            )
-            BotFormField(
-                label = "API Key",
-                value = key,
-                onValueChange = onKey,
-                hint = "sk-… 开头的密钥",
-                secret = true,
-                ellipsis = true,
-            )
-            BotFormField(
-                label = "模型",
-                value = model,
-                onValueChange = onModel,
-                hint = "如 deepseek-flash",
-            )
-            Spacer(Modifier.height(6.dp))
-            PanelPillRow {
-                PanelSecondaryButton(
-                    text = if (fetching) "获取中…" else "获取模型",
-                    enabled = !fetching && api.isNotBlank() && key.isNotBlank(),
-                    onClick = {
-                        fetching = true
-                        scope.launch {
-                            val out = withContext(Dispatchers.IO) { ModelCatalog.fetch(api, key) }
-                            fetching = false
-                            models = out.models
-                            if (out.error.isNotBlank()) AppToast.show(out.error)
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth(),
+            PrefDivider()
+            PrefCardContent(gap = 6.dp) {
+                BotFormField(
+                    label = "接口地址",
+                    value = api,
+                    onValueChange = onApi,
+                    hint = "OpenAI 兼容的 base url",
+                    ellipsis = true,
                 )
+                BotFormField(
+                    label = "API Key",
+                    value = key,
+                    onValueChange = onKey,
+                    hint = "sk-… 开头的密钥",
+                    secret = true,
+                    ellipsis = true,
+                )
+                BotFormField(
+                    label = "模型",
+                    value = model,
+                    onValueChange = onModel,
+                    hint = "如 deepseek-flash",
+                )
+                PanelPillRow {
+                    PanelSecondaryButton(
+                        text = if (fetching) "获取中…" else "获取模型",
+                        enabled = !fetching && api.isNotBlank() && key.isNotBlank(),
+                        onClick = {
+                            fetching = true
+                            scope.launch {
+                                val out = withContext(Dispatchers.IO) { ModelCatalog.fetch(api, key) }
+                                fetching = false
+                                models = out.models
+                                if (out.error.isNotBlank()) AppToast.show(out.error)
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
             }
             if (api.isBlank() || key.isBlank()) {
-                Text(
-                    text = "填好「接口地址 + API Key」才能获取模型",
-                    fontSize = 13.sp,
-                    color = PanelColors.onSurfaceVariantSummary,
-                    modifier = Modifier.padding(start = 4.dp, top = 6.dp),
-                )
+                PrefNote(text = "填好「接口地址 + API Key」才能获取模型")
             }
             if (models.isNotEmpty()) {
-                Spacer(Modifier.height(6.dp))
-                PanelDropdown(
-                    insideMargin = PanelTokens.PrefInside,
+                PrefDivider()
+                PrefDropdownRow(
                     title = "从列表选模型",
                     summary = "共 " + models.size + " 个（" +
                         (if (models.indexOf(model) >= 0) "当前已选中" else "还没选") + "）",

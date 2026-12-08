@@ -2,19 +2,14 @@ package com.wjljh.andbna.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -52,41 +47,38 @@ import com.wjljh.andbna.ui.component.BotFormField
 import com.wjljh.andbna.ui.component.BotFormModelSection
 import com.wjljh.andbna.ui.component.BotFormPersonaSection
 import com.wjljh.andbna.ui.component.BotFormSecretSection
-import com.wjljh.andbna.ui.component.BotFormSection
-import com.wjljh.andbna.ui.component.BotFormSwitchRow
 import com.wjljh.andbna.ui.component.AppToast
-import com.wjljh.andbna.ui.component.PanelDropdown
 import com.wjljh.andbna.ui.component.rememberPersonaImporter
-import com.wjljh.andbna.ui.component.PanelArrowRow
-import com.wjljh.andbna.ui.component.PanelGroupCard
 import com.wjljh.andbna.ui.component.PanelIconPillButton
-import com.wjljh.andbna.ui.component.PanelListRow
 import com.wjljh.andbna.ui.component.PanelMetrics
 import com.wjljh.andbna.ui.component.PanelPillRow
 import com.wjljh.andbna.ui.component.PanelPrimaryButton
 import com.wjljh.andbna.ui.component.PanelSecondaryButton
 import com.wjljh.andbna.ui.component.PanelTokens
+import com.wjljh.andbna.ui.component.PrefArrowRow
+import com.wjljh.andbna.ui.component.PrefBasicRow
+import com.wjljh.andbna.ui.component.PrefCardContent
+import com.wjljh.andbna.ui.component.PrefDivider
+import com.wjljh.andbna.ui.component.PrefDropdownRow
+import com.wjljh.andbna.ui.component.PrefNote
+import com.wjljh.andbna.ui.component.PrefSection
+import com.wjljh.andbna.ui.component.PrefSwitchRow
+import com.wjljh.andbna.ui.component.SecondaryPrefScaffold
 import com.wjljh.andbna.ui.util.PredictiveBackGate
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
-import top.yukonga.miuix.kmp.basic.HorizontalDivider
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.IconButton
-import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.Switch
 import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.basic.TextField
-import top.yukonga.miuix.kmp.basic.TopAppBar
 import top.yukonga.miuix.kmp.layout.DialogMotion
 import top.yukonga.miuix.kmp.window.WindowDialog
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.extended.Add
-import top.yukonga.miuix.kmp.icon.extended.Back
 import top.yukonga.miuix.kmp.icon.extended.Delete
-import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.nav.core.NavDisplay
 import top.yukonga.miuix.kmp.nav.core.NavDisplayEffects
 import top.yukonga.miuix.kmp.nav.core.NavKey
@@ -433,436 +425,6 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
         }
     }
 
-    val body: @Composable () -> Unit = {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = PanelTokens.PageHorizontal, vertical = PanelTokens.PageTop),
-        ) {
-            // ① 基本信息：AppID 只读 + 启用开关 + 名字
-            BotFormSection(title = "基本信息") {
-                Text(
-                    text = "AppID 无法更改",
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight(550),
-                    color = PanelColors.onSurfaceVariantSummary,
-                    modifier = Modifier.padding(start = 4.dp),
-                )
-                Text(
-                    text = appid,
-                    fontSize = PanelTokens.InfoValueSize,
-                    color = PanelColors.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(start = 4.dp, top = 4.dp),
-                )
-                HorizontalDivider(
-                    modifier = Modifier.padding(vertical = 12.dp),
-                    thickness = PanelTokens.Divider,
-                    color = PanelColors.dividerLine,
-                )
-                BotFormSwitchRow(
-                    title = "启用",
-                    summary = if (enabled) "保存就上线" else "保存就下线",
-                    checked = enabled,
-                    onCheckedChange = { enabled = it },
-                )
-                Spacer(Modifier.height(12.dp))
-                BotFormField(
-                    label = "名字",
-                    value = name,
-                    onValueChange = { name = it },
-                    hint = "方便认，可留空",
-                )
-            }
-
-            // ② 密钥：落盘加密（Keystore），输入框默认掩码 + 眼睛切换，留空 = 不修改
-            BotFormSecretSection(
-                saved = bot?.secret?.isNotBlank() == true,
-                value = secret,
-                onValueChange = { secret = it },
-            )
-
-            // ③ 主人 openid：只留这一项（群 / 私聊 openid 两组按用户要求删掉）
-            BotFormSection(title = "主人 openid") {
-                Text(
-                    text = "定时问候私聊和主人互动所需要",
-                    fontSize = 13.sp,
-                    color = PanelColors.onSurfaceVariantSummary,
-                    modifier = Modifier.padding(start = 4.dp, bottom = 8.dp),
-                )
-                if (owner.isBlank()) {
-                    Text(
-                        text = "未采集到主人openid：启用 bot 后私信一条消息给 bot 即可回此处采集",
-                        fontSize = 13.sp,
-                        color = PanelColors.onSurfaceVariantSummary,
-                        modifier = Modifier.padding(start = 4.dp, bottom = 8.dp),
-                    )
-                } else {
-                    // 单行 + 等宽 + 超长省略号，不再用整块大方块占半屏
-                    Text(
-                        text = owner,
-                        fontSize = 13.sp,
-                        fontFamily = FontFamily.Monospace,
-                        color = PanelColors.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(start = 4.dp),
-                    )
-                }
-                Spacer(Modifier.height(8.dp))
-                PanelPillRow {
-                    PanelSecondaryButton(
-                        text = "从运行记录采集",
-                        onClick = { scope.launch { collectIds(notify = true) } },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-            }
-
-            // ⑤ 人格：内置档（assets/personas）+ 自定义档（files/personas），末尾「自定义…（导入文件）」
-            BotFormPersonaSection(
-                personas = personas,
-                selected = persona,
-                customNames = customNames,
-                onSelect = { persona = it },
-                onImport = { openPersonaPicker() },
-                onDeleteCustom = { full ->
-                    PersonaAssets.deleteCustom(ctx, full)
-                    personas = PersonaAssets.listAll(ctx)
-                    if (persona == full) persona = ""
-                    AppToast.show("已删除人格：" + full.removePrefix(PersonaAssets.CUSTOM_PREFIX))
-                },
-            )
-
-            // ⑥ 称呼：只有两个对象（主人 / 其他人），写 <botdir>/phrases.json 的 aliases
-            BotFormSection(title = "称呼") {
-                BotFormField(
-                    label = "主人",
-                    value = aliasMaster,
-                    onValueChange = { aliasMaster = it },
-                    hint = "怎么称呼主人",
-                )
-                BotFormField(
-                    label = "其他人",
-                    value = aliasOthers,
-                    onValueChange = { aliasOthers = it },
-                    hint = "怎么称呼其他人",
-                )
-                Text(
-                    text = "主人就是上方记录到的 openid",
-                    fontSize = 13.sp,
-                    color = PanelColors.onSurfaceVariantSummary,
-                    modifier = Modifier.padding(start = 4.dp, top = 6.dp),
-                )
-            }
-
-            // ⑥′ 表情 / 图片库：一行入口（张数写进 summary），点开二级页管理。
-            //     行本身用共享的 [PanelArrowRow]，不再自绘 Row + 尾部箭头。
-            PanelGroupCard {
-                PanelArrowRow(
-                    title = "表情 / 图片库",
-                    summary = "点开管理：导图、删图 · " +
-                        (if (stickerCount > 0) stickerCount.toString() + " 张" else "未添加"),
-                    modifier = Modifier.navTransitionSource(route = BotSub.Stickers),
-                    onClick = { openSub(BotSub.Stickers) },
-                )
-            }
-            Spacer(Modifier.height(PanelTokens.CardSpacing))
-
-            // ⑥″ 观看视频：按 bot 的三态覆盖（跟随全局 / 开 / 关）。改完立刻写文件，
-            //     不用点保存 —— Python 侧每条消息现读 <botdir>/video_watch.json。
-            BotFormSection(title = "观看视频") {
-                PanelDropdown(
-                    insideMargin = PanelTokens.PrefInside,
-                    title = "观看视频",
-                    summary = "是否让bot「观看」视频",
-                    items = videoWatchLabels(globalVideoWatch),
-                    selectedIndex = videoWatchIndex(videoWatchOverride),
-                    onSelectedIndexChange = { i ->
-                        val v = videoWatchValue(i)
-                        videoWatchOverride = v
-                        BotStore.setVideoWatchOverride(ctx, appid, v)
-                        AppToast.show(
-                            "观看视频：" + when (v) {
-                                null -> "跟随全局"
-                                true -> "开"
-                                false -> "关"
-                            }
-                        )
-                    },
-                )
-            }
-            Spacer(Modifier.height(PanelTokens.CardSpacing))
-
-            // ⑦ 问候：总开关 + 发到哪 + 时段表（每段在窗口内随机挑一刻发一条）
-            BotFormSection(title = "问候") {
-                BotFormSwitchRow(
-                    title = "启用定时问候",
-                    summary = if (greetOn) "到点问候" else "不启用问候",
-                    checked = greetOn,
-                    onCheckedChange = { greetOn = it },
-                )
-                Spacer(Modifier.height(12.dp))
-                BotFormSwitchRow(
-                    title = "发到主人私聊",
-                    summary = "发给主人的私聊",
-                    checked = greetOwner,
-                    onCheckedChange = { greetOwner = it },
-                )
-                Spacer(Modifier.height(12.dp))
-                BotFormSwitchRow(
-                    title = "发到所有已知群",
-                    summary = "运行记录里出现过的群都发，可到下方「按群单独设置」对群单独配置。",
-                    checked = greetGroups,
-                    onCheckedChange = { greetGroups = it },
-                )
-                Text(
-                    text = "每天在窗口里随机挑一刻，bot 之间错开。",
-                    fontSize = 13.sp,
-                    color = PanelColors.onSurfaceVariantSummary,
-                    modifier = Modifier.padding(start = 4.dp, top = 6.dp),
-                )
-                HorizontalDivider(
-                    modifier = Modifier.padding(vertical = 12.dp),
-                    thickness = PanelTokens.Divider,
-                    color = PanelColors.dividerLine,
-                )
-                // 进群欢迎：写 <botdir>/group_admin/_default.json 的 welcome（契约与群管理规则页同一份）
-                BotFormSwitchRow(
-                    title = "进群欢迎",
-                    summary = "新成员入群欢迎",
-                    checked = welcomeOn,
-                    onCheckedChange = { welcomeOn = it },
-                )
-                Text(
-                    text = "先去 QQ 开放平台开「群成员事件」，不然收不到",
-                    fontSize = 13.sp,
-                    color = PanelColors.onSurfaceVariantSummary,
-                    modifier = Modifier.padding(start = 4.dp, top = 6.dp),
-                )
-                Spacer(Modifier.height(12.dp))
-                BotFormSwitchRow(
-                    title = "@ 新成员",
-                    summary = if (welcomeAt) "欢迎语前面 @ 新成员" else "不 @，只发欢迎语",
-                    checked = welcomeAt,
-                    onCheckedChange = { welcomeAt = it },
-                )
-                if (welcomeBuiltin) {
-                    // 内置人格：文案由人格定死（与 Python 侧预设一致），输入框置灰只读
-                    ReadOnlyWelcomeField(
-                        value = builtinW.of(welcomeName, welcomeText),
-                        hint = "内置人格无法更改欢迎语",
-                    )
-                } else {
-                    BotFormField(
-                        label = "欢迎语",
-                        value = welcomeText,
-                        onValueChange = { welcomeText = it },
-                        hint = "比如：欢迎～随便问",
-                        singleLine = false,
-                        minLines = 2,
-                        modifier = Modifier.padding(top = 8.dp),
-                    )
-                }
-                HorizontalDivider(
-                    modifier = Modifier.padding(vertical = 12.dp),
-                    thickness = PanelTokens.Divider,
-                    color = PanelColors.dividerLine,
-                )
-                Text(
-                    text = if (preset) {
-                        "内置文案无法更改，时刻和窗口可改"
-                    } else {
-                        "时段和问候能增删，行首可选开关"
-                    },
-                    fontSize = 13.sp,
-                    color = if (preset) PanelColors.onSurfaceVariantSummary else PanelColors.primary,
-                    modifier = Modifier.padding(start = 4.dp, bottom = 8.dp),
-                )
-                Text(
-                    text = "已关闭",
-                    fontSize = 13.sp,
-                    color = PanelColors.onSurfaceVariantSummary,
-                    modifier = Modifier.padding(start = 4.dp, bottom = 8.dp),
-                )
-                if (slots.isEmpty()) {
-                    Text(
-                        text = "设置时段",
-                        fontSize = 13.sp,
-                        color = PanelColors.onSurfaceVariantSummary,
-                        modifier = Modifier.padding(start = 4.dp, bottom = 8.dp),
-                    )
-                }
-                slots.forEachIndexed { index, s ->
-                    if (index > 0) {
-                        HorizontalDivider(
-                            modifier = Modifier.padding(vertical = 6.dp),
-                            thickness = PanelTokens.Divider,
-                            color = PanelColors.dividerLine,
-                        )
-                    }
-                    GreetSlotRow(
-                        slot = s,
-                        preset = preset,
-                        expanded = openSlot == index,
-                        onToggleExpand = { openSlot = if (openSlot == index) -1 else index },
-                        onChange = { next ->
-                            slots = slots.toMutableList().also { it[index] = next }
-                        },
-                        onDelete = {
-                            slots = slots.filterIndexed { i, _ -> i != index }
-                            if (openSlot >= slots.size) openSlot = -1
-                        },
-                    )
-                }
-                if (!preset) {
-                    Spacer(Modifier.height(12.dp))
-                    PanelPillRow {
-                        PanelIconPillButton(
-                            text = "添加时段",
-                            icon = MiuixIcons.Add,
-                            onClick = {
-                                slots = slots + GreetSlot(
-                                    name = "",
-                                    at = "12:00",
-                                    windowMin = "30",
-                                    lines = listOf(""),
-                                )
-                                openSlot = slots.size - 1
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
-                }
-            }
-
-            // ⑧ 群里接话：按 bot 的三态覆盖（跟随全局 / 开 / 关）。设置页那一行是全局默认，
-            //    两者是**不同的存储**：这里改的是 BotStore.group_autochat_override，只影响本 bot。
-            BotFormSection(title = "群内接话") {
-                PanelDropdown(
-                    insideMargin = PanelTokens.PrefInside,
-                    title = "群里自动接话",
-                    summary = "关闭时群里只回 @",
-                    items = AUTOCHAT_LABELS,
-                    selectedIndex = autochatIndex(autochatOverride),
-                    onSelectedIndexChange = { i ->
-                        val v = autochatValue(i)
-                        autochatOverride = v
-                        ctx.setGroupAutochatOverride(appid, v)
-                        // 立刻推给 Python（判定是每条消息现读的），不用重启 bot
-                        scope.launch {
-                            withContext(Dispatchers.IO) {
-                                BotHost.setGroupAutochatOverride(ctx, appid, v)
-                            }
-                            AppToast.show("群里自动接话：" + AUTOCHAT_LABELS[i])
-                        }
-                    },
-                )
-            }
-
-            // 回复判定 + 回复延迟：都是**按 bot 的覆盖**（跟随全局 = 落盘 "" 与 0,0），
-            // 改这里只影响本 bot，保存时跟其它字段一起写 localbots.json（沿用「保存即重启该 bot」）。
-            BotFormSection(title = "回复判定与延迟") {
-                if (judgeRandom) {
-                    // 随机判定：三档覆盖不生效（真正生效的是设置页的「闲聊概率」），
-                    // 这一行只留灰字说明、不给下拉 —— 点了也改不了任何东西。
-                    PanelListRow(
-                        title = "回复判定",
-                        meta = "跟随全局 · 随机模式",
-                        enabled = false,
-                    )
-                } else {
-                    PanelDropdown(
-                        insideMargin = PanelTokens.PrefInside,
-                        title = "回复判定",
-                        summary = "没被 @ 时的插话策略",
-                        items = judgeLabels(globalJudge),
-                        selectedIndex = judgeIndex(judgeOverride),
-                        onSelectedIndexChange = { i ->
-                            judgeOverride = judgeValue(i)
-                            AppToast.show("回复判定：" + judgeLabels(globalJudge)[i] + "，保存后生效")
-                        },
-                    )
-                }
-                HorizontalDivider(
-                    modifier = Modifier.padding(vertical = 6.dp),
-                    thickness = PanelTokens.Divider,
-                    color = PanelColors.dividerLine,
-                )
-                PanelDropdown(
-                    insideMargin = PanelTokens.PrefInside,
-                    title = "回复延迟",
-                    summary = "区间内时间回复等待时间",
-                    items = botDelayLabels(globalDelayMin, globalDelayMax, delayMinMs, delayMaxMs),
-                    selectedIndex = botDelayIndex(delayMinMs, delayMaxMs),
-                    onSelectedIndexChange = { i ->
-                        when {
-                            // 0 = 跟随全局：两个键都写 0，Python 侧按全局那档
-                            i == 0 -> {
-                                delayMinMs = 0
-                                delayMaxMs = 0
-                                AppToast.show("回复延迟：跟随全局，保存后生效")
-                            }
-                            // 最后一项 = 自定义…：弹两行秒数面板，值回来再写状态
-                            i >= BOT_DELAY_CHOICES.size + 1 -> showDelayDialog = true
-                            else -> {
-                                val c = BOT_DELAY_CHOICES[i - 1]
-                                delayMinMs = c.min
-                                delayMaxMs = c.max
-                                AppToast.show("回复延迟：" + c.label + "，保存后生效")
-                            }
-                        }
-                    },
-                )
-            }
-
-            // ⑨ 群配置：每个群单独设自动接话 / 每日额度 / 联网 / 整群静音
-            //    （<botdir>/groups/<openid>.json；没配过的群沿用上面那三层判定）
-            BotFormSection(title = "群配置") {
-                PanelArrowRow(
-                    title = "按群单独设置",
-                    summary = "用于单独配置各个已进群聊",
-                    modifier = Modifier.navTransitionSource(route = BotSub.Groups),
-                    onClick = { openSub(BotSub.Groups) },
-                )
-            }
-
-            // ⑨′ 群管理：一行入口（右侧「N 个群已配置」），点开二级页挑群设规则
-            //     （<botdir>/group_admin/<openid>.json；没配过的群完全不管）
-            PanelGroupCard {
-                PanelArrowRow(
-                    title = "群管理",
-                    summary = "关键词和惩罚阶梯，点开挑群 · " + adminCount + " 个群已配置",
-                    modifier = Modifier.navTransitionSource(route = BotSub.Admin),
-                    onClick = { openSub(BotSub.Admin) },
-                )
-            }
-            Spacer(Modifier.height(PanelTokens.CardSpacing))
-
-            // ⑨ 模型：继承开关 / 接口地址 / API Key / 模型下拉（与「添加 bot」页同一份共享组件）
-            BotFormModelSection(
-                inherit = inherit,
-                onInheritChange = { inherit = it },
-                globalModel = globalModel,
-                api = llmA,
-                key = llmK,
-                model = llmM,
-                onApi = { llmA = it },
-                onKey = { llmK = it },
-                onModel = { llmM = it },
-            )
-
-            // ⑩ 动作：两个胶囊本身有底，不再给它们套一层卡（一卡一行按钮 = 最典型的臃肿）
-            PanelPillRow {
-                PanelPrimaryButton(text = "保存", onClick = { saveAll() }, modifier = Modifier.weight(1f))
-                PanelSecondaryButton(text = "返回", onClick = onBack, modifier = Modifier.weight(1f))
-            }
-            Spacer(Modifier.height(PanelTokens.CardSpacing))
-        }
-    }
-
     // 本页 / 群配置 / 群管理 / 表情图片库：同一条 NavDisplay 通道，转场与 App 层二级页同源
     // （navExpansion()：从被点的卡片展开；拿不到锚点时库自己退回滑入）。
     // 用本层自己的栈而不是往 App 的栈上 push：编辑页状态全在 remember 里，被新 entry 盖掉会丢。
@@ -875,26 +437,378 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
     ) {
         // 本页：根 entry，自己不带侧滑（与 App 层 Route.Main 同规矩）
         entry<BotSub.Edit>(swipeDismiss = NavSwipeDirection.None) {
-            Scaffold(
-                containerColor = MiuixTheme.colorScheme.surface,
-                topBar = {
-                    TopAppBar(
-                        title = title,
-                        largeTitle = title,
-                        subtitle = "AppID " + appid,
-                        navigationIcon = {
-                            IconButton(onClick = onBack) {
-                                Icon(
-                                    imageVector = MiuixIcons.Back,
-                                    contentDescription = "返回",
-                                    tint = MiuixTheme.colorScheme.onBackground,
+            SecondaryPrefScaffold(
+                metrics = metrics,
+                title = title,
+                subtitle = "AppID " + appid,
+                onBack = onBack,
+            ) {
+                // ① 基本信息：AppID 只读 + 启用开关 + 名字
+                PrefSection(title = "基本信息") {
+                    PrefBasicRow(
+                        title = "AppID 无法更改",
+                        summary = appid,
+                    )
+                    PrefDivider()
+                    PrefSwitchRow(
+                        title = "启用",
+                        summary = if (enabled) "保存就上线" else "保存就下线",
+                        checked = enabled,
+                        onCheckedChange = { enabled = it },
+                    )
+                    PrefDivider()
+                    PrefCardContent {
+                        BotFormField(
+                            label = "名字",
+                            value = name,
+                            onValueChange = { name = it },
+                            hint = "方便认，可留空",
+                        )
+                    }
+                }
+
+                // ② 密钥：落盘加密（Keystore），输入框默认掩码 + 眼睛切换，留空 = 不修改
+                BotFormSecretSection(
+                    saved = bot?.secret?.isNotBlank() == true,
+                    value = secret,
+                    onValueChange = { secret = it },
+                    bottomGap = 0.dp,
+                )
+
+                // ③ 主人 openid：只留这一项（群 / 私聊 openid 两组按用户要求删掉）
+                PrefSection(title = "主人 openid") {
+                    PrefCardContent(gap = 8.dp) {
+                        Text(
+                            text = "定时问候私聊和主人互动所需要",
+                            fontSize = PanelTokens.SummarySize,
+                            color = PanelColors.onSurfaceVariantSummary,
+                        )
+                        if (owner.isBlank()) {
+                            Text(
+                                text = "未采集到主人openid：启用 bot 后私信一条消息给 bot 即可回此处采集",
+                                fontSize = PanelTokens.SummarySize,
+                                color = PanelColors.onSurfaceVariantSummary,
+                            )
+                        } else {
+                            // 单行 + 等宽 + 超长省略号，不再用整块大方块占半屏
+                            Text(
+                                text = owner,
+                                fontSize = PanelTokens.SummarySize,
+                                fontFamily = FontFamily.Monospace,
+                                color = PanelColors.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        PanelPillRow {
+                            PanelSecondaryButton(
+                                text = "从运行记录采集",
+                                onClick = { scope.launch { collectIds(notify = true) } },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                    }
+                }
+
+                // ⑤ 人格：内置档（assets/personas）+ 自定义档（files/personas），末尾「自定义…（导入文件）」
+                BotFormPersonaSection(
+                    personas = personas,
+                    selected = persona,
+                    customNames = customNames,
+                    onSelect = { persona = it },
+                    onImport = { openPersonaPicker() },
+                    onDeleteCustom = { full ->
+                        PersonaAssets.deleteCustom(ctx, full)
+                        personas = PersonaAssets.listAll(ctx)
+                        if (persona == full) persona = ""
+                        AppToast.show("已删除人格：" + full.removePrefix(PersonaAssets.CUSTOM_PREFIX))
+                    },
+                    bottomGap = 0.dp,
+                )
+
+                // ⑥ 称呼：只有两个对象（主人 / 其他人），写 <botdir>/phrases.json 的 aliases
+                PrefSection(title = "称呼") {
+                    PrefCardContent(gap = 4.dp) {
+                        BotFormField(
+                            label = "主人",
+                            value = aliasMaster,
+                            onValueChange = { aliasMaster = it },
+                            hint = "怎么称呼主人",
+                        )
+                        BotFormField(
+                            label = "其他人",
+                            value = aliasOthers,
+                            onValueChange = { aliasOthers = it },
+                            hint = "怎么称呼其他人",
+                        )
+                    }
+                    PrefNote(text = "主人就是上方记录到的 openid")
+                }
+
+                // ⑥′ 表情 / 图片库：一行入口（张数写进 summary），点开二级页管理。
+                PrefSection {
+                    PrefArrowRow(
+                        title = "表情 / 图片库",
+                        summary = "点开管理：导图、删图 · " +
+                            (if (stickerCount > 0) stickerCount.toString() + " 张" else "未添加"),
+                        modifier = Modifier.navTransitionSource(route = BotSub.Stickers),
+                        onClick = { openSub(BotSub.Stickers) },
+                    )
+                }
+
+                // ⑥″ 观看视频：按 bot 的三态覆盖（跟随全局 / 开 / 关）。改完立刻写文件，
+                //     不用点保存 —— Python 侧每条消息现读 <botdir>/video_watch.json。
+                PrefSection(title = "观看视频") {
+                    PrefDropdownRow(
+                        title = "观看视频",
+                        summary = "是否让bot「观看」视频",
+                        items = videoWatchLabels(globalVideoWatch),
+                        selectedIndex = videoWatchIndex(videoWatchOverride),
+                        onSelectedIndexChange = { i ->
+                            val v = videoWatchValue(i)
+                            videoWatchOverride = v
+                            BotStore.setVideoWatchOverride(ctx, appid, v)
+                            AppToast.show(
+                                "观看视频：" + when (v) {
+                                    null -> "跟随全局"
+                                    true -> "开"
+                                    false -> "关"
+                                }
+                            )
+                        },
+                    )
+                }
+
+                // ⑦ 问候：总开关 + 发到哪 + 时段表（每段在窗口内随机挑一刻发一条）
+                PrefSection(title = "问候") {
+                    PrefSwitchRow(
+                        title = "启用定时问候",
+                        summary = if (greetOn) "到点问候" else "不启用问候",
+                        checked = greetOn,
+                        onCheckedChange = { greetOn = it },
+                    )
+                    PrefSwitchRow(
+                        title = "发到主人私聊",
+                        summary = "发给主人的私聊",
+                        checked = greetOwner,
+                        onCheckedChange = { greetOwner = it },
+                    )
+                    PrefSwitchRow(
+                        title = "发到所有已知群",
+                        summary = "运行记录里出现过的群都发，可到下方「按群单独设置」对群单独配置。",
+                        checked = greetGroups,
+                        onCheckedChange = { greetGroups = it },
+                    )
+                    PrefNote(text = "每天在窗口里随机挑一刻，bot 之间错开。")
+                    PrefDivider()
+                    // 进群欢迎：写 <botdir>/group_admin/_default.json 的 welcome（契约与群管理规则页同一份）
+                    PrefSwitchRow(
+                        title = "进群欢迎",
+                        summary = "新成员入群欢迎",
+                        checked = welcomeOn,
+                        onCheckedChange = { welcomeOn = it },
+                    )
+                    PrefNote(text = "先去 QQ 开放平台开「群成员事件」，不然收不到")
+                    PrefSwitchRow(
+                        title = "@ 新成员",
+                        summary = if (welcomeAt) "欢迎语前面 @ 新成员" else "不 @，只发欢迎语",
+                        checked = welcomeAt,
+                        onCheckedChange = { welcomeAt = it },
+                    )
+                    PrefCardContent {
+                        if (welcomeBuiltin) {
+                            // 内置人格：文案由人格定死（与 Python 侧预设一致），输入框置灰只读
+                            ReadOnlyWelcomeField(
+                                value = builtinW.of(welcomeName, welcomeText),
+                                hint = "内置人格无法更改欢迎语",
+                            )
+                        } else {
+                            BotFormField(
+                                label = "欢迎语",
+                                value = welcomeText,
+                                onValueChange = { welcomeText = it },
+                                hint = "比如：欢迎～随便问",
+                                singleLine = false,
+                                minLines = 2,
+                            )
+                        }
+                    }
+                    PrefDivider()
+                    PrefCardContent(gap = 8.dp) {
+                        Text(
+                            text = if (preset) {
+                                "内置文案无法更改，时刻和窗口可改"
+                            } else {
+                                "时段和问候能增删，行首可选开关"
+                            },
+                            fontSize = PanelTokens.SummarySize,
+                            color = if (preset) PanelColors.onSurfaceVariantSummary else PanelColors.primary,
+                        )
+                        Text(
+                            text = "已关闭",
+                            fontSize = PanelTokens.SummarySize,
+                            color = PanelColors.onSurfaceVariantSummary,
+                        )
+                        if (slots.isEmpty()) {
+                            Text(
+                                text = "设置时段",
+                                fontSize = PanelTokens.SummarySize,
+                                color = PanelColors.onSurfaceVariantSummary,
+                            )
+                        }
+                        slots.forEachIndexed { index, s ->
+                            if (index > 0) {
+                                PrefDivider(startIndent = 0.dp, endIndent = 0.dp)
+                            }
+                            GreetSlotRow(
+                                slot = s,
+                                preset = preset,
+                                expanded = openSlot == index,
+                                onToggleExpand = { openSlot = if (openSlot == index) -1 else index },
+                                onChange = { next ->
+                                    slots = slots.toMutableList().also { it[index] = next }
+                                },
+                                onDelete = {
+                                    slots = slots.filterIndexed { i, _ -> i != index }
+                                    if (openSlot >= slots.size) openSlot = -1
+                                },
+                            )
+                        }
+                        if (!preset) {
+                            PanelPillRow {
+                                PanelIconPillButton(
+                                    text = "添加时段",
+                                    icon = MiuixIcons.Add,
+                                    onClick = {
+                                        slots = slots + GreetSlot(
+                                            name = "",
+                                            at = "12:00",
+                                            windowMin = "30",
+                                            lines = listOf(""),
+                                        )
+                                        openSlot = slots.size - 1
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
                                 )
+                            }
+                        }
+                    }
+                }
+
+                // ⑧ 群里接话：按 bot 的三态覆盖（跟随全局 / 开 / 关）。设置页那一行是全局默认，
+                //    两者是**不同的存储**：这里改的是 BotStore.group_autochat_override，只影响本 bot。
+                PrefSection(title = "群内接话") {
+                    PrefDropdownRow(
+                        title = "群里自动接话",
+                        summary = "关闭时群里只回 @",
+                        items = AUTOCHAT_LABELS,
+                        selectedIndex = autochatIndex(autochatOverride),
+                        onSelectedIndexChange = { i ->
+                            val v = autochatValue(i)
+                            autochatOverride = v
+                            ctx.setGroupAutochatOverride(appid, v)
+                            // 立刻推给 Python（判定是每条消息现读的），不用重启 bot
+                            scope.launch {
+                                withContext(Dispatchers.IO) {
+                                    BotHost.setGroupAutochatOverride(ctx, appid, v)
+                                }
+                                AppToast.show("群里自动接话：" + AUTOCHAT_LABELS[i])
                             }
                         },
                     )
-                },
-            ) { pad ->
-                Box(Modifier.fillMaxSize().padding(pad)) { body() }
+                }
+
+                // 回复判定 + 回复延迟：都是**按 bot 的覆盖**（跟随全局 = 落盘 "" 与 0,0），
+                // 改这里只影响本 bot，保存时跟其它字段一起写 localbots.json（沿用「保存即重启该 bot」）。
+                PrefSection(title = "回复判定与延迟") {
+                    if (judgeRandom) {
+                        // 随机判定：三档覆盖不生效（真正生效的是设置页的「闲聊概率」），
+                        // 这一行只留灰字说明、不给下拉 —— 点了也改不了任何东西。
+                        PrefBasicRow(
+                            title = "回复判定",
+                            summary = "跟随全局 · 随机模式",
+                            enabled = false,
+                        )
+                    } else {
+                        PrefDropdownRow(
+                            title = "回复判定",
+                            summary = "没被 @ 时的插话策略",
+                            items = judgeLabels(globalJudge),
+                            selectedIndex = judgeIndex(judgeOverride),
+                            onSelectedIndexChange = { i ->
+                                judgeOverride = judgeValue(i)
+                                AppToast.show("回复判定：" + judgeLabels(globalJudge)[i] + "，保存后生效")
+                            },
+                        )
+                    }
+                    PrefDivider()
+                    PrefDropdownRow(
+                        title = "回复延迟",
+                        summary = "区间内时间回复等待时间",
+                        items = botDelayLabels(globalDelayMin, globalDelayMax, delayMinMs, delayMaxMs),
+                        selectedIndex = botDelayIndex(delayMinMs, delayMaxMs),
+                        onSelectedIndexChange = { i ->
+                            when {
+                                // 0 = 跟随全局：两个键都写 0，Python 侧按全局那档
+                                i == 0 -> {
+                                    delayMinMs = 0
+                                    delayMaxMs = 0
+                                    AppToast.show("回复延迟：跟随全局，保存后生效")
+                                }
+                                // 最后一项 = 自定义…：弹两行秒数面板，值回来再写状态
+                                i >= BOT_DELAY_CHOICES.size + 1 -> showDelayDialog = true
+                                else -> {
+                                    val c = BOT_DELAY_CHOICES[i - 1]
+                                    delayMinMs = c.min
+                                    delayMaxMs = c.max
+                                    AppToast.show("回复延迟：" + c.label + "，保存后生效")
+                                }
+                            }
+                        },
+                    )
+                }
+
+                // ⑨ 群配置：每个群单独设自动接话 / 每日额度 / 联网 / 整群静音
+                //    （<botdir>/groups/<openid>.json；没配过的群沿用上面那三层判定）
+                PrefSection(title = "群配置") {
+                    PrefArrowRow(
+                        title = "按群单独设置",
+                        summary = "用于单独配置各个已进群聊",
+                        modifier = Modifier.navTransitionSource(route = BotSub.Groups),
+                        onClick = { openSub(BotSub.Groups) },
+                    )
+                }
+
+                // ⑨′ 群管理：一行入口（右侧「N 个群已配置」），点开二级页挑群设规则
+                //     （<botdir>/group_admin/<openid>.json；没配过的群完全不管）
+                PrefSection {
+                    PrefArrowRow(
+                        title = "群管理",
+                        summary = "关键词和惩罚阶梯，点开挑群 · " + adminCount + " 个群已配置",
+                        modifier = Modifier.navTransitionSource(route = BotSub.Admin),
+                        onClick = { openSub(BotSub.Admin) },
+                    )
+                }
+
+                // ⑨ 模型：继承开关 / 接口地址 / API Key / 模型下拉（与「添加 bot」页同一份共享组件）
+                BotFormModelSection(
+                    inherit = inherit,
+                    onInheritChange = { inherit = it },
+                    globalModel = globalModel,
+                    api = llmA,
+                    key = llmK,
+                    model = llmM,
+                    onApi = { llmA = it },
+                    onKey = { llmK = it },
+                    onModel = { llmM = it },
+                    bottomGap = 0.dp,
+                )
+
+                // ⑩ 动作：两个胶囊本身有底，不再给它们套一层卡（一卡一行按钮 = 最典型的臃肿）
+                PanelPillRow {
+                    PanelPrimaryButton(text = "保存", onClick = { saveAll() }, modifier = Modifier.weight(1f))
+                    PanelSecondaryButton(text = "返回", onClick = onBack, modifier = Modifier.weight(1f))
+                }
             }
         }
 

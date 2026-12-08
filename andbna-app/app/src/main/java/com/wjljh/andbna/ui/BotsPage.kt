@@ -4,7 +4,6 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -36,7 +35,6 @@ import com.wjljh.andbna.local.BotStore
 import com.wjljh.andbna.local.LocalBot
 import com.wjljh.andbna.ui.component.AppToast
 import com.wjljh.andbna.ui.component.PanelDangerSolidButton
-import com.wjljh.andbna.ui.component.PanelGroupCard
 import top.yukonga.miuix.kmp.nav.transition.navTransitionSource
 import com.wjljh.andbna.ui.component.PanelIconPillButton
 import com.wjljh.andbna.ui.component.PanelPillRow
@@ -44,15 +42,16 @@ import com.wjljh.andbna.ui.component.PanelPrimaryButton
 import com.wjljh.andbna.ui.component.PanelScreen
 import com.wjljh.andbna.ui.component.PanelSecondaryButton
 import com.wjljh.andbna.ui.component.PanelTokens
-import com.wjljh.andbna.ui.component.cardOutline
+import com.wjljh.andbna.ui.component.PrefBasicRow
+import com.wjljh.andbna.ui.component.PrefCardContent
+import com.wjljh.andbna.ui.component.PrefDivider
+import com.wjljh.andbna.ui.component.PrefSection
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
-import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.FloatingActionButton
-import top.yukonga.miuix.kmp.basic.HorizontalDivider
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.Switch
 import top.yukonga.miuix.kmp.basic.Text
@@ -60,7 +59,6 @@ import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.extended.Add
 import top.yukonga.miuix.kmp.icon.extended.Delete
 import top.yukonga.miuix.kmp.icon.extended.Undo
-import top.yukonga.miuix.kmp.utils.PressFeedbackType
 
 /**
  * Bot 管理（第 3 页）。
@@ -129,41 +127,26 @@ fun BotsPage(
             if (loading && bots.isEmpty()) {
                 // 还没读完盘：先给一行骨架，别闪一下「还没有配置 bot」
                 item(key = "loading") {
-                    PanelGroupCard {
-                        Text(
-                            text = "在读清单…",
-                            fontSize = PanelTokens.EntityTitleSize,
-                            fontWeight = FontWeight(550),
-                            color = PanelColors.onSurfaceVariantSummary,
-                        )
+                    PrefSection {
+                        PrefBasicRow(title = "在读清单…")
                     }
                 }
             } else if (bots.isEmpty()) {
                 item(key = "empty") {
-                    PanelGroupCard(modifier = Modifier.navTransitionSource(route = Route.BotAdd)) {
-                        Text(
-                            text = "还没有 bot",
-                            fontSize = PanelTokens.EntityTitleSize,
-                            fontWeight = FontWeight(550),
-                            color = PanelColors.onSurface,
+                    PrefSection(modifier = Modifier.navTransitionSource(route = Route.BotAdd)) {
+                        PrefBasicRow(
+                            title = "还没有 bot",
+                            summary = "填 AppID 和 AppSecret 就能加",
                         )
-                        Text(
-                            text = "填 AppID 和 AppSecret 就能加",
-                            fontSize = PanelTokens.EntitySubtitleSize,
-                            color = PanelColors.onSurfaceVariantSummary,
-                            modifier = Modifier.padding(top = PanelTokens.InfoValueGap),
-                        )
-                        HorizontalDivider(
-                            modifier = Modifier.padding(vertical = PanelTokens.ButtonGap),
-                            thickness = PanelTokens.Divider,
-                            color = PanelColors.dividerLine,
-                        )
-                        PanelPillRow {
-                            PanelPrimaryButton(
-                                text = "添加一个",
-                                onClick = { onOpenBotAdd() },
-                                modifier = Modifier.weight(1f),
-                            )
+                        PrefDivider()
+                        PrefCardContent {
+                            PanelPillRow {
+                                PanelPrimaryButton(
+                                    text = "添加一个",
+                                    onClick = { onOpenBotAdd() },
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
                         }
                     }
                 }
@@ -222,34 +205,36 @@ fun BotsPage(
 
             if (bots.isNotEmpty()) {
                 item(key = "bulk") {
-                    PanelGroupCard {
-                        PanelPillRow {
-                            PanelSecondaryButton(
-                                text = "启动全部",
-                                modifier = Modifier.weight(1f),
-                                onClick = {
-                                    // 用户想跑：清「停止全部」的停顿标记，自动拉回重新上岗
-                                    BotService.clearUserStopped(ctx)
-                                    scope.launch {
-                                        AppToast.show(
-                                            withContext(Dispatchers.Default) { BotHost.startAll(ctx) }
-                                                .ifBlank { "没有启用的 bot" }
-                                        )
-                                        pullSnapshot()
-                                    }
-                                },
-                            )
-                            PanelSecondaryButton(
-                                text = "停止全部",
-                                modifier = Modifier.weight(1f),
-                                onClick = {
-                                    // 先写停顿标记再停服务，看门狗不会把刚停掉的 App 又拉起来
-                                    BotService.stopByUser(ctx)
-                                    BotHost.stopAll()
-                                    scope.launch { pullSnapshot() }
-                                    AppToast.show("已停止")
-                                },
-                            )
+                    PrefSection {
+                        PrefCardContent {
+                            PanelPillRow {
+                                PanelSecondaryButton(
+                                    text = "启动全部",
+                                    modifier = Modifier.weight(1f),
+                                    onClick = {
+                                        // 用户想跑：清「停止全部」的停顿标记，自动拉回重新上岗
+                                        BotService.clearUserStopped(ctx)
+                                        scope.launch {
+                                            AppToast.show(
+                                                withContext(Dispatchers.Default) { BotHost.startAll(ctx) }
+                                                    .ifBlank { "没有启用的 bot" }
+                                            )
+                                            pullSnapshot()
+                                        }
+                                    },
+                                )
+                                PanelSecondaryButton(
+                                    text = "停止全部",
+                                    modifier = Modifier.weight(1f),
+                                    onClick = {
+                                        // 先写停顿标记再停服务，看门狗不会把刚停掉的 App 又拉起来
+                                        BotService.stopByUser(ctx)
+                                        BotHost.stopAll()
+                                        scope.launch { pullSnapshot() }
+                                        AppToast.show("已停止")
+                                    },
+                                )
+                            }
                         }
                     }
                 }
@@ -315,20 +300,8 @@ private fun BotCard(
     }
     val summaryColor = PanelColors.onSurfaceVariantSummary
 
-    Card(
-        modifier = modifier.fillMaxWidth().cardOutline(PanelTokens.CardRadius),
-        cornerRadius = PanelTokens.CardRadius,
-        insideMargin = PaddingValues(0.dp),
-        // 整卡不可点：没有 onClick，也就不给按压反馈
-        pressFeedbackType = PressFeedbackType.None,
-        showIndication = false,
-        onClick = null,
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(PanelTokens.CardInside),
-        ) {
+    PrefSection(modifier = modifier) {
+        PrefCardContent {
             Row(
                 horizontalArrangement = Arrangement.spacedBy(PanelTokens.ButtonGap),
                 verticalAlignment = Alignment.CenterVertically,
@@ -376,13 +349,9 @@ private fun BotCard(
                 }
                 Switch(checked = bot.enabled, onCheckedChange = onToggle)
             }
-
-            HorizontalDivider(
-                modifier = Modifier.padding(vertical = PanelTokens.ButtonGap),
-                thickness = PanelTokens.Divider,
-                color = PanelColors.dividerLine,
-            )
-
+        }
+        PrefDivider()
+        PrefCardContent {
             BotActionRow(
                 confirming = confirming,
                 onEdit = onEdit,

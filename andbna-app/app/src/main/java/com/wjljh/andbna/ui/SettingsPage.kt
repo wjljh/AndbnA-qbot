@@ -7,12 +7,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.offset
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Forum
@@ -35,7 +31,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.Dp
@@ -67,9 +62,15 @@ import com.wjljh.andbna.local.RunNotification
 import com.wjljh.andbna.local.SecureStore
 import com.wjljh.andbna.ui.component.AppToast
 import com.wjljh.andbna.ui.component.PanelConfirmDialog
-import com.wjljh.andbna.ui.component.PanelDropdown
-import com.wjljh.andbna.ui.component.PanelSectionTitle
+import com.wjljh.andbna.ui.component.PanelScreen
 import com.wjljh.andbna.ui.component.PanelTokens
+import com.wjljh.andbna.ui.component.PrefArrowRow
+import com.wjljh.andbna.ui.component.PrefCardContent
+import com.wjljh.andbna.ui.component.PrefDropdownRow
+import com.wjljh.andbna.ui.component.PrefNote
+import com.wjljh.andbna.ui.component.PrefSection
+import com.wjljh.andbna.ui.component.PrefSwitchRow
+import com.wjljh.andbna.ui.component.PrefTokens
 import com.wjljh.andbna.ui.component.StickerCoolDialog
 import com.wjljh.andbna.ui.component.miuix.EditText
 import kotlinx.coroutines.CoroutineScope
@@ -77,13 +78,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
-import top.yukonga.miuix.kmp.basic.Card
-import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.nav.transition.navTransitionSource
-import top.yukonga.miuix.kmp.preference.ArrowPreference
-import top.yukonga.miuix.kmp.preference.SwitchPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.layout.DialogMotion
 import top.yukonga.miuix.kmp.window.WindowDialog
@@ -677,20 +674,14 @@ private fun MiuixSettingsBody(
     onOpenBackup: () -> Unit,
     onOpenArchive: () -> Unit,
 ) {
-    LazyColumn(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(horizontal = 12.dp),
-        contentPadding = PaddingValues(top = 12.dp, bottom = bottomInset),
-    ) {
+    PanelScreen(bottomInset) {
         // ① 外观：只剩「主题设置」（外观/语种两行已按需求删掉，不提供切换）
         item(key = "look") {
-            SettingsMiuixGroup {
-                ArrowPreference(
+            PrefSection {
+                PrefArrowRow(
                     title = "主题设置",
                     modifier = Modifier.navTransitionSource(route = Route.ThemePalette),
-                    // 单行行（无副标题）：图标不要 -9dp 偏移，与标题同高
-                    startAction = { SettingsRowIcon(Icons.Filled.Tune) },
+                    icon = Icons.Filled.Tune,
                     onClick = actions.onOpenTheme,
                 )
             }
@@ -698,12 +689,12 @@ private fun MiuixSettingsBody(
 
         // ② 模型配置：入口行（当前模型名挂在 summary），点进独立的二级页
         item(key = "llm") {
-            SettingsMiuixGroup {
-                ArrowPreference(
+            PrefSection {
+                PrefArrowRow(
                     title = "模型配置",
                     modifier = Modifier.navTransitionSource(route = Route.ModelConfig),
                     summary = vm.llmSummary,
-                    startAction = { SettingsRowIcon(Icons.Filled.Key) },
+                    icon = Icons.Filled.Key,
                     onClick = actions.onOpenModelConfig,
                 )
             }
@@ -713,44 +704,43 @@ private fun MiuixSettingsBody(
         // 键名与 Python 侧一字不改：gate_enabled / bot_max_turns / bot_silence_minutes /
         // human_hourly_limit / reply_delay_min_ms+max_ms。
         item(key = "botchat") {
-            SettingsGroupTitle("Bot 互聊")
-            SettingsMiuixGroup(topPadding = 0.dp) {
-                SwitchPreference(
+            PrefSection(title = "Bot 互聊") {
+                PrefSwitchRow(
                     title = "多 bot 由总模型决定谁回",
                     summary = "一句话只让一个 bot 回，总模型挑选",
-                    startAction = { SettingsRowIcon(Icons.Filled.Forum) },
+                    icon = Icons.Filled.Forum,
                     checked = vm.gate,
                     onCheckedChange = { vm.switchGate(it) },
                 )
-                PanelDropdown(
+                PrefDropdownRow(
                     title = "每个 bot 连续发言上限",
                     summary = "连续发言到上限后停止话题",
-                    startAction = { SettingsRowIcon(Icons.Filled.Notes) },
+                    icon = Icons.Filled.Notes,
                     items = vm.turnLabels,
                     selectedIndex = vm.turnIndex,
                     onSelectedIndexChange = { vm.pickTurns(it) },
                 )
-                PanelDropdown(
+                PrefDropdownRow(
                     title = "到上限后静默",
                     summary = "静默期间不接话，到点自动回来",
-                    startAction = { SettingsRowIcon(Icons.Filled.Notifications) },
+                    icon = Icons.Filled.Notifications,
                     items = vm.silenceLabels,
                     selectedIndex = vm.silenceIndex,
                     onSelectedIndexChange = { vm.pickSilence(it) },
                 )
-                PanelDropdown(
+                PrefDropdownRow(
                     title = "真人每小时上限",
                     summary = "真人说得比这多，bot 就只围观",
-                    startAction = { SettingsRowIcon(Icons.Filled.Person) },
+                    icon = Icons.Filled.Person,
                     items = vm.humanLabels,
                     selectedIndex = vm.humanIndex,
                     onSelectedIndexChange = { vm.pickHumanLimit(it) },
                 )
                 // 试点：换成玻璃下拉（miuix-glass 的 GlassDropdownPreference，见 PanelDropdown）
-                PanelDropdown(
+                PrefDropdownRow(
                     title = "回复延迟",
                     summary = "让 bot 更具真人感",
-                    startAction = { SettingsRowIcon(Icons.Filled.Speed) },
+                    icon = Icons.Filled.Speed,
                     items = vm.delayLabels,
                     selectedIndex = vm.delayIndex,
                     onSelectedIndexChange = { i ->
@@ -764,20 +754,19 @@ private fun MiuixSettingsBody(
         // ③ 回复节奏（分组标题要对用户可见）：回复判定（模型判断/随机）→ 回复判定-模型判断配置
         //   → 群里自动接话。子卡原是模型配置页最底下那一段，1.0.8 搬到这儿，只留一处维护。
         item(key = "reply") {
-            SettingsGroupTitle("回复节奏")
-            SettingsMiuixGroup(topPadding = 0.dp) {
+            PrefSection(title = "回复节奏") {
                 // 多条连发属于「怎么回」，放到回复节奏里，和回复判定/上限排在一起更好找
-                SwitchPreference(
+                PrefSwitchRow(
                     title = "允许多条连发",
                     summary = "一次回复可拆成几条发送，由 bot 自行决定",
-                    startAction = { SettingsRowIcon(Icons.Filled.Forum) },
+                    icon = Icons.Filled.Forum,
                     checked = vm.multiReply,
                     onCheckedChange = { vm.switchMultiReply(it) },
                 )
-                PanelDropdown(
+                PrefDropdownRow(
                     title = "回复判定",
                     summary = "非 @ 消息是否插话",
-                    startAction = { SettingsRowIcon(Icons.Filled.Notes) },
+                    icon = Icons.Filled.Notes,
                     items = vm.judgeOptions,
                     selectedIndex = vm.judge,
                     onSelectedIndexChange = { vm.pickJudge(it) },
@@ -788,15 +777,16 @@ private fun MiuixSettingsBody(
                     enabled = vm.judge == 1,
                     keyboardOptions = vm.numberKeys,
                     leadingIcon = Icons.Filled.Forum,
+                    insideMargin = PrefTokens.RowInside,
                     onValueChange = {
                         vm.chatProb = it
                         SettingsPrefs.put(vm.ctx, "chat_prob", it)
                     },
                 )
-                PanelDropdown(
+                PrefDropdownRow(
                     title = "每日上限",
                     summary = "每天最多回多少条，可根据不同 bot 配置",
-                    startAction = { SettingsRowIcon(Icons.Filled.Speed) },
+                    icon = Icons.Filled.Speed,
                     items = vm.dailyLimitItems,
                     selectedIndex = vm.dailyLimitIndex,
                     onSelectedIndexChange = { vm.pickDailyLimit(it) },
@@ -808,28 +798,34 @@ private fun MiuixSettingsBody(
                         value = if (vm.dailyLimit > 0) vm.dailyLimit.toString() else "",
                         keyboardOptions = vm.numberKeys,
                         leadingIcon = Icons.Filled.Notes,
+                        insideMargin = PrefTokens.RowInside,
                         onValueChange = { v ->
                             vm.putDailyLimit(v.filter { c -> c.isDigit() }.take(4).toIntOrNull() ?: 0)
                         },
                     )
                 }
             }
+        }
+
+        item(key = "judge") {
             JudgeConfigCardMiuix(vm)
-            // 表情 / 图片库的全局节奏：频率（含「模型判断」）+ 同一张图冷却（分钟制，可自定义）
-            SettingsGroupTitle(STICKER_CARD_TITLE)
-            SettingsMiuixGroup(topPadding = 0.dp) {
-                PanelDropdown(
+        }
+
+        // 表情 / 图片库的全局节奏：频率（含「模型判断」）+ 同一张图冷却（分钟制，可自定义）
+        item(key = "sticker") {
+            PrefSection(title = STICKER_CARD_TITLE) {
+                PrefDropdownRow(
                     title = "自己发图的频率",
                     summary = "隔几条回一张，模型可自己判断",
-                    startAction = { SettingsRowIcon(Icons.Rounded.Image) },
+                    icon = Icons.Rounded.Image,
                     items = vm.stickerEveryLabels,
                     selectedIndex = vm.stickerEveryIndex,
                     onSelectedIndexChange = { vm.pickStickerEvery(it) },
                 )
-                PanelDropdown(
+                PrefDropdownRow(
                     title = "同一张图的冷却",
                     summary = "同一张图多久内不重复发",
-                    startAction = { SettingsRowIcon(Icons.Filled.Speed) },
+                    icon = Icons.Filled.Speed,
                     items = vm.stickerCoolLabels,
                     selectedIndex = vm.stickerCoolIndex,
                     onSelectedIndexChange = { i ->
@@ -838,19 +834,19 @@ private fun MiuixSettingsBody(
                     },
                 )
                 // 观看视频：全局一档（llm.json 的 video_watch，默认关）
-                SwitchPreference(
+                PrefSwitchRow(
                     title = VIDEO_CARD_TITLE,
                     summary = VIDEO_CARD_SUMMARY,
-                    startAction = { SettingsRowIcon(Icons.Filled.PlayArrow) },
+                    icon = Icons.Filled.PlayArrow,
                     checked = vm.videoWatch,
                     onCheckedChange = { vm.switchVideoWatch(it) },
                 )
                 // B 站登录：右侧写登录状态，点开是扫码页
-                ArrowPreference(
+                PrefArrowRow(
                     title = "B 站登录",
                     modifier = Modifier.navTransitionSource(route = Route.BiliLogin),
                     summary = BILI_SUMMARY,
-                    startAction = { SettingsRowIcon(Icons.Filled.Key) },
+                    icon = Icons.Filled.Key,
                     endActions = {
                         Text(
                             text = biliStateText(vm.biliLogged, vm.biliName),
@@ -861,18 +857,21 @@ private fun MiuixSettingsBody(
                     onClick = actions.onOpenBili,
                 )
             }
-            SettingsMiuixGroup {
-                SwitchPreference(
+        }
+
+        item(key = "chat_guard") {
+            PrefSection {
+                PrefSwitchRow(
                     title = "非主人不称呼主人",
                     summary = "对方不是主人时，「主人」换成你配的称呼",
-                    startAction = { SettingsRowIcon(Icons.Filled.Person) },
+                    icon = Icons.Filled.Person,
                     checked = vm.masterGuard,
                     onCheckedChange = { vm.switchMasterGuard(it) },
                 )
-                SwitchPreference(
+                PrefSwitchRow(
                     title = "群里自动接话",
                     summary = "关着群里只有 @ 才回",
-                    startAction = { SettingsRowIcon(Icons.Filled.Forum) },
+                    icon = Icons.Filled.Forum,
                     checked = vm.autochat,
                     onCheckedChange = { vm.switchAutochat(it) },
                 )
@@ -881,27 +880,27 @@ private fun MiuixSettingsBody(
 
         // ④ 启动
         item(key = "boot") {
-            SettingsMiuixGroup {
-                SwitchPreference(
+            PrefSection {
+                PrefSwitchRow(
                     title = "开机自动启动",
                     summary = if (vm.autoStart) "开启" else "关闭",
-                    startAction = { SettingsRowIcon(Icons.Filled.PlayArrow) },
+                    icon = Icons.Filled.PlayArrow,
                     checked = vm.autoStart,
                     onCheckedChange = { vm.switchAutoStart(it) },
                 )
-                SwitchPreference(
+                PrefSwitchRow(
                     title = "运行中的通知栏提醒",
                     summary = "通知栏挂一条，点击可回 App",
-                    startAction = { SettingsRowIcon(Icons.Filled.Notifications) },
+                    icon = Icons.Filled.Notifications,
                     checked = vm.runNotif,
                     onCheckedChange = { vm.switchRunNotif(it) },
                 )
                 // 自动拉回只在真有保活通道的模式下有意义（普通模式没有任何拉回手段），所以那两档之外整行不出现
                 if (curMode != RunMode.NORMAL) {
-                    SwitchPreference(
+                    PrefSwitchRow(
                         title = "自动拉回",
                         summary = if (vm.autoPull) "开启 · 被杀后自动拉回" else "关闭 · 被杀后不拉",
-                        startAction = { SettingsRowIcon(Icons.Filled.Refresh) },
+                        icon = Icons.Filled.Refresh,
                         checked = vm.autoPull,
                         onCheckedChange = { vm.switchAutoPull(it) },
                     )
@@ -911,25 +910,25 @@ private fun MiuixSettingsBody(
 
         // ⑤ 二级页入口
         item(key = "pages") {
-            SettingsMiuixGroup {
-                ArrowPreference(
+            PrefSection {
+                PrefArrowRow(
                     title = "人格 / 文案",
                     modifier = Modifier.navTransitionSource(route = Route.Texts),
                     summary = "换角色预设，直接改文本文件",
-                    startAction = { SettingsRowIcon(Icons.Filled.Person) },
+                    icon = Icons.Filled.Person,
                     onClick = actions.onOpenTexts,
                 )
-                ArrowPreference(
+                PrefArrowRow(
                     title = "日志",
                     modifier = Modifier.navTransitionSource(route = Route.Log),
                     summary = "看日志，导出成文件",
-                    startAction = { SettingsRowIcon(Icons.Filled.Notes) },
+                    icon = Icons.Filled.Notes,
                     onClick = actions.onOpenLog,
                 )
-                ArrowPreference(
+                PrefArrowRow(
                     title = "备份与恢复",
                     summary = "导出导入配置，换机用",
-                    startAction = { SettingsRowIcon(Icons.Rounded.Backup) },
+                    icon = Icons.Rounded.Backup,
                     onClick = onOpenBackup,
                 )
             }
@@ -937,12 +936,12 @@ private fun MiuixSettingsBody(
 
         // ⑥ 关于（原来的「版本」只读行改成二级页入口）
         item(key = "about") {
-            SettingsMiuixGroup {
-                ArrowPreference(
+            PrefSection {
+                PrefArrowRow(
                     title = "关于",
                     modifier = Modifier.navTransitionSource(route = Route.About),
                     summary = "版本和开源致谢",
-                    startAction = { SettingsRowIcon(Icons.Filled.Info) },
+                    icon = Icons.Filled.Info,
                     onClick = actions.onOpenAbout,
                 )
             }
@@ -951,11 +950,11 @@ private fun MiuixSettingsBody(
         // ⑦ 重看使用引导：引导只有 debug 包有，所以这一行也只在 debug 出现（release 设置页一行不变）
         if (OnboardStore.available) {
             item(key = "onboard") {
-                SettingsMiuixGroup {
-                    ArrowPreference(
+                PrefSection {
+                    PrefArrowRow(
                         title = "重看使用引导",
                         summary = "可重看引导",
-                        startAction = { SettingsRowIcon(Icons.Filled.Refresh) },
+                        icon = Icons.Filled.Refresh,
                         onClick = actions.onReplayOnboarding,
                     )
                 }
@@ -964,26 +963,16 @@ private fun MiuixSettingsBody(
 
         // ⑧ 消息存档：整页最底下一行（占用 + 条数挂 summary，导出/清空在面板里）
         item(key = "archive") {
-            SettingsMiuixGroup {
-                ArrowPreference(
+            PrefSection {
+                PrefArrowRow(
                     title = "消息存档",
                     summary = vm.archiveSummary,
-                    startAction = { SettingsRowIcon(Icons.Filled.Forum) },
+                    icon = Icons.Filled.Forum,
                     onClick = onOpenArchive,
                 )
             }
         }
     }
-}
-
-/**
- * 分组可见标题（17sp Medium）：设置页原先只有代码注释里的「③ 回复节奏」，
- * 用户翻不到这个分组 —— 现在标题真的画出来，紧跟其后的卡片就是该组的第一行。
- */
-@Composable
-private fun SettingsGroupTitle(text: String) {
-    // 与其它页共用同一份「卡片外标题」（17sp Medium + onSurface，距卡 8dp）
-    PanelSectionTitle(text, modifier = Modifier.padding(top = 12.dp))
 }
 
 // ── 回复判定-模型判断配置（设置页「回复节奏」组的子卡）────────────────────
@@ -1016,12 +1005,6 @@ private const val JUDGE_CARD_NOTE =
     "保守要叫明确，标准拿不准就接，积极都接。" +
         "判定答不出就算接，只有保守档不算。"
 
-/** 卡内说明小字：13sp + 次要色（两套结构同一份字号与颜色）。 */
-@Composable
-private fun JudgeCardText(text: String) {
-    Text(text = text, fontSize = 13.sp, color = PanelColors.onSurfaceVariantSummary)
-}
-
 /**
  * 子卡（miuix）：模型判断模式下是「主动程度 + 名字命中就当被叫 + 说明」三块。
  *
@@ -1030,70 +1013,34 @@ private fun JudgeCardText(text: String) {
  */
 @Composable
 private fun JudgeConfigCardMiuix(vm: SettingsVm) {
-    SettingsGroupTitle(JUDGE_CARD_TITLE)
-    SettingsMiuixGroup(topPadding = 0.dp) {
+    PrefSection(title = JUDGE_CARD_TITLE) {
         if (vm.judge == 1) {
-            Column(Modifier.padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 12.dp)) {
-                JudgeCardText(JUDGE_CARD_RANDOM)
+            PrefCardContent {
+                Text(
+                    text = JUDGE_CARD_RANDOM,
+                    fontSize = PanelTokens.SummarySize,
+                    color = PanelColors.onSurfaceVariantSummary,
+                )
             }
         } else {
-            PanelDropdown(
+            PrefDropdownRow(
                 title = "主动程度",
                 summary = "没 @ 本 bot 时多主动才插话",
-                startAction = { SettingsRowIcon(Icons.Filled.Tune) },
+                icon = Icons.Filled.Tune,
                 items = vm.judgeLevelLabels,
                 selectedIndex = vm.judgeLevelIndex,
                 onSelectedIndexChange = { vm.pickJudgeLevel(it) },
             )
-            SwitchPreference(
+            PrefSwitchRow(
                 title = "名字命中就当被叫",
                 summary = "打开后正文里的人名或称呼也算叫它",
-                startAction = { SettingsRowIcon(Icons.Filled.Person) },
+                icon = Icons.Filled.Person,
                 checked = vm.nameHit,
                 onCheckedChange = { vm.switchNameHit(it) },
             )
-            Column(Modifier.padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 12.dp)) {
-                JudgeCardText(JUDGE_CARD_NOTE)
-            }
+            PrefNote(text = JUDGE_CARD_NOTE)
         }
     }
-}
-
-/**
- * miuix 的一组：一张卡，卡内不加任何自定义 padding（间距由 preference 自己的 insideMargin 给）。
- *
- * [topPadding] 默认 12dp 是「无标题组」与上一张卡的间距；有分组标题的组传 0dp ——
- * 标题自己带着 8dp 下间距，卡再顶 12dp 就成了 20dp，比别处松一截。
- */
-@Composable
-private fun SettingsMiuixGroup(
-    topPadding: Dp = 12.dp,
-    content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit,
-) {
-    Card(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(top = topPadding),
-    ) {
-        content()
-    }
-}
-
-/**
- * preference 行首的 24dp 图标（SukiSU 的 startAction 位置，图标后 6dp）。
- *
- * offsetY 默认 0dp：kit 的 preference 已经把 startAction 槽按「标题（+ 副标题）整块」垂直居中，
- * 所以有灰色小字时图标落在整块中间、单行时落在单行中间 —— 这两种情况都不需要再补偏移。
- * 旧版 -9dp 的 hack 已去掉（那会把单行图标顶高 8.8dp）。
- */
-@Composable
-private fun SettingsRowIcon(icon: ImageVector, offsetY: Dp = 0.dp) {
-    Icon(
-        imageVector = icon,
-        contentDescription = null,
-        tint = MiuixTheme.colorScheme.onBackground,
-        modifier = Modifier.padding(end = 6.dp).offset(y = offsetY),
-    )
 }
 
 private fun fmtSize(bytes: Long): String = when {

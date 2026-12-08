@@ -68,8 +68,6 @@ import com.wjljh.andbna.local.ShizukuShell
 import com.wjljh.andbna.local.ShizukuState
 import com.wjljh.andbna.ui.component.AppToast
 import com.wjljh.andbna.ui.component.PanelConfirmDialog
-import com.wjljh.andbna.ui.component.PanelGroupCard
-import com.wjljh.andbna.ui.component.PanelInfoRow
 import com.wjljh.andbna.ui.component.PanelModePill
 import com.wjljh.andbna.ui.component.PanelPillRow
 import com.wjljh.andbna.ui.component.PanelPrimaryButton
@@ -78,6 +76,10 @@ import com.wjljh.andbna.ui.component.PanelSecondaryButton
 import com.wjljh.andbna.ui.component.PanelStatCard
 import com.wjljh.andbna.ui.component.PanelTertiaryButton
 import com.wjljh.andbna.ui.component.PanelTokens
+import com.wjljh.andbna.ui.component.PrefBasicRow
+import com.wjljh.andbna.ui.component.PrefCardContent
+import com.wjljh.andbna.ui.component.PrefDivider
+import com.wjljh.andbna.ui.component.PrefSection
 import com.wjljh.andbna.ui.component.cardOutline
 import com.wjljh.andbna.ui.design.StatusColors
 import com.wjljh.andbna.ui.design.StatusTone
@@ -415,55 +417,57 @@ private fun LocalStatusContent(
         // → 起完「停止」（= 已运行态）；运行中「停止」→ 点了「正在停止」（禁用）→ 停完「启动」。
         // 结果统一走 AppToast（见上面的 reconcileStartStop）。
         item(key = "control") {
-            PanelGroupCard {
-                PanelPillRow {
-                    // 运行中（含刚点停止那一小段）：显示「停止 / 正在停止」
-                    if (running || stopping) {
-                        PanelSecondaryButton(
-                            text = if (stopping) "正在停止" else "停止",
-                            onClick = {
-                                if (op.isBlank()) {
-                                    // 顺序在 stopByUser 里：先写停顿标记再停服务，看门狗不会中途拉回
-                                    op = "stopping"
-                                    opSince = System.currentTimeMillis()
-                                    BotService.stopByUser(ctx)
-                                    BotHost.stopAll()
-                                }
-                            },
-                            modifier = Modifier.weight(1f),
-                            enabled = !stopping,
-                        )
-                    } else {
-                        PanelPrimaryButton(
-                            text = if (starting) "启动中" else "启动",
-                            onClick = {
-                                // 没启用的 bot 也要能点：点了就说明原因，别给一个没反应的死按钮
-                                if (botCount == 0) {
-                                    AppToast.show("还未启用任何一个 bot：可去「Bot」页添加")
-                                } else if (op.isBlank() && !starting) {
-                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                        askNotif.launch(Manifest.permission.POST_NOTIFICATIONS)
+            PrefSection {
+                PrefCardContent {
+                    PanelPillRow {
+                        // 运行中（含刚点停止那一小段）：显示「停止 / 正在停止」
+                        if (running || stopping) {
+                            PanelSecondaryButton(
+                                text = if (stopping) "正在停止" else "停止",
+                                onClick = {
+                                    if (op.isBlank()) {
+                                        // 顺序在 stopByUser 里：先写停顿标记再停服务，看门狗不会中途拉回
+                                        op = "stopping"
+                                        opSince = System.currentTimeMillis()
+                                        BotService.stopByUser(ctx)
+                                        BotHost.stopAll()
                                     }
-                                    op = "starting"
-                                    opSince = System.currentTimeMillis()
-                                    BotHost.init(ctx)
-                                    // 用户想跑：清掉「停止全部」的停顿标记（看门狗重新上岗），再拉服务
-                                    BotService.startByUser(ctx)
-                                    // 起 Python 要几秒：连读几次真实状态，别等 3 秒那轮轮询
-                                    scope.launch {
-                                        listOf(400L, 1200L, 2500L).forEach { wait ->
-                                            delay(wait)
-                                            status = BotHost.stateText()
-                                            pyRunning = BotHost.isRunning()
-                                            svcAlive = BotService.alive
-                                            reconcileStartStop(stateUp(status), pyRunning || svcAlive)
+                                },
+                                modifier = Modifier.weight(1f),
+                                enabled = !stopping,
+                            )
+                        } else {
+                            PanelPrimaryButton(
+                                text = if (starting) "启动中" else "启动",
+                                onClick = {
+                                    // 没启用的 bot 也要能点：点了就说明原因，别给一个没反应的死按钮
+                                    if (botCount == 0) {
+                                        AppToast.show("还未启用任何一个 bot：可去「Bot」页添加")
+                                    } else if (op.isBlank() && !starting) {
+                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                            askNotif.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                        }
+                                        op = "starting"
+                                        opSince = System.currentTimeMillis()
+                                        BotHost.init(ctx)
+                                        // 用户想跑：清掉「停止全部」的停顿标记（看门狗重新上岗），再拉服务
+                                        BotService.startByUser(ctx)
+                                        // 起 Python 要几秒：连读几次真实状态，别等 3 秒那轮轮询
+                                        scope.launch {
+                                            listOf(400L, 1200L, 2500L).forEach { wait ->
+                                                delay(wait)
+                                                status = BotHost.stateText()
+                                                pyRunning = BotHost.isRunning()
+                                                svcAlive = BotService.alive
+                                                reconcileStartStop(stateUp(status), pyRunning || svcAlive)
+                                            }
                                         }
                                     }
-                                }
-                            },
-                            modifier = Modifier.weight(1f),
-                            enabled = !starting,
-                        )
+                                },
+                                modifier = Modifier.weight(1f),
+                                enabled = !starting,
+                            )
+                        }
                     }
                 }
             }
@@ -477,7 +481,7 @@ private fun LocalStatusContent(
 
         // 自动拉回：单独一张卡，紧跟资源占用；文案与可点动作仍只从 PullBack.status() 来
         item(key = "pull") {
-            PanelGroupCard {
+            PrefSection {
                 // 只有「达上限」和「手动关闭」两种暂停可点：前者弹确认就地恢复，后者去设置页
                 val pullClick: (() -> Unit)? = when (pull.action) {
                     PullBack.Action.RESUME -> ({ resumeAsk = true })
@@ -491,24 +495,22 @@ private fun LocalStatusContent(
                     })
                     PullBack.Action.NONE -> null
                 }
-                PanelInfoRow(
-                    icon = Icons.Filled.Refresh,
+                PrefBasicRow(
                     title = "自动拉回",
-                    value = pull.text.ifBlank { "检测中…" },
+                    summary = pull.text.ifBlank { "检测中…" },
+                    icon = Icons.Filled.Refresh,
                     onClick = pullClick,
-                    last = true,
                 )
             }
         }
 
         // 首屏之后：数据目录（接着是 root / ADB 托管卡）
         item(key = "info") {
-            PanelGroupCard {
-                PanelInfoRow(
-                    icon = Icons.Filled.Folder,
+            PrefSection {
+                PrefBasicRow(
                     title = "数据目录",
-                    value = BotHost.dataDir(ctx).absolutePath,
-                    last = true,
+                    summary = BotHost.dataDir(ctx).absolutePath,
+                    icon = Icons.Filled.Folder,
                 )
             }
         }
@@ -835,55 +837,55 @@ private fun RootCard() {
         busy = false
     }
 
-    PanelGroupCard {
-        PanelInfoRow(
-            icon = Icons.Filled.Security,
+    PrefSection {
+        PrefBasicRow(
             title = "root 托管",
-            value = when (rootOk) {
+            summary = when (rootOk) {
                 null -> "检测中…"
                 true -> "已获得 root（uid 0）"
                 false -> "没有拿到 root 权限"
             },
+            icon = Icons.Filled.Security,
         )
-        PanelInfoRow(
-            icon = Icons.Filled.Smartphone,
+        PrefDivider()
+        PrefBasicRow(
             title = "电池白名单",
-            value = if (wlOk) "已加入" else "未加入",
-            last = true,
+            summary = if (wlOk) "已加入" else "未加入",
+            icon = Icons.Filled.Smartphone,
         )
-        // 读数行与按钮行之间 12dp；按钮行起始对齐、间隔 8dp，不给 weight（不拉成一排等宽）
-        PanelPillRow(
-            modifier = Modifier.padding(top = PanelTokens.ButtonRowTopGap),
-            fillWidth = false,
-        ) {
-            PanelPrimaryButton(
-                text = "加白名单",
-                onClick = {
-                    busy = true
-                    scope.launch {
-                        val out = withContext(Dispatchers.IO) { RootHost.whitelist(ctx.packageName) }.out
-                        wlOk = withContext(Dispatchers.IO) { RootHost.isWhitelisted(ctx.packageName) }
-                        AppToast.show(out)
-                        busy = false
-                    }
-                },
-                enabled = !busy && rootOk != false,
-            )
-            // 移出白名单是破坏性操作 → 只有它走 error 系
-            PanelSecondaryButton(
-                text = "移出",
-                onClick = {
-                    busy = true
-                    scope.launch {
-                        withContext(Dispatchers.IO) { RootHost.unwhitelist(ctx.packageName) }
-                        wlOk = withContext(Dispatchers.IO) { RootHost.isWhitelisted(ctx.packageName) }
-                        AppToast.show("已移出白名单")
-                        busy = false
-                    }
-                },
-                danger = true,
-                enabled = !busy,
-            )
+        PrefDivider()
+        PrefCardContent {
+            // 按钮行起始对齐、间隔 8dp，不给 weight（不拉成一排等宽）
+            PanelPillRow(fillWidth = false) {
+                PanelPrimaryButton(
+                    text = "加白名单",
+                    onClick = {
+                        busy = true
+                        scope.launch {
+                            val out = withContext(Dispatchers.IO) { RootHost.whitelist(ctx.packageName) }.out
+                            wlOk = withContext(Dispatchers.IO) { RootHost.isWhitelisted(ctx.packageName) }
+                            AppToast.show(out)
+                            busy = false
+                        }
+                    },
+                    enabled = !busy && rootOk != false,
+                )
+                // 移出白名单是破坏性操作 → 只有它走 error 系
+                PanelSecondaryButton(
+                    text = "移出",
+                    onClick = {
+                        busy = true
+                        scope.launch {
+                            withContext(Dispatchers.IO) { RootHost.unwhitelist(ctx.packageName) }
+                            wlOk = withContext(Dispatchers.IO) { RootHost.isWhitelisted(ctx.packageName) }
+                            AppToast.show("已移出白名单")
+                            busy = false
+                        }
+                    },
+                    danger = true,
+                    enabled = !busy,
+                )
+            }
         }
     }
 }
@@ -910,103 +912,103 @@ private fun AdbCard() {
         busy = false
     }
 
-    PanelGroupCard {
-        PanelInfoRow(
-            icon = Icons.Filled.Smartphone,
+    PrefSection {
+        PrefBasicRow(
             title = "ADB 托管（Shizuku）",
-            value = when {
+            summary = when {
                 busy -> "检测中…"
                 !shizukuOk -> "Shizuku 没在运行"
                 !granted -> "Shizuku 在运行，本 App 未授权"
                 else -> "已授权，可以做后台豁免"
             },
+            icon = Icons.Filled.Smartphone,
         )
-        PanelInfoRow(
-            icon = Icons.Filled.Security,
+        PrefDivider()
+        PrefBasicRow(
             title = "shell 服务",
-            value = if (ShizukuShell.bound) "已连上" else "未连接",
-            last = true,
+            summary = if (ShizukuShell.bound) "已连上" else "未连接",
+            icon = Icons.Filled.Security,
         )
-        PanelPillRow(
-            modifier = Modifier.padding(top = PanelTokens.ButtonRowTopGap),
-            fillWidth = false,
-        ) {
-            PanelPrimaryButton(
-                text = "授权",
-                onClick = {
-                    // 一次走完「申请 → 绑定」：三种结果（未运行 / 已拒绝 / 已授权+bound）都以 ShizukuResult 为准
-                    busy = true
-                    AppToast.show("等待 Shizuku 授权…")
-                    ShizukuShell.ensureAuthorized(ctx) { r ->
-                        busy = false
-                        shizukuOk = r.auth != ShizukuAuth.NOT_RUNNING
-                        granted = r.auth == ShizukuAuth.GRANTED
-                        AppToast.show(if (r.ok) r.text else r.text + "。下一步：" + r.hint)
-                        tick++
-                    }
-                },
-                enabled = !busy,
-            )
-            PanelSecondaryButton(
-                text = "连接 shell",
-                onClick = {
-                    busy = true
-                    scope.launch {
-                        withContext(Dispatchers.IO) { ShizukuShell.bind(ctx.packageName) }
-                        delay(1200)
-                        AppToast.show(
-                            if (ShizukuShell.bound) "UserService 已连接"
-                            else "UserService 未连接：" +
-                                ShizukuShell.lastError.ifBlank { "Shizuku 13 起且已授权" }
-                        )
-                        busy = false
-                        tick++
-                    }
-                },
-                enabled = !busy && granted,
-            )
+        PrefDivider()
+        PrefCardContent(gap = PanelTokens.ButtonGap) {
+            PanelPillRow(fillWidth = false) {
+                PanelPrimaryButton(
+                    text = "授权",
+                    onClick = {
+                        // 一次走完「申请 → 绑定」：三种结果（未运行 / 已拒绝 / 已授权+bound）都以 ShizukuResult 为准
+                        busy = true
+                        AppToast.show("等待 Shizuku 授权…")
+                        ShizukuShell.ensureAuthorized(ctx) { r ->
+                            busy = false
+                            shizukuOk = r.auth != ShizukuAuth.NOT_RUNNING
+                            granted = r.auth == ShizukuAuth.GRANTED
+                            AppToast.show(if (r.ok) r.text else r.text + "。下一步：" + r.hint)
+                            tick++
+                        }
+                    },
+                    enabled = !busy,
+                )
+                PanelSecondaryButton(
+                    text = "连接 shell",
+                    onClick = {
+                        busy = true
+                        scope.launch {
+                            withContext(Dispatchers.IO) { ShizukuShell.bind(ctx.packageName) }
+                            delay(1200)
+                            AppToast.show(
+                                if (ShizukuShell.bound) "UserService 已连接"
+                                else "UserService 未连接：" +
+                                    ShizukuShell.lastError.ifBlank { "Shizuku 13 起且已授权" }
+                            )
+                            busy = false
+                            tick++
+                        }
+                    },
+                    enabled = !busy && granted,
+                )
+            }
+            PanelPillRow(fillWidth = false) {
+                PanelTertiaryButton(
+                    text = "加白名单",
+                    onClick = {
+                        busy = true
+                        scope.launch {
+                            AppToast.show(
+                                withContext(Dispatchers.IO) {
+                                    ShizukuShell.whitelist(ctx.packageName)
+                                }.ifBlank { "已执行" }
+                            )
+                            busy = false
+                            tick++
+                        }
+                    },
+                    enabled = !busy && ShizukuShell.bound,
+                )
+                PanelTertiaryButton(
+                    text = "重新检测",
+                    onClick = { tick++ },
+                    enabled = !busy,
+                )
+            }
+            // 版本建议一句话（原来的「先起 Shizuku 再开 App」那串说明已删），
+            // 「换版本后要重启 App 才重新绑定」压成一行小字留着
+            Column(
+                modifier = Modifier.padding(top = PanelTokens.RowSpacing),
+                verticalArrangement = Arrangement.spacedBy(PanelTokens.InfoValueGap),
+            ) {
+                Text(
+                    text = "Shizuku 用 13.7 起的版本：旧版在 Android 17 上会自己退出",
+                    fontSize = PanelTokens.OnboardListNoteSize,
+                    lineHeight = PanelTokens.OnboardHeroBodyLineHeight,
+                    color = PanelColors.onSurfaceVariantSummary,
+                )
+                Text(
+                    text = "换过 Shizuku 版本，需重启 App 生效",
+                    fontSize = PanelTokens.OnboardListNoteSize,
+                    color = PanelColors.onSurfaceVariantSummary,
+                )
+            }
         }
-        PanelPillRow(
-            modifier = Modifier.padding(top = PanelTokens.ButtonGap),
-            fillWidth = false,
-        ) {
-            PanelTertiaryButton(
-                text = "加白名单",
-                onClick = {
-                    busy = true
-                    scope.launch {
-                        AppToast.show(
-                            withContext(Dispatchers.IO) {
-                                ShizukuShell.whitelist(ctx.packageName)
-                            }.ifBlank { "已执行" }
-                        )
-                        busy = false
-                        tick++
-                    }
-                },
-                enabled = !busy && ShizukuShell.bound,
-            )
-            PanelTertiaryButton(
-                text = "重新检测",
-                onClick = { tick++ },
-                enabled = !busy,
-            )
-        }
-        // 版本建议一句话（原来的「先起 Shizuku 再开 App」那串说明已删），
-        // 「换版本后要重启 App 才重新绑定」压成一行小字留着
-        Text(
-            text = "Shizuku 用 13.7 起的版本：旧版在 Android 17 上会自己退出",
-            fontSize = PanelTokens.OnboardListNoteSize,
-            lineHeight = PanelTokens.OnboardHeroBodyLineHeight,
-            color = PanelColors.onSurfaceVariantSummary,
-            modifier = Modifier.padding(top = PanelTokens.ButtonRowTopGap),
-        )
-        Text(
-            text = "换过 Shizuku 版本，需重启 App 生效",
-            fontSize = PanelTokens.OnboardListNoteSize,
-            color = PanelColors.onSurfaceVariantSummary,
-            modifier = Modifier.padding(top = PanelTokens.InfoValueGap),
-        )
     }
 }
 
