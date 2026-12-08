@@ -12091,6 +12091,9 @@ def _gm_user_key(message, appid):
 _GM_CMD_RE = re.compile(r"^#\s*(撤回|禁言|解禁|权限)\s*(自己|上一条|\d{1,4})?$")
 _GM_CMD_AT_PRE_RE = re.compile(r"^@(\S+)\s+#\s*(禁言|解禁)(?:\s+(\d{1,4}))?$")
 _GM_CMD_AT_POST_RE = re.compile(r"^#\s*(禁言|解禁)\s+@(\S+)(?:\s+(\d{1,4}))?$")
+# 「#禁言 张三 15」：消息范围受限时平台会把 @ 目标从 payload 里剥掉，只剩正文，
+# 所以允许直接写昵称 —— 交给成员列表/昵称表去精确匹配（重名不执行）。
+_GM_CMD_NICK_RE = re.compile(r"^#\s*(禁言|解禁)\s+([^\s\d@][^\s]*)\s*(?:(\d{1,4}))?$")
 _GM_RECALL_SELF = ("自己", "上一条")   # #撤回自己 / #撤回自己 上一条：唯一的「撤本 bot」入口
 
 
@@ -12115,6 +12118,12 @@ def _gm_cmd_parse(text):
             return "", "", ""
         return cmd, arg, nick
     m = _GM_CMD_AT_POST_RE.match(s)
+    if m:
+        cmd, nick, arg = m.group(1), m.group(2), (m.group(3) or "")
+        if cmd == "解禁" and arg:
+            return "", "", ""
+        return cmd, arg, nick
+    m = _GM_CMD_NICK_RE.match(s)
     if m:
         cmd, nick, arg = m.group(1), m.group(2), (m.group(3) or "")
         if cmd == "解禁" and arg:
