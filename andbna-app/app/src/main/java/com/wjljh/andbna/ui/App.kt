@@ -96,6 +96,9 @@ sealed interface Route : NavKey {
     data class Tasks(val appid: String) : Route
     data class MemDetail(val appid: String) : Route
 
+    /** 记忆页群会话进来的「群友」二级页：查看本 bot 认得的群友并改称呼。 */
+    data class GroupPeople(val appid: String, val gid: String, val groupName: String) : Route
+
     /** Bot 详细配置二级页（卡片上的「编辑」进来）：只带 appid，字段每次现读。 */
     data class BotEdit(val appid: String) : Route
 
@@ -271,6 +274,7 @@ private fun PanelAppContent(anchors: ToastAnchors) {
                     onOpenDetail = { push(Route.HeroDetail) },
                     onOpenTasks = { push(Route.Tasks(it)) },
                     onOpenMemDetail = { push(Route.MemDetail(it)) },
+                    onOpenGroupPeople = { appid, gid, name -> push(Route.GroupPeople(appid, gid, name)) },
                     onOpenBotEdit = { push(Route.BotEdit(it)) },
                     onOpenBotAdd = { push(Route.BotAdd) },
                     botsRev = botsRev,
@@ -396,8 +400,23 @@ private fun PanelAppContent(anchors: ToastAnchors) {
                     }
                 }
                 SecondaryPage(title = botTitle, subtitle = "这个 bot 的全部记忆", onBack = { pop() }) {
-                    MemoryDetailContent(metrics = metrics, appid = route.appid, bottomInset = 0.dp)
+                    MemoryDetailContent(
+                        metrics = metrics,
+                        appid = route.appid,
+                        bottomInset = 0.dp,
+                        onOpenGroupPeople = { appid, gid, name -> push(Route.GroupPeople(appid, gid, name)) },
+                    )
                 }
+            }
+            entry<Route.GroupPeople>(transition = expand, swipeDismiss = NavSwipeDirection.LeftToRight) { route ->
+                PredictiveBackGate(canPop = backStack.size > 1) { pop() }
+                GroupPeopleScreen(
+                    metrics = metrics,
+                    appid = route.appid,
+                    gid = route.gid,
+                    groupName = route.groupName,
+                    onBack = { pop() },
+                )
             }
         }
     }
@@ -435,6 +454,7 @@ private fun MainTabs(
     onOpenDetail: () -> Unit,
     onOpenTasks: (String) -> Unit,
     onOpenMemDetail: (String) -> Unit,
+    onOpenGroupPeople: (appid: String, gid: String, groupName: String) -> Unit,
     onOpenBotEdit: (String) -> Unit,
     onOpenBotAdd: () -> Unit,
     botsRev: Int,
@@ -545,6 +565,7 @@ private fun MainTabs(
                             metrics = metrics,
                             bottomInset = pageInset,
                             onOpen = onOpenMemDetail,
+                            onOpenGroupPeople = onOpenGroupPeople,
                         )
                         2 -> BotsPage(
                             metrics = metrics,

@@ -428,11 +428,13 @@ fun PanelEmptyState(
             tint = PanelColors.onSurfaceVariantSummary,
             modifier = Modifier.size(PanelMetrics.EmptyIconSize),
         )
-        Text(
-            text = title,
-            fontSize = PanelMetrics.BodySize,
-            color = PanelColors.onSurface,
-        )
+        if (title.isNotBlank()) {
+            Text(
+                text = title,
+                fontSize = PanelMetrics.BodySize,
+                color = PanelColors.onSurface,
+            )
+        }
         Text(
             text = body,
             fontSize = PanelTokens.SummarySize,

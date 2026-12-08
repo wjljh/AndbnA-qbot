@@ -5,11 +5,17 @@ import android.util.Log
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.background
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Forum
 import androidx.compose.material.icons.filled.Notes
@@ -26,6 +32,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -40,20 +48,26 @@ import com.wjljh.andbna.ui.component.AppToast
 import com.wjljh.andbna.ui.component.PanelCheckCircle
 import com.wjljh.andbna.ui.component.PanelChip
 import com.wjljh.andbna.ui.component.PanelConfirmDialog
-import com.wjljh.andbna.ui.component.PanelEntityRow
-import com.wjljh.andbna.ui.component.PanelGroupCard
-import com.wjljh.andbna.ui.component.PanelInfoRow
+import com.wjljh.andbna.ui.component.PanelIconPillButton
+import com.wjljh.andbna.ui.component.PanelIcons
+import com.wjljh.andbna.ui.component.PanelMetrics
 import com.wjljh.andbna.ui.component.PanelPillRow
 import com.wjljh.andbna.ui.component.PanelScreen
 import com.wjljh.andbna.ui.component.PanelSelectBar
 import com.wjljh.andbna.ui.component.PanelSecondaryButton
-import com.wjljh.andbna.ui.component.PanelTertiaryButton
 import com.wjljh.andbna.ui.component.PanelTokens
+import com.wjljh.andbna.ui.component.PrefBasicRow
+import com.wjljh.andbna.ui.component.PrefCardContent
+import com.wjljh.andbna.ui.component.PrefDivider
+import com.wjljh.andbna.ui.component.PrefSection
+import com.wjljh.andbna.ui.component.PrefTokens
+import com.wjljh.andbna.ui.component.modeClickable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
-import top.yukonga.miuix.kmp.basic.HorizontalDivider
+import top.yukonga.miuix.kmp.basic.Icon
+import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.basic.Text
 
 /**
@@ -78,6 +92,7 @@ fun LocalTextsContent(
     metrics: Metrics,
     bottomInset: Dp = 0.dp,
     onOpen: (String) -> Unit = {},
+    onOpenGroupPeople: (appid: String, gid: String, groupName: String) -> Unit = { _, _, _ -> },
 ) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -230,10 +245,24 @@ fun LocalTextsContent(
         }) else null,
     ) {
         item(key = "overview") {
-            PanelGroupCard {
-                PanelInfoRow(Icons.Filled.Smartphone, "启用 bot", "${enabledBots} 个")
-                PanelInfoRow(Icons.Filled.Forum, "会话", "${allSessions.size} 个")
-                PanelInfoRow(Icons.Filled.Notes, "条目", "${totalEntries} 条", last = true)
+            PrefSection {
+                PrefBasicRow(
+                    title = "启用 bot",
+                    summary = "${enabledBots} 个",
+                    icon = Icons.Filled.Smartphone,
+                )
+                PrefDivider()
+                PrefBasicRow(
+                    title = "会话",
+                    summary = "${allSessions.size} 个",
+                    icon = Icons.Filled.Forum,
+                )
+                PrefDivider()
+                PrefBasicRow(
+                    title = "条目",
+                    summary = "${totalEntries} 条",
+                    icon = Icons.Filled.Notes,
+                )
             }
         }
 
@@ -243,10 +272,9 @@ fun LocalTextsContent(
             // 多选中把每一组都展开：跨 bot 选择时不能有「选了却看不见」的行
             val shown = if (expanded || selecting) chats else chats.take(4)
             item(key = "bot-" + bot.appid) {
-            PanelGroupCard {
-                // 卡头：17sp(550) 标题 + 14sp 副标题（SukiSU 的 BasicComponent 头两级）
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
+                PrefSection {
+                    // 卡片头：与 BotCard 同规格（PrefCardContent + 17sp(550) 标题 + 副标题）
+                    PrefCardContent(gap = PanelTokens.InfoValueGap) {
                         Text(
                             text = bot.title,
                             fontSize = PanelTokens.EntityTitleSize,
@@ -267,80 +295,72 @@ fun LocalTextsContent(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                }
-                HorizontalDivider(
-                    modifier = Modifier.padding(top = PanelTokens.ContentGap),
-                    thickness = PanelTokens.Divider,
-                    color = PanelColors.dividerLine,
-                )
-                // 会话行：展开/收起走 animateContentSize()
-                Column(Modifier.animateContentSize()) {
-                    if (chats.isEmpty()) {
-                        Text(
-                            text = "这个 bot 还没有记忆",
-                            fontSize = PanelTokens.EntitySubtitleSize,
-                            color = PanelColors.onSurfaceVariantSummary,
-                            modifier = Modifier.padding(vertical = PanelTokens.ContentGap),
-                        )
+                    PrefDivider()
+                    // 会话行：展开/收起走 animateContentSize()
+                    Column(Modifier.animateContentSize()) {
+                        if (chats.isEmpty()) {
+                            PrefCardContent {
+                                Text(
+                                    text = "这个 bot 还没有记忆",
+                                    fontSize = PanelTokens.EntitySubtitleSize,
+                                    color = PanelColors.onSurfaceVariantSummary,
+                                )
+                            }
+                        }
+                        shown.forEachIndexed { idx, c ->
+                            val key = c.optString("key")
+                            val isGroup = key.startsWith("g")
+                            val gid = if (isGroup) key.removePrefix("g") else ""
+                            val title = chatTitle(c.optString("type"), key, names[bot.appid].orEmpty())
+                            val picked = SelectedKey(bot.appid, key)
+                            MemorySessionRow(
+                                icon = if (isGroup) Icons.Filled.Forum else Icons.Filled.Person,
+                                title = title,
+                                subtitle = "${c.optInt("count")} 条 · ${c.optString("last")}",
+                                isGroup = isGroup,
+                                selecting = selecting,
+                                checked = picked in sel,
+                                onClick = when {
+                                    selecting -> ({ toggleSelect(bot.appid, key) })
+                                    isGroup -> ({ onOpenGroupPeople(bot.appid, gid, title) })
+                                    else -> null
+                                },
+                                onLongClick = { if (!selecting) enterSelect(bot.appid, key) },
+                                onDelete = { deleteKeys(bot.appid, listOf(key)) },
+                            )
+                            if (idx != shown.lastIndex) {
+                                PrefDivider()
+                            }
+                        }
                     }
-                    shown.forEach { c ->
-                        val key = c.optString("key")
-                        val picked = SelectedKey(bot.appid, key)
-                        PanelEntityRow(
-                            icon = Icons.Filled.Forum,
-                            title = chatTitle(c.optString("type"), key, names[bot.appid].orEmpty()),
-                            subtitle = "${c.optInt("count")} 条 · ${c.optString("last")}",
-                            // 多选：行首选择圈（任一分组都看得到）；长按进多选，进入后单击 = 选中/取消
-                            leading = {
-                                if (selecting) {
-                                    PanelCheckCircle(
-                                        checked = picked in sel,
-                                        modifier = Modifier.padding(end = PanelTokens.ContentGap),
-                                    )
-                                }
-                            },
-                            onClick = if (selecting) ({ toggleSelect(bot.appid, key) }) else null,
-                            onLongClick = { if (!selecting) enterSelect(bot.appid, key) },
-                            trailing = {
-                                if (!selecting) {
-                                    PanelTertiaryButton(text = "删", onClick = { deleteKeys(bot.appid, listOf(key)) })
-                                }
-                            },
-                        )
+                    // 卡片底部分隔的独立动作行（同 BotCard 的 PrefDivider + PrefCardContent + PanelPillRow）
+                    PrefDivider()
+                    PrefCardContent {
+                        PanelPillRow {
+                            if (chats.size > 4) {
+                                PanelSecondaryButton(
+                                    text = if (expanded) "收起" else "看全部 ${chats.size} 个",
+                                    onClick = { expandedBot = if (expanded) "" else bot.appid },
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                            PanelSecondaryButton(
+                                text = "详情",
+                                onClick = { onOpen(bot.appid) },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
                     }
-                }
-                if (chats.size > 4) {
-                    PanelPillRow {
-                        PanelSecondaryButton(
-                            text = if (expanded) "收起" else "看全部 ${chats.size} 个",
-                            onClick = { expandedBot = if (expanded) "" else bot.appid },
-                            modifier = Modifier.weight(1f),
-                        )
-                        PanelTertiaryButton(
-                            text = "详情",
-                            onClick = { onOpen(bot.appid) },
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                }
                 }
             }
         }
 
         if (bots.isEmpty()) {
             item(key = "empty") {
-                PanelGroupCard {
-                    Text(
-                        text = "还没有 bot",
-                        fontSize = PanelTokens.EntityTitleSize,
-                        fontWeight = FontWeight(550),
-                        color = PanelColors.onSurface,
-                    )
-                    Text(
-                        text = "去「Bot」页添加新 Bot ，记忆才可用",
-                        fontSize = PanelTokens.EntitySubtitleSize,
-                        color = PanelColors.onSurfaceVariantSummary,
-                        modifier = Modifier.padding(top = PanelTokens.InfoValueGap),
+                PrefSection {
+                    PrefBasicRow(
+                        title = "还没有 bot",
+                        summary = "去「Bot」页添加新 Bot ，记忆才可用",
                     )
                 }
             }
@@ -369,6 +389,7 @@ fun MemoryDetailContent(
     metrics: Metrics,
     appid: String,
     bottomInset: Dp = 0.dp,
+    onOpenGroupPeople: (appid: String, gid: String, groupName: String) -> Unit = { _, _, _ -> },
 ) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -402,102 +423,206 @@ fun MemoryDetailContent(
 
     PanelScreen(bottomInset) {
         item(key = "groups") {
-            PanelGroupCard {
-                Text(
-                    text = "群聊 · ${groups.size}",
-                    fontSize = PanelTokens.EntityTitleSize,
-                    fontWeight = FontWeight(550),
-                    color = PanelColors.onSurface,
-                )
-                Text(
-                    text = "群名取不到时显示 openid 前 8 位",
-                    fontSize = PanelTokens.EntitySubtitleSize,
-                    color = PanelColors.onSurfaceVariantSummary,
-                    modifier = Modifier.padding(top = PanelTokens.InfoValueGap),
-                )
-                if (groups.isEmpty()) {
+            PrefSection {
+                PrefCardContent(gap = PanelTokens.InfoValueGap) {
                     Text(
-                        text = "还没有记录到群",
+                        text = "群聊 · ${groups.size}",
+                        fontSize = PanelTokens.EntityTitleSize,
+                        fontWeight = FontWeight(550),
+                        color = PanelColors.onSurface,
+                    )
+                    Text(
+                        text = "群名取不到时显示 openid 前 8 位",
                         fontSize = PanelTokens.EntitySubtitleSize,
                         color = PanelColors.onSurfaceVariantSummary,
-                        modifier = Modifier.padding(top = PanelTokens.ContentGap),
                     )
                 }
-                FlowRow(
-                    modifier = Modifier.padding(top = PanelTokens.ContentGap),
-                    horizontalArrangement = Arrangement.spacedBy(PanelTokens.ButtonGap),
-                    verticalArrangement = Arrangement.spacedBy(PanelTokens.ButtonGap),
-                ) {
-                    groups.forEach { g ->
-                        val gid = g.optString("key").removePrefix("g")
-                        PanelChip(text = GroupNames.label(gid, names[gid]?.name.orEmpty()), onClick = {})
+                PrefDivider()
+                PrefCardContent {
+                    if (groups.isEmpty()) {
+                        Text(
+                            text = "还没有记录到群",
+                            fontSize = PanelTokens.EntitySubtitleSize,
+                            color = PanelColors.onSurfaceVariantSummary,
+                        )
+                    } else {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(PanelTokens.ButtonGap),
+                            verticalArrangement = Arrangement.spacedBy(PanelTokens.ButtonGap),
+                        ) {
+                            groups.forEach { g ->
+                                val gid = g.optString("key").removePrefix("g")
+                                val label = GroupNames.label(gid, names[gid]?.name.orEmpty())
+                                PanelChip(text = label, onClick = { onOpenGroupPeople(appid, gid, label) })
+                            }
+                        }
                     }
                 }
             }
         }
 
         item(key = "sessions") {
-            PanelGroupCard {
-                Text(
-                    text = "记忆：$totalCount 条 · ${chats.size} 个会话",
-                    fontSize = PanelTokens.EntityTitleSize,
-                    fontWeight = FontWeight(550),
-                    color = PanelColors.onSurface,
-                )
-                Text(
-                    text = "私聊 ${privates.size} 个 · 群 ${groups.size} 个",
-                    fontSize = PanelTokens.EntitySubtitleSize,
-                    color = PanelColors.onSurfaceVariantSummary,
-                    modifier = Modifier.padding(top = PanelTokens.InfoValueGap),
-                )
-                HorizontalDivider(
-                    modifier = Modifier.padding(top = PanelTokens.ContentGap),
-                    thickness = PanelTokens.Divider,
-                    color = PanelColors.dividerLine,
-                )
-                chats.forEachIndexed { i, c ->
-                    val key = c.optString("key")
-                    PanelEntityRow(
-                        icon = if (key.startsWith("g")) Icons.Filled.Forum else Icons.Filled.Person,
-                        title = chatTitle(c.optString("type"), key, names),
-                        subtitle = "${c.optInt("count")} 条 · ${c.optString("last")}",
-                        divider = i != chats.lastIndex,
-                        trailing = {
-                            PanelTertiaryButton(
-                                text = "删",
-                                onClick = {
-                                    scope.launch {
-                                        val r = withContext(Dispatchers.IO) { MemoryRepo.delete(ctx, appid, key) }
-                                        AppToast.show(r.text, action = if (r.undo) "撤销" else null) {
-                                            scope.launch {
-                                                val u = withContext(Dispatchers.IO) { MemoryRepo.undo(ctx, appid) }
-                                                AppToast.show(u.text)
-                                                tick++
-                                            }
-                                        }
-                                        tick++
-                                    }
-                                },
-                            )
-                        },
+            PrefSection {
+                PrefCardContent(gap = PanelTokens.InfoValueGap) {
+                    Text(
+                        text = "记忆：$totalCount 条 · ${chats.size} 个会话",
+                        fontSize = PanelTokens.EntityTitleSize,
+                        fontWeight = FontWeight(550),
+                        color = PanelColors.onSurface,
+                    )
+                    Text(
+                        text = "私聊 ${privates.size} 个 · 群 ${groups.size} 个",
+                        fontSize = PanelTokens.EntitySubtitleSize,
+                        color = PanelColors.onSurfaceVariantSummary,
                     )
                 }
-                PanelPillRow(modifier = Modifier.padding(top = PanelTokens.ButtonGap)) {
-                    PanelSecondaryButton(
-                        text = "刷新",
-                        onClick = { tick++ },
-                        modifier = Modifier.weight(1f),
-                    )
-                    PanelTertiaryButton(
-                        text = "清空此bot",
-                        onClick = {
+                PrefDivider()
+                chats.forEachIndexed { i, c ->
+                    val key = c.optString("key")
+                    val isGroup = key.startsWith("g")
+                    val gid = if (isGroup) key.removePrefix("g") else ""
+                    val title = chatTitle(c.optString("type"), key, names)
+                    MemorySessionRow(
+                        icon = if (isGroup) Icons.Filled.Forum else Icons.Filled.Person,
+                        title = title,
+                        subtitle = "${c.optInt("count")} 条 · ${c.optString("last")}",
+                        isGroup = isGroup,
+                        selecting = false,
+                        checked = false,
+                        onClick = if (isGroup) ({ onOpenGroupPeople(appid, gid, title) }) else null,
+                        onLongClick = null,
+                        onDelete = {
                             scope.launch {
-                                val cleared = withContext(Dispatchers.IO) { MemoryRepo.clear(ctx, appid) }
-                                AppToast.show(cleared.text)
+                                val r = withContext(Dispatchers.IO) { MemoryRepo.delete(ctx, appid, key) }
+                                AppToast.show(r.text, action = if (r.undo) "撤销" else null) {
+                                    scope.launch {
+                                        val u = withContext(Dispatchers.IO) { MemoryRepo.undo(ctx, appid) }
+                                        AppToast.show(u.text)
+                                        tick++
+                                    }
+                                }
                                 tick++
                             }
                         },
-                        modifier = Modifier.weight(1f),
+                    )
+                    if (i != chats.lastIndex) {
+                        PrefDivider()
+                    }
+                }
+                PrefDivider()
+                PrefCardContent {
+                    PanelPillRow {
+                        PanelSecondaryButton(
+                            text = "刷新",
+                            onClick = { tick++ },
+                            modifier = Modifier.weight(1f),
+                        )
+                        PanelIconPillButton(
+                            text = "清空此bot",
+                            icon = PanelIcons.Delete,
+                            danger = true,
+                            onClick = {
+                                scope.launch {
+                                    val cleared = withContext(Dispatchers.IO) { MemoryRepo.clear(ctx, appid) }
+                                    AppToast.show(cleared.text)
+                                    tick++
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 记忆卡片内的会话行：统一走 [PrefTokens.RowPaddingH]（16dp）左右内边距、通栏按压反馈，
+ * 保留多选圈 / 图标 / 主副标题 / 行尾删除按钮 / 群会话右侧「群友 ›」入口（私聊不显示）。
+ */
+@Composable
+private fun MemorySessionRow(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    isGroup: Boolean,
+    selecting: Boolean,
+    checked: Boolean,
+    onClick: (() -> Unit)?,
+    onLongClick: (() -> Unit)?,
+    onDelete: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = PanelTokens.EntityRowMinHeight)
+            .modeClickable(onClick, enabled = true, onLongClick = onLongClick)
+            .padding(horizontal = PrefTokens.RowPaddingH, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (selecting) {
+            PanelCheckCircle(
+                checked = checked,
+                modifier = Modifier.padding(end = PanelTokens.ContentGap),
+            )
+        }
+        Box(
+            modifier = Modifier
+                .padding(end = PanelTokens.ContentGap)
+                .size(PanelTokens.EntityIconSize)
+                .clip(RoundedCornerShape(PanelTokens.EntityIconRadius))
+                .background(PanelColors.secondaryContainer),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = title,
+                tint = PanelColors.onSurface.copy(alpha = 0.9f),
+                modifier = Modifier.size(PanelMetrics.RowIconSize),
+            )
+        }
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                fontSize = PanelTokens.EntityTitleSize,
+                fontWeight = FontWeight(550),
+                color = PanelColors.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = subtitle,
+                fontSize = PanelTokens.EntitySubtitleSize,
+                color = PanelColors.onSurfaceVariantSummary,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (!selecting) {
+            IconButton(onClick = onDelete) {
+                Icon(
+                    imageVector = PanelIcons.Delete,
+                    contentDescription = "删除",
+                    tint = PanelColors.onSurfaceVariantSummary,
+                    modifier = Modifier.size(PanelTokens.ButtonIconSize),
+                )
+            }
+            if (isGroup) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(start = 2.dp),
+                ) {
+                    Text(
+                        text = "群友",
+                        fontSize = PanelTokens.SummarySize,
+                        color = PanelColors.onSurfaceVariantSummary,
+                    )
+                    Icon(
+                        imageVector = PanelIcons.ChevronForward,
+                        contentDescription = "群友",
+                        tint = PanelColors.onSurfaceVariantSummary,
+                        modifier = Modifier.size(PanelMetrics.RowIconSize),
                     )
                 }
             }
