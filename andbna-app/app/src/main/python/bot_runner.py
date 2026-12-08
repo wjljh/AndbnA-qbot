@@ -14504,6 +14504,13 @@ def _make_client(appid, secret, botdir, gen=None):
             if _stale(appid, gen):
                 return
             # botpy 原生解析器（平台推 group_at_message_create 时走这里）
+            # 取证：这条以前不落 gateway_raw.jsonl，所以「@ 事件里 mentions 是空的」
+            # 到底平台剥的还是我们解析漏的，一直没有原始材料（2026-12-08 卡在这）。
+            try:
+                _dump_gateway_raw(botdir, "group_at_message_create",
+                                  getattr(message, "raw", None) or {})
+            except Exception:
+                pass
             await _handle_group(appid, botdir, message, "群@")
 
         async def on_group_message_create(self, message):
