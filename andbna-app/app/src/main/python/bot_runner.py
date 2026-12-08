@@ -6838,23 +6838,23 @@ def _dump_gateway_raw(botdir, event, payload):
 
     字段名和文档对不上时，这一行就是取证材料：key 名全保留，值只留长度/掩码。
     """
-    if _raw_state["stop"]:
-        return
     try:
         path = os.path.join(botdir, "gateway_raw.jsonl")
-        if _raw_state["n"] >= _RAW_MAX_EVENTS:
-            _raw_state["stop"] = True
-            return
         line = json.dumps({"ts": int(time.time()), "t": event, "payload": _shape(payload)},
                           ensure_ascii=False)
         if len(line) > _RAW_MAX_LINE:
             line = line[:_RAW_MAX_LINE] + "…(truncated)"
+        # 滚动保留最近 _RAW_MAX_EVENTS 条：早期实现满了就永久停写，结果真出问题时
+        # 文件里全是几小时前的事件，取不到现场（2026-12-08 那次就是这么卡住的）。
+        over_n = _raw_state["n"] >= _RAW_MAX_EVENTS
         try:
-            if os.path.getsize(path) > _RAW_MAX_BYTES:
-                _raw_state["stop"] = True
-                return
+            over_bytes = os.path.getsize(path) > _RAW_MAX_BYTES
         except Exception:
-            pass
+            over_bytes = False
+        if over_n or over_bytes:
+            _raw_state["n"] = 0
+            with open(path, "w", encoding="utf-8"):
+                pass
         with open(path, "a", encoding="utf-8") as f:
             f.write(line + "\n")
         _raw_state["n"] += 1
