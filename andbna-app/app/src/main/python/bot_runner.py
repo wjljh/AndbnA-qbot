@@ -6812,6 +6812,28 @@ def _mark_seen(mid):
     return True
 
 
+def _unmark_seen(mid):
+    """把这条 id 从去重表里撤回：@ 事件剥掉了目标，要让后面那条完整的群消息事件还能进来。"""
+    mid = str(mid or "").strip()
+    if not mid:
+        return
+    with _seen_lock:
+        if mid in _seen_set:
+            _seen_set.discard(mid)
+            try:
+                _seen_ids.remove(mid)
+            except ValueError:
+                pass
+
+
+def _is_seen(mid):
+    mid = str(mid or "").strip()
+    if not mid:
+        return False
+    with _seen_lock:
+        return mid in _seen_set
+
+
 def _shape(v, key="", depth=0):
     """只留结构、不留内容：正文换成长度，openid 之类打码。"""
     if depth > 6:
@@ -13040,13 +13062,22 @@ async def group_admin_cmd(appid, botdir, message, gid, text, mid="", trusted_at=
             if st_ok and _gm_scope_limited(st):
                 await _gm_say(
                     api, appid, gid, mid,
-                    "本群没给 bot 全量消息权限（%s），成员列表也没精确匹配到「%s」，匹配不可靠不执行 #%s："
-                    "让群主把群里消息范围改成「全部消息」"
-                    % (_gm_scope_text(st.get("recv_msg_setting")), nick_hint, cmd))
+                    "本群只把 @ 我的消息推给我（%s），成员列表也没精确匹配到「%s」，"
+                    "匹配不可靠不执行 #%s：引用他的消息再说一次，或把消息范围改成「全部消息」"
+                    % (_gm_scope_text(st.get("recv_msg_setting")), nick_hint or "（没给名字）", cmd))
             else:
                 await _gm_say(
                     api, appid, gid, mid,
                     "成员列表没精确匹配到「%s」，匹配不可靠，不执行 #%s" % (nick_hint, cmd))
+            return True
+    if not oid and str(tag or "") == "群@" and not _mentions_of(message):
+        # 平台推的「群@事件」会把别的 @ 一起剥掉，同一 id 的「群消息事件」通常 1 秒内
+        # 跟着到且带完整 mentions。先让位给那条，别用残缺事件直接判失败。
+        _unmark_seen(mid)
+        log("群管理：#%s @ 事件没带目标，等群消息事件补上" % cmd, appid, cat="判定", lv="detail")
+        await asyncio.sleep(2.0)
+        if _is_seen(mid):
+            log("群管理：#%s 已由群消息事件处理" % cmd, appid, cat="判定", lv="detail")
             return True
     if not oid:
         st_ok, st = await _gm_bot_state(api, appid, gid)

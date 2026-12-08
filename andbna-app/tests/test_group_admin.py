@@ -2778,6 +2778,29 @@ def case_self_mute():
                   br._lookup_member_role(BOT_A, "OWNER_OID_X", gid=GID_A)))
         API.http.members = None
         br._GM_ROLE_MISS.clear()
+
+        # SM20 平台先推「群@事件」（别的 @ 被剥掉）→ 让位给同 id 的「群消息事件」，不直接判失败
+        reset()
+        write_owner(d)
+        write_admin(d, GID_A)
+        write_names(d, GID_A)
+        API.http.bot_state = {"member_role": "admin", "recv_msg_setting": "only_mention"}
+        m20 = FakeMsg("sm20", "#禁言 1", FakeAuthor(MASTER, "主人"), GID_A, role="owner")
+        br._mark_seen("sm20")          # _handle_group 进来时已经标记过
+
+        async def _defer_case():
+            task = asyncio.ensure_future(
+                br.group_admin_cmd(BOT_A, d, m20, GID_A, m20.content, m20.id, False, "群@"))
+            await asyncio.sleep(0.3)
+            br._mark_seen("sm20")      # 模拟那条带完整 mentions 的群消息事件已处理
+            return await task
+
+        handled20 = asyncio.run(_defer_case())
+        check("SM20 群@ 事件缺目标 → 让位给同 id 的群消息事件，不自己判失败、不误发提示",
+              handled20 is True and br._is_seen("sm20")
+              and not [c for c in API.http.calls if "restrict_chat_setting" in c[1]]
+              and not API.sent,
+              "handled=%s seen=%s sent=%d" % (handled20, br._is_seen("sm20"), len(API.sent)))
     finally:
         br._GM_SELF_NOTE.clear()
         br._GM_SELF_DONE.clear()
