@@ -2747,11 +2747,43 @@ def case_self_mute():
             pass
         br._gm_members_seeded.clear()
         br._member_roles.clear()
+
+        # SM19 payload 没有 member_role（受限范围 / 平台 @ 事件）→ 去成员列表查身份，
+        # 群主的 #禁言 不能被误判成「无权限」（真机 2026-12-08 00:37 就是这么被拒的）
+        reset()
+        write_owner(d)
+        write_admin(d, GID_A)
+        write_names(d, GID_A)
+        br._member_roles.clear()
+        br._GM_ROLE_MISS.clear()
+        API.http.members = {"members": [
+            {"member_openid": "OWNER_OID_X", "member_role": "owner", "username": "群主甲"},
+            {"member_openid": TARGET, "member_role": "member", "username": "甲"},
+        ], "next_cursor": ""}
+        m19 = FakeMsg("sm19", "<@!%s> <@!%s> #禁言 1" % (SELF_OID, TARGET),
+                      FakeAuthor("OWNER_OID_X", "群主甲"), GID_A,
+                      role="", mentions=[{"id": TARGET, "member_openid": TARGET, "username": "甲"},
+                                         {"id": SELF_OID, "member_openid": SELF_OID, "is_you": True}])
+        handled19 = asyncio.run(br.group_admin_cmd(BOT_A, d, m19, GID_A, m19.content, m19.id))
+        posts19 = [(a, b) for (m, p, a, b) in API.http.calls
+                   if m == "POST" and p.endswith("restrict_chat_setting")]
+        said19 = [str(k.get("content") or "") for k in API.sent]
+        check("SM19 缺 member_role 时查成员列表补身份：群主的 #禁言 照常执行，不再回「没有群管理权限」",
+              handled19 is True and len(posts19) == 1
+              and posts19[0][1]["members"][0]["member_openid"] == TARGET
+              and br._GM_NO_PERM not in said19
+              and br._lookup_member_role(BOT_A, "OWNER_OID_X", gid=GID_A) == "owner",
+              "handled=%s posts=%d said=%s role=%r" % (
+                  handled19, len(posts19), said19,
+                  br._lookup_member_role(BOT_A, "OWNER_OID_X", gid=GID_A)))
+        API.http.members = None
+        br._GM_ROLE_MISS.clear()
     finally:
         br._GM_SELF_NOTE.clear()
         br._GM_SELF_DONE.clear()
         br._GM_LAST_PUNISHED.clear()
         API.http.bot_state = None
+        API.http.members = None
 
 
 # ── P #权限 自检命令 ────────────────────────────────

@@ -12747,12 +12747,16 @@ async def _gm_unmute_request(appid, botdir, message, gid, text, trusted_at=False
     caller, _why = _gm_called_me(appid, botdir, message, gid, text, trusted_at)
     if not caller:
         return False
-    if not (_is_master_msg(botdir, gid, message) or _gm_is_admin(message)):
+    _op_role = _gm_member_role(message)
+    if not _op_role:
+        _op_role = await _gm_role_of_member(getattr(message, "_api", None), appid, botdir, gid,
+                                            _member_openid_of(message))
+    if not (_is_master_msg(botdir, gid, message) or _op_role in _GM_ADMIN_ROLES):
         log("群管理：%s解禁请求被拒（要求者不是群主/管理员）" % _group_label(botdir, gid),
             appid, cat="判定",
             detail="群管理：自然语言解禁跳过（%s｜要求者=%s｜member_role=%s）→ 未发请求"
             % (_group_label(botdir, gid), _oid8(_member_openid_of(message) or ""),
-               _gm_member_role(message) or "未知"))
+               _op_role or "未知"))
         return False
     oid, nick, src, why = _gm_resolve_punish_target(appid, botdir, gid, message, "",
                                                     reply_text=str(text or ""))
@@ -12828,6 +12832,57 @@ def _gm_self_note_take(gid):
     return fact if (time.time() - float(ts)) <= 10.0 else ""
 
 
+_GM_ROLE_MISS = {}         # (gid, oid_upper) -> ts：成员列表也查不到时的负缓存（5 分钟）
+
+
+async def _gm_role_of_member(api, appid, botdir, gid, oid):
+    """按 openid 查这个人在群里的身份（owner/admin/member），查不到 → ""。
+
+    为什么需要：范围受限 / 平台 @ 事件里，payload 往往不带 member_role，
+    于是群主的命令会被当成「无权限」。以前只能靠消息里自带字段，现在补一次
+    成员列表查询（分页，顺便把见到的人的身份都缓存起来）。
+    """
+    gid, oid = str(gid or "").strip(), str(oid or "").strip()
+    if not (gid and oid):
+        return ""
+    up = oid.upper()
+    with _member_roles_lock:
+        hit = _member_roles.get((gid, up), "")
+    if hit:
+        return hit
+    if (time.time() - float(_GM_ROLE_MISS.get((gid, up)) or 0.0)) < 300.0:
+        return ""
+    cursor, seen = "", set()
+    for _page in range(_GM_MEMBERS_MAX_PAGES):
+        query = {"cursor": cursor} if cursor else None
+        ok, data, _denied, info = await _gm_call(
+            api, "GET", _GM_MEMBERS_PATH, query=query, group_openid=str(gid))
+        if not ok or not isinstance(data, dict):
+            log("群管理：按 openid 查群身份失败（code=%s）→ 按无权限处理"
+                % ((info or {}).get("code") or "无"), appid, cat="系统", lv="detail")
+            _GM_ROLE_MISS[(gid, up)] = time.time()
+            return ""
+        for m in (data.get("members") or []):
+            if not isinstance(m, dict):
+                continue
+            moid = str(m.get("member_openid") or "").strip()
+            mrole = _role_of_obj(m)
+            if moid and mrole:
+                _note_member_role(gid, moid, mrole)
+        nxt = str(data.get("next_cursor") or "").strip()
+        if not nxt or nxt in seen:
+            break
+        seen.add(nxt)
+        cursor = nxt
+    with _member_roles_lock:
+        hit = _member_roles.get((gid, up), "")
+    if hit:
+        log("群管理：成员列表查到身份 %s（%s）" % (hit, _oid8(oid)), appid, cat="判定", lv="detail")
+        return hit
+    _GM_ROLE_MISS[(gid, up)] = time.time()
+    return ""
+
+
 async def group_admin_cmd(appid, botdir, message, gid, text, mid="", trusted_at=False, tag=""):
     """#撤回 / #禁言 / #解禁 → True = 这条已经处理完（调用方直接 return）。
 
@@ -12853,7 +12908,12 @@ async def group_admin_cmd(appid, botdir, message, gid, text, mid="", trusted_at=
         return True
     api = getattr(message, "_api", None)
     mid = str(mid or _unique_msg_id(message)[1] or "")
-    if not (_is_master_msg(botdir, gid, message) or _gm_is_admin(message)):
+    # 范围受限 / 平台 @ 事件里 payload 常常没有 member_role：身份拿不到就查一次成员列表，
+    # 否则群主的 #禁言 会被当成「无权限」直接拒（真机 2026-12-08 00:37 就是这么被拒的）。
+    op_role = _gm_member_role(message)
+    if not op_role:
+        op_role = await _gm_role_of_member(api, appid, botdir, gid, _member_openid_of(message))
+    if not (_is_master_msg(botdir, gid, message) or op_role in _GM_ADMIN_ROLES):
         # 未授权时回不回话，看「这一条是不是只叫了我」（2.0.1 真机：5 只 bot 全 @ 了，
         # 另外 4 只各回一句「没有群管理权限」→ 4 条噪音）。
         #   · 私聊：只有一个对象，一定回（不回就像坏了）；
@@ -13849,8 +13909,12 @@ async def _gm_exec_bot_punish(appid, botdir, message, gid, cmd, mid="", reply_te
 
     # 谁能要求处置谁：普通成员只能要求处置他自己；处置别人 / 解禁 / 踢出一律要群主·管理员
     _req_oid = str(_member_openid_of(message) or "") if message is not None else ""
+    _req_role = _gm_member_role(message) if message is not None else ""
+    if message is not None and not _req_role:
+        _req_role = await _gm_role_of_member(getattr(message, "_api", None), appid, botdir,
+                                             gid, _req_oid)
     _req_priv = bool(message is not None and (
-        _is_master_msg(botdir, gid, message) or _gm_is_admin(message)))
+        _is_master_msg(botdir, gid, message) or _req_role in _GM_ADMIN_ROLES))
     _target_is_self = bool(_req_oid) and str(oid).upper() == _req_oid.upper()
     _need_priv = action in ("kick", "unmute") or not _target_is_self
     if _need_priv and not _req_priv:
