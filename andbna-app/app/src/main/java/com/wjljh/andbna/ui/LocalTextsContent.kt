@@ -600,14 +600,8 @@ private fun MemorySessionRow(
             )
         }
         if (!selecting) {
-            IconButton(onClick = onDelete) {
-                Icon(
-                    imageVector = PanelIcons.Delete,
-                    contentDescription = "删除",
-                    tint = PanelColors.onSurfaceVariantSummary,
-                    modifier = Modifier.size(PanelTokens.ButtonIconSize),
-                )
-            }
+            // 行尾不再放删除：图标紧挨「群友 ›」，手滑就删（用户反馈）。
+            // 删除统一走多选（长按或勾选进多选 → 顶栏删除 → 二次确认 + 8 秒撤销）。
             if (isGroup) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
