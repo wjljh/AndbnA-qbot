@@ -6944,15 +6944,20 @@ class _GroupMsg:
 _at_raw_state = {"n": 0}
 
 
-def _dump_at_payload(payload):
+_at_payloads = []          # 最近几条「群@事件」原始 payload（解析前抄的），落盘用
+
+
+def _dump_at_payload(payload, botdir=""):
     """把「群@事件」的原始网关 payload 落盘（脱敏/截断/滚动 20 条）。
 
     为什么单独一条路：botpy 解析后的 Message 对象里 mentions 是空的，光看对象分不清
     是平台没给还是 botpy 丢了 —— 这里在解析之前抄一份，作为判定依据。
     """
     try:
-        base = str(_base_dir or "")
+        base = str(botdir or "").strip() or str(_base_dir or "").strip()
         if not base:
+            _at_payloads.append(_shape(payload))
+            del _at_payloads[:-5]
             return
         path = os.path.join(base, "gateway_raw_at.jsonl")
         line = json.dumps({"ts": int(time.time()), "payload": _shape(payload)},
@@ -6993,6 +6998,8 @@ def _install_group_message_parser():
         if _orig_at and not getattr(_bc.ConnectionState, "_andbna_at_wrapped", False):
             def parse_group_at_message_create(self, payload):
                 try:
+                    _at_payloads.append(_shape(payload))
+                    del _at_payloads[:-5]
                     _dump_at_payload(payload)
                 except Exception:
                     pass
@@ -12137,6 +12144,8 @@ _GM_CMD_AT_POST_RE = re.compile(r"^#\s*(禁言|解禁)\s+@(\S+)(?:\s+(\d{1,4}))?
 # 「#禁言 张三 15」：消息范围受限时平台会把 @ 目标从 payload 里剥掉，只剩正文，
 # 所以允许直接写昵称 —— 交给成员列表/昵称表去精确匹配（重名不执行）。
 _GM_CMD_NICK_RE = re.compile(r"^#\s*(禁言|解禁)\s+([^\s\d@][^\s]*)\s*(?:(\d{1,4}))?$")
+# 「wjljh #禁言 1」：昵称在命令前面（人更常这么打，和「@某人 #禁言 10」一致）
+_GM_CMD_NAME_PRE_RE = re.compile(r"^([^\s@]{1,20})\s+#\s*(禁言|解禁)\s*(\d{1,4})?$")
 _GM_RECALL_SELF = ("自己", "上一条")   # #撤回自己 / #撤回自己 上一条：唯一的「撤本 bot」入口
 
 
@@ -12169,6 +12178,12 @@ def _gm_cmd_parse(text):
     m = _GM_CMD_NICK_RE.match(s)
     if m:
         cmd, nick, arg = m.group(1), m.group(2), (m.group(3) or "")
+        if cmd == "解禁" and arg:
+            return "", "", ""
+        return cmd, arg, nick
+    m = _GM_CMD_NAME_PRE_RE.match(s)
+    if m:
+        nick, cmd, arg = m.group(1), m.group(2), (m.group(3) or "")
         if cmd == "解禁" and arg:
             return "", "", ""
         return cmd, arg, nick
@@ -14592,6 +14607,8 @@ def _make_client(appid, secret, botdir, gen=None):
             try:
                 _dump_gateway_raw(botdir, "group_at_message_create",
                                   getattr(message, "raw", None) or {})
+                for _p in list(_at_payloads)[-2:]:
+                    _dump_at_payload(_p, botdir)
             except Exception:
                 pass
             await _handle_group(appid, botdir, message, "群@")
