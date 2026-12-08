@@ -5,8 +5,10 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Upload
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -15,17 +17,24 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
 import com.wjljh.andbna.local.BackupIO
 import com.wjljh.andbna.ui.component.AppToast
-import com.wjljh.andbna.ui.component.PanelMetrics
+import com.wjljh.andbna.ui.component.PanelDangerSolidButton
+import com.wjljh.andbna.ui.component.PanelPillRow
+import com.wjljh.andbna.ui.component.PanelPrimaryButton
+import com.wjljh.andbna.ui.component.PanelSecondaryButton
 import com.wjljh.andbna.ui.component.PanelTokens
+import com.wjljh.andbna.ui.component.PrefArrowRow
+import com.wjljh.andbna.ui.component.PrefCardContent
+import com.wjljh.andbna.ui.component.PrefDivider
+import com.wjljh.andbna.ui.component.PrefNote
+import com.wjljh.andbna.ui.component.PrefSection
+import com.wjljh.andbna.ui.component.PrefTokens
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.basic.TextButton
-import top.yukonga.miuix.kmp.theme.MiuixTheme
-import top.yukonga.miuix.kmp.theme.MiuixTheme.colorScheme
 import top.yukonga.miuix.kmp.layout.DialogMotion
 import top.yukonga.miuix.kmp.window.WindowDialog
 
@@ -116,25 +125,27 @@ fun BackupPanel(show: Boolean, onDismiss: () -> Unit) {
         content = {
             Column(
                 modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(PanelTokens.RowSpacing),
+                verticalArrangement = Arrangement.spacedBy(PanelTokens.CardSpacing),
             ) {
-                Text(
-                    text = "导出一个 JSON，换机器时可再次导入。",
-                    style = MiuixTheme.textStyles.body2,
-                    color = colorScheme.onBackground,
-                )
-                Text(
-                    text = "AppSecret 和 API Key 不进备份，存成 " + BackupIO.PLACEHOLDER +
-                        "，恢复后自己重填。",
-                    style = MiuixTheme.textStyles.body2,
-                    color = PanelTokens.ErrorColor,
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(PanelMetrics.ButtonGap),
-                ) {
-                    TextButton(
-                        text = "导出配置",
+                PrefSection {
+                    PrefCardContent(gap = 6.dp) {
+                        Text(
+                            text = "导出一个 JSON，换机器时可再次导入。",
+                            fontSize = PanelTokens.SummarySize,
+                            color = PanelColors.onSurface,
+                        )
+                        Text(
+                            text = "AppSecret 和 API Key 不进备份，存成 " + BackupIO.PLACEHOLDER +
+                                "，恢复后自己重填。",
+                            fontSize = PanelTokens.SummarySize,
+                            color = PanelTokens.ErrorColor,
+                        )
+                    }
+                    PrefDivider()
+                    PrefArrowRow(
+                        title = "导出配置",
+                        icon = Icons.Rounded.Upload,
+                        enabled = !busy,
                         onClick = {
                             if (!busy) {
                                 msg = "选择保存位置…"
@@ -145,10 +156,12 @@ fun BackupPanel(show: Boolean, onDismiss: () -> Unit) {
                                 )
                             }
                         },
-                        modifier = Modifier.weight(1f),
                     )
-                    TextButton(
-                        text = "导入配置",
+                    PrefDivider()
+                    PrefArrowRow(
+                        title = "导入配置",
+                        icon = Icons.Rounded.Download,
+                        enabled = !busy,
                         onClick = {
                             if (!busy) {
                                 msg = "挑一个备份 JSON…"
@@ -156,82 +169,77 @@ fun BackupPanel(show: Boolean, onDismiss: () -> Unit) {
                                 importLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
                             }
                         },
-                        modifier = Modifier.weight(1f),
                     )
                 }
                 if (busy) {
-                    Text(
-                        text = "在弄了…",
-                        style = MiuixTheme.textStyles.body2,
-                        color = colorScheme.onBackground,
-                    )
+                    PrefNote(text = "在弄了…")
                 }
-                if (summary.isNotBlank() && plan != null) {
-                    Text(
-                        text = "文件里读到 " + summary + "，挑个导入方式：",
-                        style = MiuixTheme.textStyles.body2,
-                        color = colorScheme.onBackground,
-                    )
-                }
-                if (plan != null && !askReplace) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(PanelMetrics.ButtonGap),
-                    ) {
-                        TextButton(
-                            text = "合并导入",
-                            onClick = { if (!busy) apply(false) },
-                            modifier = Modifier.weight(1f),
-                        )
-                        TextButton(
-                            text = "替换导入",
-                            onClick = { if (!busy) askReplace = true },
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                    TextButton(
-                        text = "先不导入",
-                        onClick = {
-                            if (!busy) {
-                                plan = null
-                                summary = ""
-                                msg = ""
+                if (plan != null) {
+                    PrefSection {
+                        PrefCardContent(gap = PrefTokens.ContentGap) {
+                            if (summary.isNotBlank()) {
+                                Text(
+                                    text = "文件里读到 " + summary + "，挑个导入方式：",
+                                    fontSize = PanelTokens.SummarySize,
+                                    color = PanelColors.onSurface,
+                                )
                             }
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-                if (askReplace) {
-                    Text(
-                        text = "先清空本机 bot，再写进备份的 " +
-                            (plan?.bots?.size ?: 0) + " 个。密钥留着，确定？",
-                        style = MiuixTheme.textStyles.body2,
-                        color = PanelTokens.ErrorColor,
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(PanelMetrics.ButtonGap),
-                    ) {
-                        TextButton(
-                            text = "取消",
-                            onClick = { askReplace = false },
-                            modifier = Modifier.weight(1f),
-                        )
-                        TextButton(
-                            text = "确定替换",
-                            onClick = { if (!busy) apply(true) },
-                            modifier = Modifier.weight(1f),
-                        )
+                            if (!askReplace) {
+                                PanelPillRow {
+                                    PanelPrimaryButton(
+                                        text = "合并导入",
+                                        enabled = !busy,
+                                        onClick = { if (!busy) apply(false) },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    PanelSecondaryButton(
+                                        text = "替换导入",
+                                        enabled = !busy,
+                                        onClick = { if (!busy) askReplace = true },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                                PanelSecondaryButton(
+                                    text = "先不导入",
+                                    enabled = !busy,
+                                    onClick = {
+                                        if (!busy) {
+                                            plan = null
+                                            summary = ""
+                                            msg = ""
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                            if (askReplace) {
+                                Text(
+                                    text = "先清空本机 bot，再写进备份的 " +
+                                        (plan?.bots?.size ?: 0) + " 个。密钥留着，确定？",
+                                    fontSize = PanelTokens.SummarySize,
+                                    color = PanelTokens.ErrorColor,
+                                )
+                                PanelPillRow {
+                                    PanelSecondaryButton(
+                                        text = "取消",
+                                        onClick = { askReplace = false },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    PanelDangerSolidButton(
+                                        text = "确定替换",
+                                        enabled = !busy,
+                                        onClick = { if (!busy) apply(true) },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
                 if (msg.isNotBlank()) {
-                    Text(
-                        text = msg,
-                        style = MiuixTheme.textStyles.body2,
-                        color = colorScheme.onBackground,
-                    )
+                    PrefNote(text = msg)
                 }
-                TextButton(
+                PanelSecondaryButton(
                     text = "关闭",
                     onClick = onDismiss,
                     modifier = Modifier.fillMaxWidth(),

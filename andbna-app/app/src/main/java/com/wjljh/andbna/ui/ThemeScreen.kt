@@ -8,21 +8,14 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.BlurOn
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Opacity
@@ -41,12 +34,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.wjljh.andbna.ui.component.PanelDropdown
-import top.yukonga.miuix.kmp.basic.Icon
-import top.yukonga.miuix.kmp.basic.IconButton
-import top.yukonga.miuix.kmp.basic.Scaffold
+import com.wjljh.andbna.ui.component.PrefDropdownRow
+import com.wjljh.andbna.ui.component.PrefSection
+import com.wjljh.andbna.ui.component.PrefSwitchRow
+import com.wjljh.andbna.ui.component.SecondaryPrefScaffold
 import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.preference.SwitchPreference
 
 /**
  * 主题设置页（照 SukiSU 主题设置那张脸排）：
@@ -62,122 +54,84 @@ fun ThemeScreen(metrics: Metrics, onBack: () -> Unit, onChanged: () -> Unit = {}
     var floatBar by remember { mutableStateOf(ThemePrefs.flag(ctx, "float_bar")) }
     var blur by remember { mutableStateOf(ThemePrefs.flag(ctx, "enable_blur")) }
     var glass by remember { mutableStateOf(ThemePrefs.flag(ctx, "enable_liquid_glass")) }
-    val iconTint = PanelColors.onSurfaceVariantSummary
-
     BackHandler { onBack() }
 
-    Scaffold(
-        containerColor = PanelColors.surface,
-        topBar = { ThemeHeader(onBack) },
-    ) { pad ->
-        Column(Modifier.fillMaxSize().padding(pad).verticalScroll(rememberScrollState())) {
-            PageColumn(metrics) {
-                PhonePreview()
-
-                // 深浅三档：写进现有 theme_mode，AndbnATheme 读 ThemePrefs.observed() 即时重组
-                ThemeModeSegments(mode) { k ->
-                    mode = k
-                    ThemePrefs.put(ctx, "theme_mode", k)
-                    onChanged()
-                }
-
-                SectionCard(metrics) {
-                    PanelDropdown(
-                        insideMargin = prefInside,
-                        title = "主题色",
-                        startAction = { RowIcon(Icons.Filled.Palette, iconTint) },
-                        items = PaletteColor.entries.map { it.label },
-                        selectedIndex = PaletteColor.entries
-                            .indexOfFirst { it.hex == color }.coerceAtLeast(0),
-                        onSelectedIndexChange = { i ->
-                            color = PaletteColor.entries[i].hex
-                            ThemePrefs.put(ctx, "theme_color", color)
-                            onChanged()
-                        },
-                    )
-                    PanelDropdown(
-                        insideMargin = prefInside,
-                        title = "调色风格",
-                        startAction = { RowIcon(Icons.Filled.Tune, iconTint) },
-                        items = STYLE_LABELS.map { it.second },
-                        selectedIndex = STYLE_LABELS.indexOfFirst { it.first == style }.coerceAtLeast(0),
-                        onSelectedIndexChange = { i ->
-                            style = STYLE_LABELS[i].first
-                            ThemePrefs.put(ctx, "theme_style", style)
-                            onChanged()
-                        },
-                    )
-                }
-
-                // 开关组：三个都在 App.kt 的 CompositionLocalProvider 上真的生效
-                SectionCard(metrics, gap = 2.dp) {
-                    SwitchPreference(
-                        insideMargin = prefInside,
-                        title = "悬浮底栏",
-                        summary = if (floatBar) "已开启" else "已关闭",
-                        checked = floatBar,
-                        startAction = { RowIcon(Icons.Filled.Layers, iconTint) },
-                        onCheckedChange = {
-                            floatBar = it
-                            ThemePrefs.putFlag(ctx, "float_bar", it)
-                            onChanged()
-                        },
-                    )
-                    SwitchPreference(
-                        insideMargin = prefInside,
-                        title = "模糊",
-                        summary = if (blur) "已开启" else "已关闭",
-                        checked = blur,
-                        startAction = { RowIcon(Icons.Filled.BlurOn, iconTint) },
-                        onCheckedChange = {
-                            blur = it
-                            ThemePrefs.putFlag(ctx, "enable_blur", it)
-                            onChanged()
-                        },
-                    )
-                    SwitchPreference(
-                        insideMargin = prefInside,
-                        title = "液态玻璃",
-                        summary = if (glass) "已开启" else "已关闭",
-                        checked = glass,
-                        startAction = { RowIcon(Icons.Filled.Opacity, iconTint) },
-                        onCheckedChange = {
-                            glass = it
-                            ThemePrefs.putFlag(ctx, "enable_liquid_glass", it)
-                            onChanged()
-                        },
-                    )
-                }
-            }
-        }
-    }
-}
-
-/** 顶栏：细线返回箭头一行，大标题「主题设置」独占下一行（无副标题）。 */
-@Composable
-private fun ThemeHeader(onBack: () -> Unit) {
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .windowInsetsPadding(WindowInsets.statusBars)
-            .padding(start = 4.dp, end = 16.dp, bottom = 6.dp),
+    SecondaryPrefScaffold(
+        metrics = metrics,
+        title = "主题设置",
+        onBack = onBack,
     ) {
-        IconButton(onClick = onBack) {
-            Icon(
-                // Icons.AutoMirrored.Filled.ArrowBack：细线箭头，不是粗 chevron
-                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                contentDescription = "返回",
-                tint = PanelColors.onBackground,
-                modifier = Modifier.size(24.dp),
+        PhonePreview()
+
+        // 深浅三档：写进现有 theme_mode，AndbnATheme 读 ThemePrefs.observed() 即时重组
+        ThemeModeSegments(mode) { k ->
+            mode = k
+            ThemePrefs.put(ctx, "theme_mode", k)
+            onChanged()
+        }
+
+        PrefSection {
+            PrefDropdownRow(
+                title = "主题色",
+                icon = Icons.Filled.Palette,
+                items = PaletteColor.entries.map { it.label },
+                selectedIndex = PaletteColor.entries
+                    .indexOfFirst { it.hex == color }.coerceAtLeast(0),
+                onSelectedIndexChange = { i ->
+                    color = PaletteColor.entries[i].hex
+                    ThemePrefs.put(ctx, "theme_color", color)
+                    onChanged()
+                },
+            )
+            PrefDropdownRow(
+                title = "调色风格",
+                icon = Icons.Filled.Tune,
+                items = STYLE_LABELS.map { it.second },
+                selectedIndex = STYLE_LABELS.indexOfFirst { it.first == style }.coerceAtLeast(0),
+                onSelectedIndexChange = { i ->
+                    style = STYLE_LABELS[i].first
+                    ThemePrefs.put(ctx, "theme_style", style)
+                    onChanged()
+                },
             )
         }
-        Text(
-            text = "主题设置",
-            fontSize = 28.sp,
-            fontWeight = FontWeight(600),
-            color = PanelColors.onBackground,
-            modifier = Modifier.padding(start = 12.dp, top = 2.dp),
-        )
+
+        // 开关组：三个都在 App.kt 的 CompositionLocalProvider 上真的生效
+        PrefSection {
+            PrefSwitchRow(
+                title = "悬浮底栏",
+                summary = if (floatBar) "已开启" else "已关闭",
+                checked = floatBar,
+                icon = Icons.Filled.Layers,
+                onCheckedChange = {
+                    floatBar = it
+                    ThemePrefs.putFlag(ctx, "float_bar", it)
+                    onChanged()
+                },
+            )
+            PrefSwitchRow(
+                title = "模糊",
+                summary = if (blur) "已开启" else "已关闭",
+                checked = blur,
+                icon = Icons.Filled.BlurOn,
+                onCheckedChange = {
+                    blur = it
+                    ThemePrefs.putFlag(ctx, "enable_blur", it)
+                    onChanged()
+                },
+            )
+            PrefSwitchRow(
+                title = "液态玻璃",
+                summary = if (glass) "已开启" else "已关闭",
+                checked = glass,
+                icon = Icons.Filled.Opacity,
+                onCheckedChange = {
+                    glass = it
+                    ThemePrefs.putFlag(ctx, "enable_liquid_glass", it)
+                    onChanged()
+                },
+            )
+        }
     }
 }
 

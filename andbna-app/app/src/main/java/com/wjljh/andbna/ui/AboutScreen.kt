@@ -11,18 +11,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBars
-import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.runtime.Composable
@@ -38,7 +30,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -46,17 +37,19 @@ import com.wjljh.andbna.BuildConfig
 import com.wjljh.andbna.R
 import com.wjljh.andbna.local.BotHost
 import com.wjljh.andbna.local.Updater
-import com.wjljh.andbna.ui.component.AppToast
+import com.wjljh.andbna.ui.component.PrefArrowRow
+import com.wjljh.andbna.ui.component.PrefBasicRow
+import com.wjljh.andbna.ui.component.PrefCardContent
+import com.wjljh.andbna.ui.component.PrefDivider
+import com.wjljh.andbna.ui.component.PrefSection
+import com.wjljh.andbna.ui.component.PrefSwitchRow
+import com.wjljh.andbna.ui.component.PrefTokens
+import com.wjljh.andbna.ui.component.SecondaryPrefScaffold
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import top.yukonga.miuix.kmp.basic.Icon
-import top.yukonga.miuix.kmp.basic.IconButton
-import top.yukonga.miuix.kmp.basic.Scaffold
-import top.yukonga.miuix.kmp.basic.Switch
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.extended.Back
 import top.yukonga.miuix.kmp.icon.extended.Settings
 
 /**
@@ -103,157 +96,127 @@ fun AboutScreen(metrics: Metrics, onBack: () -> Unit) {
         }
     }
 
-    Scaffold(
-        containerColor = PanelColors.surface,
-        topBar = { AboutHeader(onBack) },
-    ) { pad ->
-        Column(Modifier.fillMaxSize().padding(pad).verticalScroll(rememberScrollState())) {
-            PageColumn(metrics) {
-                val about = info ?: AboutInfo.EMPTY
+    SecondaryPrefScaffold(
+        metrics = metrics,
+        title = "关于",
+        onBack = onBack,
+    ) {
+        val about = info ?: AboutInfo.EMPTY
 
-                // ① 图标 + 名称 + 版本 + 构建类型
-                SectionCard(metrics) {
-                    Column(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        LauncherIcon(76.dp)
-                        Text(
-                            text = "AndbnA",
-                            fontSize = 22.sp,
-                            fontWeight = FontWeight(600),
-                            color = PanelColors.onBackground,
-                        )
-                        Text(
-                            text = "版本 " + about.versionName + " · " + about.versionCode,
-                            fontSize = 14.sp,
-                            color = PanelColors.onSurfaceVariantSummary,
-                        )
-                        Text(
-                            text = "构建类型 " + about.buildType,
-                            fontSize = 13.sp,
-                            color = PanelColors.onSurfaceVariantSummary,
-                        )
-                    }
-                }
-
-                // ② 自动检查更新：图标整体卡片的**下方**，独立一行（只一个开关，不放任何说明文字）
-                SectionCard(metrics) {
-                    SuperRow(
-                        icon = MiuixIcons.Settings,
-                        title = "自动检查更新",
-                        trailing = {
-                            Switch(checked = autoCheck, onCheckedChange = {
-                                autoCheck = it
-                                Updater.setAutoEnabled(ctx, it)
-                            })
-                        },
-                    )
-                }
-
-                // ②-2 立即检查：一行小字动作，忽略 30 分钟节流。查到新版本当场弹共享的
-                // 「发现新版本」窗（宿主在 App.kt 根 Box），不用回主页再点提示卡；
-                // 已是最新 / 没查成给一条提示，不留一个没反应的结果。
-                SectionCard(metrics) {
-                    SuperRow(
-                        icon = Icons.Filled.Refresh,
-                        title = if (checking) "检查中…" else "立即检查",
-                        // 检查中不给点击（SuperRow 没有 enabled；onClick = null 就是点不动）
-                        onClick = if (checking) null else onCheck,
-                    )
-                }
-
-                // ③ 这是什么 App
-                SectionCard(metrics) {
+        // ① 图标 + 名称 + 版本 + 构建类型
+        PrefSection {
+            PrefCardContent {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    LauncherIcon(76.dp)
                     Text(
-                        text = "本机 QQ 机器人托管面板",
-                        fontSize = 17.sp,
-                        fontWeight = FontWeight.Medium,
+                        text = "AndbnA",
+                        fontSize = 22.sp,
+                        fontWeight = FontWeight(600),
                         color = PanelColors.onBackground,
                     )
                     Text(
-                        text = "Python 打包在 App 里，前台服务托管，不用另装模块。" +
-                            "能同时挂几个 bot，人格和记忆各管各的。",
+                        text = "版本 " + about.versionName + " · " + about.versionCode,
                         fontSize = 14.sp,
                         color = PanelColors.onSurfaceVariantSummary,
                     )
-                }
-
-                // ③ 技术信息
-                SectionCard(metrics, title = "技术信息", gap = 0.dp) {
-                    InfoRow("Android 版本", about.android)
-                    InfoRow("设备型号", about.device)
-                    InfoRow("构建类型", about.buildType)
-                    InfoRow("构建时间", about.buildTime)
-                    InfoRow("Python", about.python)
-                    InfoRow("Chaquopy", about.chaquopy)
-                }
-
-                // ④ 开源致谢（许可证说明在下一段）
-                SectionCard(metrics, title = "开源致谢", gap = 0.dp) {
-                    CreditRow("KernelSU-Style-UI-Kit", "胶囊底栏与液体玻璃 · GPL-3.0")
-                    CreditRow("Miuix（miuix-kmp）", "组件与主题 · Apache-2.0")
-                    CreditRow("DGP-Studio / Genshin.Skill", "内置人格文本来源 · MIT")
-                    CreditRow("linsport / dsh-whale-persona", "鲸鱼娘人格 · MIT")
-                    CreditRow("JetBrains / compose-multiplatform", "引导页结构与动效参考 · Apache-2.0")
-                }
-
-                // ⑤ 许可证说明
-                SectionCard(metrics, title = "许可证说明") {
                     Text(
-                        text = "著作权归各自作者，许可证看各自仓库。" +
-                            "本 App 只按规格复刻界面，没打包它们的源码。",
+                        text = "构建类型 " + about.buildType,
                         fontSize = 13.sp,
                         color = PanelColors.onSurfaceVariantSummary,
                     )
                 }
+            }
+        }
 
-                // ⑥ 成本口径（hero 上只写「余额差值估算」，整句挂在页面最底部，10sp 小字）
+        // ② 自动检查更新 + 立即检查
+        PrefSection {
+            PrefSwitchRow(
+                title = "自动检查更新",
+                checked = autoCheck,
+                onCheckedChange = {
+                    autoCheck = it
+                    Updater.setAutoEnabled(ctx, it)
+                },
+                icon = MiuixIcons.Settings,
+            )
+            PrefDivider()
+            PrefArrowRow(
+                title = if (checking) "检查中…" else "立即检查",
+                icon = Icons.Filled.Refresh,
+                enabled = !checking,
+                onClick = onCheck,
+            )
+        }
+
+        // ③ 这是什么 App
+        PrefSection {
+            PrefCardContent(gap = 6.dp) {
                 Text(
-                    text = COST_NOTE,
-                    fontSize = 10.sp,
-                    lineHeight = 15.sp,
-                    color = PanelColors.onSurfaceVariantSummary.copy(alpha = 0.8f),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 4.dp, vertical = 6.dp),
+                    text = "本机 QQ 机器人托管面板",
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = PanelColors.onBackground,
+                )
+                Text(
+                    text = "Python 打包在 App 里，前台服务托管，不用另装模块。" +
+                        "能同时挂几个 bot，人格和记忆各管各的。",
+                    fontSize = 14.sp,
+                    color = PanelColors.onSurfaceVariantSummary,
                 )
             }
         }
+
+        // ③ 技术信息
+        PrefSection(title = "技术信息") {
+            PrefBasicRow(title = "Android 版本", endText = about.android)
+            PrefBasicRow(title = "设备型号", endText = about.device)
+            PrefBasicRow(title = "构建类型", endText = about.buildType)
+            PrefBasicRow(title = "构建时间", endText = about.buildTime)
+            PrefBasicRow(title = "Python", endText = about.python)
+            PrefBasicRow(title = "Chaquopy", endText = about.chaquopy)
+        }
+
+        // ④ 开源致谢（许可证说明在下一段）
+        PrefSection(title = "开源致谢") {
+            PrefBasicRow(title = "KernelSU-Style-UI-Kit", summary = "胶囊底栏与液体玻璃 · GPL-3.0")
+            PrefBasicRow(title = "Miuix（miuix-kmp）", summary = "组件与主题 · Apache-2.0")
+            PrefBasicRow(title = "DGP-Studio / Genshin.Skill", summary = "内置人格文本来源 · MIT")
+            PrefBasicRow(title = "linsport / dsh-whale-persona", summary = "鲸鱼娘人格 · MIT")
+            PrefBasicRow(title = "JetBrains / compose-multiplatform", summary = "引导页结构与动效参考 · Apache-2.0")
+        }
+
+        // ⑤ 许可证说明
+        PrefSection(title = "许可证说明") {
+            PrefCardContent {
+                Text(
+                    text = "著作权归各自作者，许可证看各自仓库。" +
+                        "本 App 只按规格复刻界面，没打包它们的源码。",
+                    fontSize = 13.sp,
+                    color = PanelColors.onSurfaceVariantSummary,
+                )
+            }
+        }
+
+        // ⑥ 成本口径（hero 上只写「余额差值估算」，整句挂在页面最底部，10sp 小字）
+        Text(
+            text = COST_NOTE,
+            fontSize = 10.sp,
+            lineHeight = 15.sp,
+            color = PanelColors.onSurfaceVariantSummary.copy(alpha = 0.8f),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = PrefTokens.RowPaddingH, vertical = 6.dp),
+        )
     }
 
 }
 
 /** 成本金额的口径说明：hero 只写「约 ¥x.xx（余额差值估算）」，完整一句挂在这里。 */
 internal const val COST_NOTE = "金额按上游余额差值估算，含其它端消耗"
-
-/** 顶栏：细线返回箭头一行，大标题「关于」独占下一行（与主题设置页同一套）。 */
-@Composable
-private fun AboutHeader(onBack: () -> Unit) {
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .windowInsetsPadding(WindowInsets.statusBars)
-            .padding(start = 4.dp, end = 16.dp, bottom = 6.dp),
-    ) {
-        IconButton(onClick = onBack) {
-            Icon(
-                imageVector = MiuixIcons.Back,
-                contentDescription = "返回",
-                tint = PanelColors.onBackground,
-                modifier = Modifier.size(24.dp),
-            )
-        }
-        Text(
-            text = "关于",
-            fontSize = 28.sp,
-            fontWeight = FontWeight(600),
-            color = PanelColors.onBackground,
-            modifier = Modifier.padding(start = 12.dp, top = 2.dp),
-        )
-    }
-}
 
 /** 应用图标：直接取 mipmap/ic_launcher（自适应图标 XML 也画得出来），画不出来就退回字母块。 */
 @Composable
@@ -282,44 +245,6 @@ private fun LauncherIcon(size: Dp) {
             contentAlignment = Alignment.Center,
         ) {
             Text("A", fontSize = 34.sp, fontWeight = FontWeight(600), color = PanelColors.onPrimary)
-        }
-    }
-}
-
-/** 技术信息的一行：左侧标签，右侧取值（取值可能是「未知」，不许编）。 */
-@Composable
-private fun InfoRow(label: String, value: String) {
-    Row(
-        modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(text = label, fontSize = 15.sp, color = PanelColors.onSurface)
-        Spacer(Modifier.size(12.dp))
-        Text(
-            text = value,
-            fontSize = 14.sp,
-            color = PanelColors.onSurfaceVariantSummary,
-            textAlign = TextAlign.End,
-            modifier = Modifier.fillMaxWidth(),
-        )
-    }
-}
-
-/** 致谢的一行：项目名 + 一句它贡献了什么（含许可证）。 */
-@Composable
-private fun CreditRow(name: String, what: String) {
-    Row(
-        modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Column(Modifier.fillMaxWidth()) {
-            Text(text = name, fontSize = 15.sp, color = PanelColors.onSurface)
-            Text(
-                text = what,
-                fontSize = 13.sp,
-                color = PanelColors.onSurfaceVariantSummary,
-                modifier = Modifier.padding(top = 2.dp),
-            )
         }
     }
 }

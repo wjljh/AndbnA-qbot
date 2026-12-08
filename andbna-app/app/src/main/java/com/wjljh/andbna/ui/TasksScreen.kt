@@ -3,17 +3,12 @@ package com.wjljh.andbna.ui
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Notifications
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -28,20 +23,22 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.wjljh.andbna.local.BotHost
 import com.wjljh.andbna.ui.component.AppToast
+import com.wjljh.andbna.ui.component.PrefArrowRow
+import com.wjljh.andbna.ui.component.PrefBasicRow
+import com.wjljh.andbna.ui.component.PrefCardContent
+import com.wjljh.andbna.ui.component.PrefDivider
+import com.wjljh.andbna.ui.component.PrefSection
+import com.wjljh.andbna.ui.component.SecondaryPrefScaffold
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
-import top.yukonga.miuix.kmp.basic.IconButton
-import top.yukonga.miuix.kmp.basic.Scaffold
-import top.yukonga.miuix.kmp.basic.SmallTopAppBar
+import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.basic.TextField
 import top.yukonga.miuix.kmp.overlay.OverlayDialog
-import top.yukonga.miuix.kmp.preference.ArrowPreference
-import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 /**
  * 定时消息二级页。
@@ -94,89 +91,55 @@ fun TasksScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
 
     LaunchedEffect(tick) { reload() }
 
-    Scaffold(
-        containerColor = PanelColors.surface,
-        topBar = {
-            SmallTopAppBar(
-                title = "定时消息",
-                subtitle = appid,
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Text(
-                            "\u2039",
-                            fontSize = 30.sp,
-                            color = PanelColors.onBackground,
-                        )
-                    }
+    SecondaryPrefScaffold(
+        metrics = metrics,
+        title = "定时消息",
+        subtitle = appid,
+        onBack = onBack,
+    ) {
+        PrefSection {
+            PrefArrowRow(
+                title = "添加一条",
+                summary = "到点自动发到群或私聊",
+                icon = Icons.Rounded.Add,
+                onClick = {
+                    target = ""
+                    text = ""
+                    adding = true
                 },
             )
-        },
-    ) { pad ->
-        Column(
-            Modifier.fillMaxSize().padding(pad).verticalScroll(rememberScrollState()),
-        ) {
-            PageColumn(metrics) {
-                SectionCard(metrics, gap = 2.dp) {
-                    ArrowPreference(
-                        insideMargin = prefInside,
-                        title = "添加一条",
-                        summary = "到点自动发到群或私聊",
-                        startAction = {
-                            RowIcon(Icons.Rounded.Add, PanelColors.onSurfaceVariantSummary)
-                        },
-                        onClick = {
-                            target = ""
-                            text = ""
-                            adding = true
-                        },
+        }
+
+        PrefSection(title = "已设置") {
+            if (tasks.isEmpty()) {
+                PrefCardContent {
+                    Text(
+                        "当前无，可添加。",
+                        fontSize = 14.sp,
+                        color = PanelColors.onSurfaceVariantSummary,
                     )
                 }
-
-                SectionCard(metrics, title = "已设置") {
-                    if (tasks.isEmpty()) {
-                        Text(
-                            "当前无，可添加。",
-                            fontSize = 14.sp,
-                            color = PanelColors.onSurfaceVariantSummary,
-                        )
-                    } else {
-                        tasks.forEach { t ->
-                            val hhmm = runCatching {
-                                val due = t.optDouble("next", 0.0)
-                                if (due <= 0) "—"
-                                else java.text.SimpleDateFormat("HH:mm")
-                                    .format(java.util.Date((due * 1000).toLong()))
-                            }.getOrDefault("—")
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
-                            ) {
-                                androidx.compose.material3.Icon(
-                                    Icons.Rounded.Notifications,
-                                    contentDescription = null,
-                                    tint = PanelColors.onSurfaceVariantSummary,
-                                )
-                                Spacer(Modifier.padding(end = 10.dp))
-                                Column(Modifier.weight(1f)) {
-                                    Text(
-                                        t.optString("text").ifBlank { "（空内容）" },
-                                        fontSize = 16.sp,
-                                        color = PanelColors.onBackground,
-                                    )
-                                    Text(
-                                        "$hhmm · ${t.optString("target").take(12)}…",
-                                        fontSize = 13.sp,
-                                        color = PanelColors.onSurfaceVariantSummary,
-                                    )
-                                }
-                                TextButton(
-                                    text = "删除",
-                                    onClick = { save(tasks.filter { it !== t }, "已删除") },
-                                    colors = ButtonDefaults.textButtonColors(),
-                                )
-                            }
-                        }
-                    }
+            } else {
+                tasks.forEachIndexed { idx, t ->
+                    if (idx > 0) PrefDivider()
+                    val hhmm = runCatching {
+                        val due = t.optDouble("next", 0.0)
+                        if (due <= 0) "—"
+                        else java.text.SimpleDateFormat("HH:mm")
+                            .format(java.util.Date((due * 1000).toLong()))
+                    }.getOrDefault("—")
+                    PrefBasicRow(
+                        title = t.optString("text").ifBlank { "（空内容）" },
+                        summary = "$hhmm · ${t.optString("target").take(12)}…",
+                        icon = Icons.Rounded.Notifications,
+                        endActions = {
+                            TextButton(
+                                text = "删除",
+                                onClick = { save(tasks.filter { it !== t }, "已删除") },
+                                colors = ButtonDefaults.textButtonColors(),
+                            )
+                        },
+                    )
                 }
             }
         }

@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -16,10 +17,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.wjljh.andbna.ui.Metrics
 import com.wjljh.andbna.ui.PanelColors
 import top.yukonga.miuix.kmp.basic.BasicComponent
@@ -33,6 +36,12 @@ import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.SmallTitle
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TopAppBar
+import top.yukonga.miuix.kmp.blur.BlendColorEntry
+import top.yukonga.miuix.kmp.blur.BlurColors
+import top.yukonga.miuix.kmp.blur.layerBackdrop
+import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
+import top.yukonga.miuix.kmp.blur.textureBlur
+import top.yukonga.miuix.kmp.material.isRenderEffectSupported
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.extended.Back
 import top.yukonga.miuix.kmp.preference.ArrowPreference
@@ -91,36 +100,66 @@ fun SecondaryPrefScaffold(
     title: String,
     subtitle: String? = null,
     onBack: () -> Unit,
+    enableBlur: Boolean = false,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val scrollBehavior = MiuixScrollBehavior()
     val scrollState = rememberScrollState()
     val pageBg = PanelColors.pageBackground
+    val backdrop = if (enableBlur && isRenderEffectSupported()) {
+        rememberLayerBackdrop {
+            drawRect(pageBg)
+            drawContent()
+        }
+    } else {
+        null
+    }
+    val barColor = if (backdrop != null) Color.Transparent else pageBg
     Scaffold(
         containerColor = pageBg,
         topBar = {
-            TopAppBar(
-                color = pageBg,
-                title = title,
-                largeTitle = title,
-                subtitle = subtitle.orEmpty(),
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(
-                            imageVector = MiuixIcons.Back,
-                            contentDescription = "返回",
-                            tint = PanelColors.onBackground,
-                        )
-                    }
+            Box(
+                modifier = if (backdrop != null) {
+                    Modifier.textureBlur(
+                        backdrop = backdrop,
+                        shape = RectangleShape,
+                        blurRadius = 25f,
+                        colors = BlurColors(
+                            blendColors = listOf(
+                                BlendColorEntry(color = pageBg.copy(alpha = 0.87f)),
+                            ),
+                        ),
+                    )
+                } else {
+                    Modifier
                 },
-                scrollBehavior = scrollBehavior,
-            )
+            ) {
+                TopAppBar(
+                    color = barColor,
+                    title = title,
+                    largeTitle = title,
+                    subtitle = subtitle.orEmpty(),
+                    navigationIcon = {
+                        IconButton(onClick = onBack) {
+                            Icon(
+                                imageVector = MiuixIcons.Back,
+                                contentDescription = "返回",
+                                tint = PanelColors.onBackground,
+                            )
+                        }
+                    },
+                    scrollBehavior = scrollBehavior,
+                )
+            }
         },
     ) { pad ->
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(pad)
+                .then(
+                    if (backdrop != null) Modifier.layerBackdrop(backdrop)
+                    else Modifier.padding(pad)
+                )
                 .scrollEndHaptic()
                 .overScrollVertical()
                 .nestedScroll(scrollBehavior.nestedScrollConnection)
@@ -137,8 +176,8 @@ fun SecondaryPrefScaffold(
                     .padding(
                         start = PanelTokens.PageHorizontal,
                         end = PanelTokens.PageHorizontal,
-                        top = PanelTokens.PageTop,
-                        bottom = PrefTokens.PageBottomPadding,
+                        top = PanelTokens.PageTop + if (backdrop != null) pad.calculateTopPadding() else 0.dp,
+                        bottom = PrefTokens.PageBottomPadding + if (backdrop != null) pad.calculateBottomPadding() else 0.dp,
                     ),
                 verticalArrangement = Arrangement.spacedBy(PanelTokens.CardSpacing),
                 content = content,
@@ -232,6 +271,9 @@ fun PrefArrowRow(
     summary: String? = null,
     icon: ImageVector? = null,
     enabled: Boolean = true,
+    endActions: @Composable RowScope.() -> Unit = {},
+    holdDownState: Boolean = false,
+    bottomAction: (@Composable () -> Unit)? = null,
 ) {
     ArrowPreference(
         title = title,
@@ -242,6 +284,9 @@ fun PrefArrowRow(
         modifier = modifier,
         insideMargin = PrefTokens.RowInside,
         startAction = icon?.let { { PrefRowIcon(it) } },
+        endActions = endActions,
+        holdDownState = holdDownState,
+        bottomAction = bottomAction,
     )
 }
 
@@ -276,9 +321,22 @@ fun PrefBasicRow(
     title: String,
     modifier: Modifier = Modifier,
     summary: String? = null,
+    endText: String? = null,
     icon: ImageVector? = null,
+    endActions: (@Composable RowScope.() -> Unit)? = null,
     onClick: (() -> Unit)? = null,
 ) {
+    val resolvedEnd: @Composable RowScope.() -> Unit = endActions ?: if (endText != null) {
+        {
+            Text(
+                text = endText,
+                fontSize = 14.sp,
+                color = PanelColors.onSurfaceVariantSummary,
+            )
+        }
+    } else {
+        {}
+    }
     BasicComponent(
         title = title,
         summary = summary,
@@ -286,6 +344,7 @@ fun PrefBasicRow(
         modifier = modifier,
         insideMargin = PrefTokens.RowInside,
         startAction = icon?.let { { PrefRowIcon(it) } },
+        endActions = resolvedEnd,
         onClick = onClick,
     )
 }

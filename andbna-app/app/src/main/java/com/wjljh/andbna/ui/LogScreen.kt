@@ -4,24 +4,13 @@ import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.FilterList
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Share
-import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.FilterList
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Speed
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -33,24 +22,22 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.wjljh.andbna.local.BotHost
 import com.wjljh.andbna.local.BotStore
 import com.wjljh.andbna.local.BotStore.logLevel
 import com.wjljh.andbna.ui.component.AppToast
-import com.wjljh.andbna.ui.component.PanelDropdown
-import com.wjljh.andbna.ui.component.PanelTokens
+import com.wjljh.andbna.ui.component.PanelSecondaryButton
+import com.wjljh.andbna.ui.component.PrefArrowRow
+import com.wjljh.andbna.ui.component.PrefCardContent
+import com.wjljh.andbna.ui.component.PrefDivider
+import com.wjljh.andbna.ui.component.PrefDropdownRow
+import com.wjljh.andbna.ui.component.PrefSection
+import com.wjljh.andbna.ui.component.SecondaryPrefScaffold
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import top.yukonga.miuix.kmp.basic.HorizontalDivider
-import top.yukonga.miuix.kmp.basic.Scaffold
-import top.yukonga.miuix.kmp.basic.SmallTopAppBar
-import top.yukonga.miuix.kmp.basic.TextButton
-import top.yukonga.miuix.kmp.basic.ButtonDefaults
-import top.yukonga.miuix.kmp.basic.IconButton
-import top.yukonga.miuix.kmp.preference.ArrowPreference
+import top.yukonga.miuix.kmp.basic.Text
 
 /**
  * 日志类别（Python 侧统一成 `[时间] [bot] 类别 · 内容`）。
@@ -186,117 +173,62 @@ fun LogScreen(metrics: Metrics, onBack: () -> Unit) {
         AppToast.show("只看 " + LOG_CATEGORIES[category])
     }
 
-    Scaffold(
-        containerColor = PanelColors.surface,
-        topBar = {
-            SmallTopAppBar(
-                title = "日志",
-                subtitle = "最近 400 行 · " + LOG_LEVEL_LABELS[levelIndex] + " · " + LOG_CATEGORIES[category],
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Text(
-                            "\u2039",
-                            fontSize = 30.sp,
-                            color = PanelColors.onBackground,
-                        )
-                    }
-                },
+    SecondaryPrefScaffold(
+        metrics = metrics,
+        title = "日志",
+        subtitle = "最近 400 行 · " + LOG_LEVEL_LABELS[levelIndex] + " · " + LOG_CATEGORIES[category],
+        onBack = onBack,
+    ) {
+        // 筛选 + 动作并成一张卡：组与组之间一条细线。
+        PrefSection {
+            PrefDropdownRow(
+                title = "详细程度",
+                summary = "双轨同时记录；简洁看白话，详细看完整技术信息",
+                icon = Icons.Rounded.Speed,
+                items = LOG_LEVEL_LABELS,
+                selectedIndex = levelIndex,
+                onSelectedIndexChange = { pickLevel(it) },
             )
-        },
-    ) { pad ->
-        Column(
-            Modifier.fillMaxSize().padding(pad).verticalScroll(rememberScrollState()),
-        ) {
-            PageColumn(metrics) {
-                LogBodyMiuix(
-                    metrics = metrics,
-                    levelIndex = levelIndex,
-                    categoryIndex = category,
-                    shown = shown,
-                    onPickLevel = { pickLevel(it) },
-                    onPickCategory = { pickCategory(it) },
-                    onSave = { saveLog() },
-                    onShare = { shareLog() },
-                    onRefresh = { refresh() },
-                )
+            PrefDropdownRow(
+                title = "类别筛选",
+                summary = "只留一类，认不出的算「系统」",
+                icon = Icons.Rounded.FilterList,
+                items = LOG_CATEGORIES,
+                selectedIndex = category,
+                onSelectedIndexChange = { pickCategory(it) },
+            )
+            PrefDivider()
+            PrefArrowRow(
+                title = "保存日志",
+                summary = "存到指定位置",
+                icon = Icons.Rounded.CheckCircle,
+                onClick = { saveLog() },
+            )
+            PrefArrowRow(
+                title = "分享日志",
+                summary = "转发给别的 App",
+                icon = Icons.Rounded.Share,
+                onClick = { shareLog() },
+            )
+            PrefArrowRow(
+                title = "刷新",
+                summary = "重新读最新日志",
+                icon = Icons.Rounded.Refresh,
+                onClick = { refresh() },
+            )
+        }
 
-                // 底部整宽按钮，和 SukiSU 弹窗里的「取消」一个形态
-                TextButton(
-                    text = "返回",
-                    onClick = onBack,
-                    colors = ButtonDefaults.textButtonColors(),
-                    modifier = Modifier.fillMaxWidth(),
-                )
+        PrefSection(title = "内容") {
+            PrefCardContent {
+                LogText(shown)
             }
         }
-    }
-}
 
-/** miuix 那一套 body：preference 行，两个下拉都是 PanelDropdown。 */
-@Composable
-private fun LogBodyMiuix(
-    metrics: Metrics,
-    levelIndex: Int,
-    categoryIndex: Int,
-    shown: String,
-    onPickLevel: (Int) -> Unit,
-    onPickCategory: (Int) -> Unit,
-    onSave: () -> Unit,
-    onShare: () -> Unit,
-    onRefresh: () -> Unit,
-) {
-    val iconTint = PanelColors.onSurfaceVariantSummary
-
-    // 筛选 + 动作原来是两张卡（每张只装几行 preference），并成一张：组与组之间一条细线。
-    SectionCard(metrics, gap = 2.dp) {
-        PanelDropdown(
-            insideMargin = prefInside,
-            title = "详细程度",
-            summary = "双轨同时记录；简洁看白话，详细看完整技术信息",
-            startAction = { RowIcon(Icons.Rounded.Speed, iconTint) },
-            items = LOG_LEVEL_LABELS,
-            selectedIndex = levelIndex,
-            onSelectedIndexChange = onPickLevel,
+        PanelSecondaryButton(
+            text = "返回",
+            onClick = onBack,
+            modifier = Modifier.fillMaxWidth(),
         )
-        PanelDropdown(
-            insideMargin = prefInside,
-            title = "类别筛选",
-            summary = "只留一类，认不出的算「系统」",
-            startAction = { RowIcon(Icons.Rounded.FilterList, iconTint) },
-            items = LOG_CATEGORIES,
-            selectedIndex = categoryIndex,
-            onSelectedIndexChange = onPickCategory,
-        )
-        HorizontalDivider(
-            modifier = Modifier.padding(vertical = 2.dp),
-            thickness = PanelTokens.Divider,
-            color = PanelColors.dividerLine,
-        )
-        ArrowPreference(
-            insideMargin = prefInside,
-            title = "保存日志",
-            summary = "存到指定位置",
-            startAction = { RowIcon(Icons.Rounded.CheckCircle, iconTint) },
-            onClick = onSave,
-        )
-        ArrowPreference(
-            insideMargin = prefInside,
-            title = "分享日志",
-            summary = "转发给别的 App",
-            startAction = { RowIcon(Icons.Rounded.Share, iconTint) },
-            onClick = onShare,
-        )
-        ArrowPreference(
-            insideMargin = prefInside,
-            title = "刷新",
-            summary = "重新读最新日志",
-            startAction = { RowIcon(Icons.Rounded.Refresh, iconTint) },
-            onClick = onRefresh,
-        )
-    }
-
-    SectionCard(metrics, title = "内容") {
-        LogText(shown)
     }
 }
 
