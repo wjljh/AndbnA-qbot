@@ -596,13 +596,6 @@ private fun MainTabs(
                     backdrop = bd,
                     progressiveBlur = true,
                     scrollBehavior = appBarScroll,
-                    actions = {
-                        IconButton(onClick = {
-                            scope.launch { pagerState.animateScrollToPage(3) }
-                        }) {
-                            Icon(MiuixIcons.More, contentDescription = "更多")
-                        }
-                    },
                 )
             } else {
                 TopAppBar(
@@ -614,13 +607,6 @@ private fun MainTabs(
                     // 用户要求：去掉标题下的小字说明（root 托管 · N 个 bot 这类），状态页自己有 hero 展示
                     subtitle = "",
                     scrollBehavior = appBarScroll,
-                    actions = {
-                        IconButton(onClick = {
-                            scope.launch { pagerState.animateScrollToPage(3) }
-                        }) {
-                            Icon(MiuixIcons.More, contentDescription = "更多")
-                        }
-                    },
                 )
             }
         },

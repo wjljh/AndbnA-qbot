@@ -212,20 +212,6 @@ fun LocalTextsContent(
     val allSessions = sessions.values.flatten()
     val enabledBots = bots.count { it.enabled }
     val totalEntries = allSessions.sumOf { it.optInt("count") }
-    // 称呼表：记忆行里出现过的 who，按出现次数排
-    val addressBook = remember(allSessions) {
-        allSessions
-            .flatMap { c ->
-                val who = c.optJSONArray("who") ?: JSONArray()
-                (0 until who.length()).map { who.optString(it) }
-            }
-            .filter { it.isNotBlank() }
-            .groupingBy { it }
-            .eachCount()
-            .entries
-            .sortedByDescending { it.value }
-    }
-
     // 系统返回键：多选态只退出多选、留在记忆页；非多选态不拦，走默认回退
     BackHandler(enabled = selecting) { exitSelect() }
 
@@ -360,38 +346,6 @@ fun LocalTextsContent(
             }
         }
 
-        item(key = "names") {
-        PanelGroupCard {
-            Text(
-                text = "称呼表",
-                fontSize = PanelTokens.EntityTitleSize,
-                fontWeight = FontWeight(550),
-                color = PanelColors.onSurface,
-            )
-            HorizontalDivider(
-                modifier = Modifier.padding(top = PanelTokens.ContentGap),
-                thickness = PanelTokens.Divider,
-                color = PanelColors.dividerLine,
-            )
-            if (addressBook.isEmpty()) {
-                Text(
-                    text = "记忆里还没有称呼，先聊几句",
-                    fontSize = PanelTokens.EntitySubtitleSize,
-                    color = PanelColors.onSurfaceVariantSummary,
-                    modifier = Modifier.padding(vertical = PanelTokens.ContentGap),
-                )
-            } else {
-                addressBook.take(8).forEachIndexed { i, (name, count) ->
-                    PanelEntityRow(
-                        icon = Icons.Filled.Person,
-                        title = name,
-                        subtitle = "记忆里出现 $count 条",
-                        divider = i != minOf(addressBook.size, 8) - 1,
-                    )
-                }
-            }
-            }
-        }
     }
 
     // 二次确认：多选删除一定先弹这个；文案写明段数与「8 秒内可撤销」（= 提示条寿命）
