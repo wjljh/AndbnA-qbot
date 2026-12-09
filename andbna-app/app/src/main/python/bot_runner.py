@@ -14811,6 +14811,10 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
     _bot_punish_pending.set(None)    # bot 自主处置指令（每轮独立，默认开关关时恒为 None）
     if images and not incoming:
         incoming = "（发了张图）"
+    if not str(incoming or "").strip():
+        # 只发了一个 @、正文是空的时候：不塞一句，模型会当成「对方没说话 / 没叫我」，
+        # 真机出现过「她以为我没 @ 她」。这里如实告诉模型发生了什么。
+        incoming = "（只 @ 了你，没有正文）" if str(key or "")[:1] == "g" else "（空消息）"
     conf = _llm_conf(_base_dir) if _base_dir else None
     self_sticker_fact = ""
     if images:
