@@ -4,7 +4,7 @@
 
 把整套 QQ 官方机器人跑在手机里的 Android App：Python 运行时（Chaquopy）打包进 APK，由本机前台服务托管，不依赖模块、不上报任何数据。
 
-> 当前版本 **2.6.1**（versionCode 2601）。完整更新记录见 [Releases](https://github.com/wjljh/AndbnA-qbot/releases)。
+> 当前版本 **2.7.0**（versionCode 2700）。完整更新记录见 [Releases](https://github.com/wjljh/AndbnA-qbot/releases)。
 
 ## 功能
 
