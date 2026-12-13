@@ -69,6 +69,7 @@ def reset():
     br._state["log"][:] = []
     br._autochat["on"] = False
     br._autochat_override.clear()
+    br._judge_willing_rand = lambda: 0.0
     API = FakeApi()
 
 

@@ -360,8 +360,10 @@ def main():
           "contents=%s" % contents10)
     check("10c 同一 msg_id 自动递增 msg_seq (1, 2, 3)",
           seqs10 == [1, 2, 3], "seqs=%s" % seqs10)
-    check("10d 段间间隔共 2 次，每次严格落在 [1.0, 2.0] 秒（打桩时钟未真等）",
-          len(CLOCK.sleeps) == 2 and all(1.0 <= g <= 2.0 for g in CLOCK.sleeps),
+    check("10d 段间间隔共 2 次，落在 [1.2, 3.0] 秒且逐条递增（打桩时钟未真等）",
+          len(CLOCK.sleeps) == 2
+          and all(1.2 <= g <= 3.0 for g in CLOCK.sleeps)
+          and CLOCK.sleeps[1] > CLOCK.sleeps[0],
           "sleeps=%s" % [round(g, 3) for g in CLOCK.sleeps])
 
     # ── 11. 超过 3 段钳制为最多 3 条；模型不拆则单条零间隔 ───────────
@@ -387,8 +389,9 @@ def main():
     )
     asyncio.run(br._handle_group(APPID, BOT, FakeMsg("t12_1", "哈喽", oid="guest_999", mentions=at_me()), "群@"))
     c12 = [s.get("content") for s in API.sent]
-    check("12a 每段独立清洗：思考剥掉、主人替换、超 120 字截断、纯指令段丢弃",
-          len(c12) == 2 and c12[0] == "小伙伴你好呀" and len(c12[1]) <= 120 and "思考" not in c12[0],
+    check("12a 每段独立清洗：思考剥掉、主人替换、超 60 字再切一刀且每段 ≤60、纯指令段丢弃",
+          2 <= len(c12) <= 3 and c12[0] == "小伙伴你好呀"
+          and all(len(x) <= 60 for x in c12) and "思考" not in c12[0],
           "sent=%s lens=%s" % (c12, [len(x) for x in c12]))
 
     shutil.rmtree(TMP, ignore_errors=True)

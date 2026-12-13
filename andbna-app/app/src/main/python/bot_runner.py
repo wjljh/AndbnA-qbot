@@ -1512,7 +1512,20 @@ def _parse_judge(raw):
     return None
 
 
-async def _should_reply(conf, text, level=""):
+_JUDGE_WILLING_PROB = {
+    "conservative": 0.60,
+    "normal": 0.85,
+    "eager": 0.95,
+}
+_HASH_CMD_RE = re.compile(r"^\s*(?:<@!?[^>]+>\s*)*#")
+_judge_willing_rand = random.random  # 可选测试钩子
+
+
+def _is_hash_cmd(text):
+    return bool(_HASH_CMD_RE.match(str(text or "")))
+
+
+async def _should_reply(conf, text, level="", appid=""):
     """这条没 @ 的消息要不要接一句。
 
     conf 传主模型配置即可：判定槽位（judge_model，留空 = 主模型）在这里现取，
@@ -1522,10 +1535,10 @@ async def _should_reply(conf, text, level=""):
     if _judge["mode"] != "llm":
         import random as _random
         hit = _random.random() <= _judge["prob"]
-        log("判定（随机 %.2f）：%s" % (_judge["prob"], "接" if hit else "不接"), cat="判定")
+        log("判定（随机 %.2f）：%s" % (_judge["prob"], "接" if hit else "不接"), appid, cat="判定")
         return hit
     if not conf:
-        log("判定跳过：模型配置没填（llm.json 缺 key / 地址）", cat="判定")
+        log("判定跳过：模型配置没填（llm.json 缺 key / 地址）", appid, cat="判定")
         return False
     lv = level if level in _JUDGE_LEVELS else _judge_level(conf)
     jconf = _conf_for("judge") or conf
@@ -1538,14 +1551,23 @@ async def _should_reply(conf, text, level=""):
         hit = _parse_judge(raw)
         if hit is None:
             log("判定（模型 %s｜%s 档）：解析不出 1/0，原文前 80 字：%s → 按「接」处理"
-                % (jconf["model"], lv, brief), cat="判定")
+                % (jconf["model"], lv, brief), appid, cat="判定")
             return True
-        log("判定（模型 %s｜%s 档）：%s → %s" % (jconf["model"], lv, brief, "接" if hit else "不接"), cat="判定")
+        log("判定（模型 %s｜%s 档）：%s → %s" % (jconf["model"], lv, brief, "接" if hit else "不接"), appid, cat="判定")
+        if hit and not _is_hash_cmd(text):
+            # 非点名自动接话即便判 1 也保留「这次不搭话」的真人随机性；指令类不抽样
+            prob = _JUDGE_WILLING_PROB.get(lv, _JUDGE_WILLING_PROB["normal"])
+            roll = float(_judge_willing_rand())
+            if roll > prob:
+                log("判定：意愿抽签未中，这次不接", appid, cat="判定",
+                    detail="判定：意愿抽签未中（%s 档｜阈值 %.2f｜掷出 %.3f）→ 按「不接」处理"
+                    % (lv, prob, roll))
+                return False
         return hit
     except Exception as e:
         # 判定挂了不该等于沉默：eager / normal 按「接」，只有 conservative 按「不接」
         hit = lv != "conservative"
-        log("判定失败（%s 档按「%s」处理）：%r" % (lv, "接" if hit else "不接", e), cat="错误")
+        log("判定失败（%s 档按「%s」处理）：%r" % (lv, "接" if hit else "不接", e), appid, cat="错误")
         return hit
 
 
@@ -1850,10 +1872,21 @@ def _merge_turn_items(items):
 # 关闭时不注入提示、也不做任何分段解析，行为与单条完全一致。
 
 _MULTI_REPLY_MAX = 3
-_MULTI_GAP_MIN = 1.0
+_MULTI_GAP_MIN = 1.2
 _MULTI_GAP_MAX = 2.0
+_MULTI_GAP_CAP = 3.0
+_MULTI_GAP_STEP = 1.25
+_MULTI_SEG_LIMIT = 60
+_FALLBACK_SPLIT_MIN_CHARS = 40
 _MULTI_SPLIT_MARK = "<split>"
 _MULTI_SPLIT_RE = re.compile(r"\s*<\s*split\s*/?\s*>\s*", re.I)
+_SENT_END_CHARS = set("。！？…!?")
+_CLAUSE_BREAK_CHARS = set("；;，,")
+_PAIR_OPEN_TO_CLOSE = {
+    "(": ")", "（": "）", "[": "]", "【": "】", "{": "}",
+    "「": "」", "『": "』", "《": "》", "“": "”", "‘": "’",
+}
+_PAIR_CLOSERS = set(_PAIR_OPEN_TO_CLOSE.values())
 _MULTI_REPLY_HINT = (
     "需要像真人一样连发几句时，可以用 <split> 把回复拆成 2~3 条短消息（最多 3 条）；"
     "一句话能说完就不要拆。不要解释 <split>。"
@@ -1884,9 +1917,11 @@ def _reply_parts_take():
     return list(parts) if parts else None
 
 
-def _multi_gap():
-    """多条连发段间间隔（1~2 秒随机）。"""
-    return float(_multi_rand(_MULTI_GAP_MIN, _MULTI_GAP_MAX))
+def _multi_gap(n=2, base=None):
+    """多条连发段间间隔：基准 1.2~2.0 秒，第 n 条（n>=2）乘以 1.25**(n-2)，上限 3.0 秒。"""
+    b = float(_multi_rand(_MULTI_GAP_MIN, _MULTI_GAP_MAX)) if base is None else float(base)
+    step = max(0, int(n) - 2)
+    return min(_MULTI_GAP_CAP, b * (_MULTI_GAP_STEP ** step))
 
 
 async def _multi_wait(sec):
@@ -1899,20 +1934,248 @@ async def _multi_wait(sec):
         await asyncio.sleep(sec)
 
 
-def _split_reply_segments(text, limit=120):
-    """把含 <split> 的模型回复拆成最多 _MULTI_REPLY_MAX 段，并逐段走 sanitize_reply / _clean_reply。
+def _strip_trailing_period(text):
+    """去掉分段结尾的句号（。/. 及连续多个），保留 ？！…~；去完为空则保留原文。"""
+    s = str(text or "").strip()
+    if not s:
+        return ""
+    trimmed = s.rstrip("。.").rstrip()
+    return trimmed if trimmed else s
+
+
+def _find_punct_breaks(text, punct_chars, allow_multi_dot=False):
+    """扫描不在括号/引号/代码块内的标点断点（返回每个标点串后的下标）。"""
+    s = str(text or "")
+    n = len(s)
+    breaks = []
+    stack = []
+    in_fence = False
+    in_code = False
+    in_dquote = False
+    in_squote = False
+    i = 0
+    while i < n:
+        ch = s[i]
+        if in_fence:
+            if s.startswith("```", i):
+                in_fence = False
+                i += 3
+                continue
+            i += 1
+            continue
+        if in_code:
+            if ch == "`":
+                in_code = False
+            i += 1
+            continue
+        if s.startswith("```", i) and "```" in s[i + 3:]:
+            in_fence = True
+            i += 3
+            continue
+        if ch == "`" and "`" in s[i + 1:]:
+            in_code = True
+            i += 1
+            continue
+        if in_dquote:
+            if ch == '"':
+                in_dquote = False
+            i += 1
+            continue
+        if in_squote:
+            if ch == "'":
+                in_squote = False
+            i += 1
+            continue
+        if ch == '"' and '"' in s[i + 1:]:
+            in_dquote = True
+            i += 1
+            continue
+        if ch == "'":
+            # 英文缩写里的撇号（don't）不是引号边界
+            is_apos = (i > 0 and i + 1 < n and s[i - 1].isascii() and s[i - 1].isalpha()
+                       and s[i + 1].isascii() and s[i + 1].isalpha())
+            if not is_apos and "'" in s[i + 1:]:
+                in_squote = True
+                i += 1
+                continue
+        if ch in _PAIR_OPEN_TO_CLOSE:
+            closer = _PAIR_OPEN_TO_CLOSE[ch]
+            if closer in s[i + 1:]:
+                stack.append(closer)
+            i += 1
+            continue
+        if ch in _PAIR_CLOSERS:
+            if stack and stack[-1] == ch:
+                stack.pop()
+            elif ch in stack:
+                # 容忍轻度错配括号，避免单处笔误锁死整段切分
+                while stack and stack[-1] != ch:
+                    stack.pop()
+                if stack:
+                    stack.pop()
+            i += 1
+            continue
+        if not stack:
+            is_hit = (ch in punct_chars) or (allow_multi_dot and ch == "." and i + 1 < n and s[i + 1] == ".")
+            if is_hit:
+                j = i + 1
+                while j < n and (s[j] in punct_chars or (allow_multi_dot and s[j] == ".")):
+                    j += 1
+                breaks.append(j)
+                i = j
+                continue
+        i += 1
+    return breaks
+
+
+def _join_sent_group(group):
+    out = ""
+    for piece in group:
+        p = str(piece or "").strip()
+        if not p:
+            continue
+        if not out:
+            out = p
+        elif out[-1].isascii() and out[-1].isalnum() and p[0].isascii() and p[0].isalnum():
+            out = out + " " + p
+        else:
+            out = out + p
+    return out
+
+
+def _can_fallback_split(text):
+    """未写 <split> 时是否满足结构兜底拆条：正文 ≥ 40 字且含 ≥ 2 个句末标点。"""
+    s = str(text or "").strip()
+    if len(s) < _FALLBACK_SPLIT_MIN_CHARS:
+        return False
+    breaks = _find_punct_breaks(s, _SENT_END_CHARS, allow_multi_dot=True)
+    return len(breaks) >= 2
+
+
+def _fallback_split_sentences(text, max_parts=_MULTI_REPLY_MAX, limit=_MULTI_SEG_LIMIT):
+    """按句末标点把长回复拆成 2~max_parts 条，尽量均衡且不拆破括号/引号/代码块。"""
+    s = str(text or "").strip()
+    breaks = _find_punct_breaks(s, _SENT_END_CHARS, allow_multi_dot=True)
+    if len(s) < _FALLBACK_SPLIT_MIN_CHARS or len(breaks) < 2:
+        return [s] if s else []
+    sents = []
+    prev = 0
+    for b in breaks:
+        piece = s[prev:b].strip()
+        if piece:
+            sents.append(piece)
+        prev = b
+    tail = s[prev:].strip()
+    if tail:
+        sents.append(tail)
+    if len(sents) <= 1:
+        return [s]
+    if len(sents) <= max_parts:
+        return sents
+    # 超过 max_parts 句时按长度均衡合并为 max_parts 段，避免尾段被单条字数上限截断
+    avg = sum(len(x) for x in sents) / float(max_parts)
+    best_score = None
+    best_groups = None
+    m = len(sents)
+    for i in range(1, m - 1):
+        for j in range(i + 1, m):
+            groups = (
+                _join_sent_group(sents[:i]),
+                _join_sent_group(sents[i:j]),
+                _join_sent_group(sents[j:]),
+            )
+            lens = [len(g) for g in groups]
+            score = (
+                sum(1 for ln in lens if ln > limit),
+                max(max(0, ln - limit) for ln in lens),
+                max(lens),
+                sum((ln - avg) ** 2 for ln in lens),
+            )
+            if best_score is None or score < best_score:
+                best_score = score
+                best_groups = list(groups)
+    return best_groups if best_groups else sents[:max_parts]
+
+
+def _split_over_limit_once(seg, limit=_MULTI_SEG_LIMIT):
+    """单条超过 limit 字时按标点再切一刀（先句末标点，再分句标点）；切不开返回 None。"""
+    s = str(seg or "").strip()
+    if len(s) <= limit:
+        return None
+    half = len(s) / 2.0
+    for puncts, multi_dot, strip_clause in (
+        (_SENT_END_CHARS, True, False),
+        (_CLAUSE_BREAK_CHARS, False, True),
+    ):
+        breaks = _find_punct_breaks(s, puncts, allow_multi_dot=multi_dot)
+        cands = []
+        for b in breaks:
+            left = s[:b].strip()
+            if strip_clause:
+                left = left.rstrip("；;，,、 　")
+            right = s[b:].strip()
+            if left and right:
+                cands.append((0 if len(left) <= limit else 1, abs(len(left) - half), left, right))
+        if cands:
+            cands.sort(key=lambda x: (x[0], x[1]))
+            return cands[0][2], cands[0][3]
+    return None
+
+
+def _split_reply_segments(text, limit=_MULTI_SEG_LIMIT):
+    """把模型回复拆成最多 _MULTI_REPLY_MAX 段，并逐段走 sanitize_reply / _clean_reply。
 
     只在 multi_reply_enabled=True 时调用；关闭时绝不调用本函数，无任何解析副作用。
     """
-    raw_parts = [p.strip() for p in _MULTI_SPLIT_RE.split(str(text or "")) if p and p.strip()]
-    if len(raw_parts) > _MULTI_REPLY_MAX:
-        raw_parts = raw_parts[:_MULTI_REPLY_MAX - 1] + [" ".join(raw_parts[_MULTI_REPLY_MAX - 1:])]
+    src = str(text or "")
+    has_mark = bool(_MULTI_SPLIT_RE.search(src))
+    did_split = False
+    if has_mark:
+        did_split = True
+        raw_parts = [p.strip() for p in _MULTI_SPLIT_RE.split(src) if p and p.strip()]
+        if len(raw_parts) > _MULTI_REPLY_MAX:
+            raw_parts = raw_parts[:_MULTI_REPLY_MAX - 1] + [" ".join(raw_parts[_MULTI_REPLY_MAX - 1:])]
+        sanitized = []
+        for seg in raw_parts:
+            s = sanitize_reply(seg)
+            if s:
+                sanitized.append(s)
+    else:
+        s = sanitize_reply(src)
+        if not s:
+            return []
+        if _can_fallback_split(s):
+            sanitized = _fallback_split_sentences(s, max_parts=_MULTI_REPLY_MAX, limit=limit)
+            did_split = len(sanitized) >= 2
+        else:
+            sanitized = [s]
+    if not sanitized:
+        return []
+    # 单条超 limit 且还有条数额度时按标点再切一刀（先做格式压平再判断实际字数）
+    if did_split:
+        expanded = []
+        for idx, seg in enumerate(sanitized):
+            rem = len(sanitized) - idx - 1
+            flat = _clean_reply(seg, limit=10**9)
+            if not flat:
+                continue
+            if len(flat) > limit and len(expanded) + 1 + rem < _MULTI_REPLY_MAX:
+                cut = _split_over_limit_once(seg, limit=limit)
+                if cut is None:
+                    cut = _split_over_limit_once(flat, limit=limit)
+                if cut is not None:
+                    expanded.append(cut[0])
+                    expanded.append(cut[1])
+                    continue
+            expanded.append(seg)
+        sanitized = expanded[:_MULTI_REPLY_MAX]
     out = []
-    for seg in raw_parts:
-        s = sanitize_reply(seg)
+    for seg in sanitized:
+        s = _clean_reply(seg, limit=limit)
         if not s:
             continue
-        s = _clean_reply(s, limit=limit)
+        if did_split:
+            s = _strip_trailing_period(s)
         if s:
             out.append(s)
     return out
@@ -2713,6 +2976,9 @@ _CHAT_RULES = (
         '2. 篇幅与格式：每次回复 1~3 句、不要过长、不超过 120 字；不用 Markdown、不用代码块、不用反引号、不用列表、不列编号清单、不做小标题。',
         '3. 不谈论也不输出文件路径、目录名、变量名、JSON、配置项、程序实现、日志、API；被问到就按角色搪塞一句（例如：这个我不懂，你问别人吧）。',
         '4. 不复述用户原话，不说自己是一个 AI，不要出现「我能帮你做什么」「请选择」这类引导语。',
+        '5. 默认一句话，4~18 字；回答正经问题最多 2~3 句、80 字以内。',
+        '6. 禁止：下定义、辩论、排比与对仗、连续比喻、解释自己的设定、括号里的动作戏、复述对方的话。',
+        '7. 允许：只回两个字、反问、附和、跑题、直接不接。',
         _NO_ECHO,
     ])
 )
@@ -4665,7 +4931,7 @@ def _clean_reply(text, limit=120):
 # 独立标记只认这几种位置：正文开头 / 句末标点之后 / 行首（后面可带括号）
 # 「那首歌的 end 挺好听的」这种嵌在句子中间的英文单词不算标记。
 _END_MARK_RE = re.compile(r"(?i)(?:^|(?<=[。！？!?；;、\n]))\s*[\[\(【]?\s*end(?:_topic)?\s*[\]\)】]?")
-_SENT_RE = re.compile(r"[^。！？!?；;\n]+[。！？!?；;]?|\n+")
+_SENT_RE = re.compile(r"[^。！？!?；;\n]+[。！？!?；;]*|\n+")
 _BRACKET_RE = re.compile(r"[（(【\[]([^）)】\]]*)[）)】\]]")
 # 句首出现这些 → 这句是指令/计划，不是台词
 _META_PREFIX = ("不要过长", "不要超过", "不要多于", "我回应", "系统提示", "（系统", "(系统",
@@ -10200,12 +10466,15 @@ async def _group_send(appid, botdir, message, gid, who, model_in, images=None,
         mid = _unique_msg_id(message)[1]
         sent_plains = []
         ok = True
+        gap_base = None
         for idx, seg in enumerate(segments):
             seg_plain, seg_at = _resolve_at_tags(seg, _mentions_of(message))
             if not seg_plain:
                 continue
             if sent_plains:
-                gap = _multi_gap()
+                if gap_base is None:
+                    gap_base = float(_multi_rand(_MULTI_GAP_MIN, _MULTI_GAP_MAX))
+                gap = _multi_gap(len(sent_plains) + 1, base=gap_base)
                 log("多条连发：第 %d/%d 条等待 %.2f 秒" % (idx + 1, len(segments), gap),
                     appid, cat="回复", lv="detail")
                 await _multi_wait(gap)
@@ -14481,7 +14750,7 @@ async def _handle_group(appid, botdir, message, tag):
                         detail="总模型失败，退回自判：既没被叫、群里自动接话也关着（判定来源：%s）"
                         "→ 本轮放弃（%s）" % (auto_src, brief))
                     return
-                elif not await _should_reply(conf_j, text, level):
+                elif not await _should_reply(conf_j, text, level, appid=appid):
                     log("不接：自判不接这句", appid, cat="判定",
                         detail="总模型失败，退回自判：自判不接这句（%s）" % brief)
                     return
@@ -14555,7 +14824,7 @@ async def _handle_group(appid, botdir, message, tag):
                         return
                     log("自动接话已开（判定来源：%s）" % auto_src, appid, cat="判定",
                         detail="自动接话开（判定来源：%s）｜%s" % (auto_src, brief))
-                    if not await _should_reply(conf_j, text, level):
+                    if not await _should_reply(conf_j, text, level, appid=appid):
                         log("跳过：回复判定不接这句", appid, cat="判定",
                             detail="跳过：回复判定不接这句（%s）" % brief)
                         return
@@ -14786,9 +15055,15 @@ def _make_client(appid, secret, botdir, gen=None):
                         await _sticker_lost_say(appid, message._api, botdir, pkey, "",
                                                 str(message.id), lost)
                     return         # 出站清洗判空：这条不发（_reply 里已记「丢弃」日志）
+                gap_base = None
                 for idx, seg in enumerate(segs):
                     if idx > 0:
-                        await _multi_wait(_multi_gap())
+                        if gap_base is None:
+                            gap_base = float(_multi_rand(_MULTI_GAP_MIN, _MULTI_GAP_MAX))
+                        gap = _multi_gap(idx + 1, base=gap_base)
+                        log("多条连发：第 %d/%d 条等待 %.2f 秒" % (idx + 1, len(segs), gap),
+                            appid, cat="回复", lv="detail")
+                        await _multi_wait(gap)
                     await message._api.post_c2c_message(
                         openid=message.author.user_openid, msg_type=0,
                         msg_id=message.id, msg_seq=_next_msg_seq(appid, str(message.id)),
@@ -15013,7 +15288,7 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
                 if pick is None and sk_why == "id":
                     _sticker_lost.set(True)     # 欠用户一句「图上不去了」
         raw_len = len(text)
-        # ① 出站清洗（多条连发开启且含 <split> 时按段拆分并逐段清洗；关闭时绝不做分段解析）
+        # ① 出站清洗（多条连发开启时支持 <split> 与结构兜底拆条；关闭时绝不做分段解析）
         if multi_on and _MULTI_SPLIT_RE.search(text or ""):
             parts = _split_reply_segments(text)
             if not parts:
@@ -15071,20 +15346,46 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
                     return ""
                 log("出站清洗：内容为空，丢弃", appid, cat="回复")
                 return ""
-            text = _clean_reply(text)
-            log("回复清洗：原 %d 字 → 现 %d 字" % (raw_len, len(text)), appid, cat="回复", lv="detail")
-            # ② 称呼兜底：对方不是主人时，「主人」不许发出去（master_word_guard 默认开）
-            if _master_guard_on(_base_dir):
-                fixed, n_fix, others = _master_word_fix(
-                    botdir, key, text, _member_openid_ctx.get())
-                if n_fix:
-                    if others:
-                        log("称呼兜底：替换 %d 处「主人」→「%s」（对方非主人）"
-                            % (n_fix, others), appid, cat="回复")
-                    else:
-                        log("称呼兜底：删除 %d 处「主人」→「你」（对方非主人，未配置称呼）"
-                            % n_fix, appid, cat="回复")
-                    text = fixed
+            if multi_on and _can_fallback_split(text):
+                parts = _split_reply_segments(text)
+                if _master_guard_on(_base_dir):
+                    fixed_parts = []
+                    for seg in parts:
+                        fixed, n_fix, others = _master_word_fix(
+                            botdir, key, seg, _member_openid_ctx.get())
+                        if n_fix:
+                            if others:
+                                log("称呼兜底：替换 %d 处「主人」→「%s」（对方非主人）"
+                                    % (n_fix, others), appid, cat="回复")
+                            else:
+                                log("称呼兜底：删除 %d 处「主人」→「你」（对方非主人，未配置称呼）"
+                                    % n_fix, appid, cat="回复")
+                            seg = fixed
+                        fixed_parts.append(seg)
+                    parts = fixed_parts
+                if len(parts) >= 2:
+                    _reply_parts_ctx.set(parts)
+                    text = "\n".join(parts)
+                    log("多条连发：结构兜底拆为 %d 条（原 %d 字 → 现 %d 字）"
+                        % (len(parts), raw_len, len(text)), appid, cat="回复", lv="detail")
+                elif parts:
+                    text = parts[0]
+                    log("回复清洗：原 %d 字 → 现 %d 字" % (raw_len, len(text)), appid, cat="回复", lv="detail")
+            else:
+                text = _clean_reply(text)
+                log("回复清洗：原 %d 字 → 现 %d 字" % (raw_len, len(text)), appid, cat="回复", lv="detail")
+                # ② 称呼兜底：对方不是主人时，「主人」不许发出去（master_word_guard 默认开）
+                if _master_guard_on(_base_dir):
+                    fixed, n_fix, others = _master_word_fix(
+                        botdir, key, text, _member_openid_ctx.get())
+                    if n_fix:
+                        if others:
+                            log("称呼兜底：替换 %d 处「主人」→「%s」（对方非主人）"
+                                % (n_fix, others), appid, cat="回复")
+                        else:
+                            log("称呼兜底：删除 %d 处「主人」→「你」（对方非主人，未配置称呼）"
+                                % n_fix, appid, cat="回复")
+                        text = fixed
         if pick:
             _sticker_pending.set(pick)      # 交给发送方：文字先发，图后发
         _remember_many(botdir, key, ([user_entry] if user_entry else []) + [("assistant", text, "")])
