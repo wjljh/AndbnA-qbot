@@ -69,22 +69,61 @@ object BotStore {
 
     private fun file(ctx: Context): File = File(ctx.filesDir, "localbots.json")
 
+    /** 上一份写好过的清单（坏文件时用它顶上）。 */
+    private fun bakFile(ctx: Context): File = File(ctx.filesDir, "localbots.json.bak")
+
+    /** 解析一份清单；文件不存在 / 空 / 解析失败 / 全是 NUL → null（视为不可用）。 */
+    private fun readRoster(f: File): Pair<List<LocalBot>, Boolean>? {
+        if (!f.isFile) return null
+        val txt = try {
+            f.readText()
+        } catch (_: Exception) {
+            return null
+        }
+        if (txt.isBlank()) return null
+        return try {
+            val arr = JSONArray(txt)
+            val out = ArrayList<LocalBot>()
+            var plain = false
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val raw = o.optString("secret")
+                if (raw.isNotEmpty() && !SecureStore.isEncrypted(raw)) plain = true
+                out.add(LocalBot.from(o))
+            }
+            out to plain
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** 自动备份目录里最新的那份清单（backup-auto-YYYYMMDD-HHMMSS 名字可直接按字典序比）。 */
+    private fun newestBackupRoster(ctx: Context): File? {
+        val dirs = ctx.filesDir.listFiles { f -> f.isDirectory && f.name.startsWith("backup-auto-") }
+            ?: return null
+        return dirs.sortedByDescending { it.name }
+            .map { File(it, "localbots.json") }
+            .firstOrNull { it.isFile }
+    }
+
     fun load(ctx: Context): List<LocalBot> {
         val f = file(ctx)
-        val out = ArrayList<LocalBot>()
-        var hadPlaintext = false
-        if (f.exists()) {
-            try {
-                val arr = JSONArray(f.readText())
-                for (i in 0 until arr.length()) {
-                    val o = arr.optJSONObject(i) ?: continue
-                    val raw = o.optString("secret")
-                    if (raw.isNotEmpty() && !SecureStore.isEncrypted(raw)) hadPlaintext = true
-                    out.add(LocalBot.from(o))
-                }
-            } catch (_: Exception) {
+        var recovered = false
+        val primary = readRoster(f)
+        var pair = primary
+        if (pair == null) {
+            // 清单坏了（典型：断电后整份变 NUL）：先 .bak，再退到最新的自动备份，
+            // 别再让用户开机就看到「一个 bot 都没有」。
+            pair = readRoster(bakFile(ctx))
+            if (pair == null) {
+                val nb = newestBackupRoster(ctx)
+                if (nb != null) pair = readRoster(nb)
             }
+            recovered = pair != null
         }
+        val out = ArrayList<LocalBot>(pair?.first.orEmpty())
+        var hadPlaintext = pair?.second ?: false
+        if (recovered) save(ctx, out)
         // 从旧版单条 prefs 迁移一次
         if (out.isEmpty()) {
             val sp = ctx.getSharedPreferences("andbna_local", Context.MODE_PRIVATE)
@@ -111,10 +150,9 @@ object BotStore {
     fun save(ctx: Context, bots: List<LocalBot>) {
         val arr = JSONArray()
         bots.forEach { arr.put(it.toJson()) }
-        try {
-            file(ctx).writeText(arr.toString(2))
-        } catch (_: Exception) {
-        }
+        val text = arr.toString(2)
+        // 走 AtomicFile（内部会 fsync 再 rename），另存一份 .bak 兜底
+        if (AtomicFile.write(file(ctx), text)) AtomicFile.write(bakFile(ctx), text)
     }
 
     fun upsert(ctx: Context, bot: LocalBot) {
