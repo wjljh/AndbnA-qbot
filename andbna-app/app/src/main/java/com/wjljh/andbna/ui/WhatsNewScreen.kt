@@ -28,6 +28,15 @@ import top.yukonga.miuix.kmp.window.WindowDialog
  * 高度上限是屏高的 55%（与旧 WebView 版同一视口），超出部分**滚动**看，不做截断。
  */
 private val WHATS_NEW: Map<String, String> = mapOf(
+    "2.6.1" to """
+> 这一版只修一个问题：意外重启后本地配置可能丢失。
+
+## 修复
+
+### 本地配置
+- 修复断电或进程被系统终止后，bot 列表、密钥等本地配置可能变成空白或丢失的问题；
+- 现在每次写入都会确认落盘，并保留上一版配置用于自动恢复。
+""",
     "2.6.0" to """
 > 这一版让群管理真正能动手：bot 可以按场景自己禁言、踢出或解禁，也能按昵称找到人；记忆页新增「群友」入口，可以给某个人单独设称呼；二级界面统一了样式。
 
@@ -439,7 +448,7 @@ Bot 编辑页「群配置」下面多了一张 `群管理` 卡片，点进去是
 )
 
 /** 兜底正文：版本号没登记时用最新一条。 */
-private const val LATEST_VERSION = "2.6.0"
+private const val LATEST_VERSION = "2.6.1"
 
 @Composable
 fun WhatsNewScreen(onDismiss: () -> Unit) {
