@@ -843,7 +843,22 @@ def _save_json(path, obj, compact=False, cache_obj=False):
                 json.dump(obj, f, ensure_ascii=False, separators=(",", ":"))
             else:
                 json.dump(obj, f, ensure_ascii=False, indent=1)
+            # 必须落盘再改名：只写页缓存就 os.replace，断电后文件名对、内容全是 NUL
+            # （2026-12 真机连续丢 secret / 丢 key 就是这个原因）
+            try:
+                f.flush()
+                os.fsync(f.fileno())
+            except Exception:
+                pass
         os.replace(tmp, path)
+        try:
+            _dfd = os.open(os.path.dirname(path) or ".", os.O_RDONLY)
+            try:
+                os.fsync(_dfd)
+            finally:
+                os.close(_dfd)
+        except Exception:
+            pass
         if cache_obj:
             _json_cache_put(path, _file_stamp(path), obj)
         else:

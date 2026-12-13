@@ -65,7 +65,7 @@ object GroupNames {
             o.put(key, entryJson(Entry(name.trim(), members.coerceAtLeast(0), System.currentTimeMillis())))
             val f = file(ctx, appid)
             f.parentFile?.mkdirs()
-            f.writeText(o.toString(1), Charsets.UTF_8)
+            AtomicFile.write(f, o.toString(1))
         } catch (_: Exception) {
         }
     }

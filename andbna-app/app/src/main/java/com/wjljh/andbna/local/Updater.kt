@@ -446,7 +446,7 @@ object Updater {
             put("assetSize", r.size)
             put("checkedAt", System.currentTimeMillis())
         }
-        runCatching { cacheFile(ctx).writeText(json.toString()) }
+        runCatching { AtomicFile.write(cacheFile(ctx), json.toString()) }
             .onSuccess { Log.i(TAG, "更新：缓存已写入 " + r.versionName) }
             .onFailure { Log.w(TAG, "更新：缓存写入失败（" + (it.message ?: "IO 异常") + "）") }
     }

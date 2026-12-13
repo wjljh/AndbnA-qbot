@@ -369,9 +369,9 @@ object BackupIO {
             plan.personas.forEach { p ->
                 val name = safeName(p.optString("name"))
                 if (name.isBlank()) return@forEach
-                File(dir, name + ".txt").writeText(p.optString("content", "").trimEnd() + "\n", Charsets.UTF_8)
+                AtomicFile.write(File(dir, name + ".txt"), p.optString("content", "").trimEnd() + "\n")
                 val orig = p.optString("original", "").trim()
-                if (orig.isNotBlank()) File(dir, name + ".orig").writeText(orig, Charsets.UTF_8)
+                if (orig.isNotBlank()) AtomicFile.write(File(dir, name + ".orig"), orig)
                 written++
             }
             log("人格文件已写入：files/personas/ 下 " + written + " 个")
@@ -402,7 +402,7 @@ object BackupIO {
             for (fileName in BOT_FILES) {
                 val v = p.opt(BOT_KEYS.getValue(fileName)) ?: continue
                 if (v == JSONObject.NULL) continue
-                File(dir, fileName).writeText(asText(v), Charsets.UTF_8)
+                AtomicFile.write(File(dir, fileName), asText(v))
             }
             // persona.txt / persona_name.txt 跟着人格名重写（重启后立刻读到新正文）
             val persona = p.optString("persona", "")
@@ -471,7 +471,7 @@ object BackupIO {
         }
         val tasks = g.opt("tasks")
         if (tasks != null && tasks != JSONObject.NULL) {
-            File(BotHost.dataDir(ctx), "tasks.json").writeText(asText(tasks), Charsets.UTF_8)
+            AtomicFile.write(File(BotHost.dataDir(ctx), "tasks.json"), asText(tasks))
         }
     }
 

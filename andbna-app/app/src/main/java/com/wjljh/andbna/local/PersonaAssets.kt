@@ -132,8 +132,8 @@ object PersonaAssets {
         val text = readText(ctx, name) ?: return false
         return try {
             dir.mkdirs()
-            File(dir, "persona.txt").writeText(text + "\n")
-            File(dir, "persona_name.txt").writeText(name + "\n")
+            AtomicFile.write(File(dir, "persona.txt"), text + "\n")
+            AtomicFile.write(File(dir, "persona_name.txt"), name + "\n")
             writePersonaMeta(dir, isBuiltinName(ctx, name), name)
             true
         } catch (e: Exception) {
@@ -155,7 +155,7 @@ object PersonaAssets {
         val o = JSONObject()
             .put("builtin", builtin)
             .put("name", name.removePrefix(CUSTOM_PREFIX).trim())
-        File(dir, META).writeText(o.toString(1), Charsets.UTF_8)
+        AtomicFile.write(File(dir, META), o.toString(1))
         true
     } catch (e: Exception) {
         Log.w(TAG, "写 " + META + " 失败：" + (e.message ?: e.javaClass.simpleName))
@@ -221,9 +221,9 @@ object PersonaAssets {
             // 撞名内置预设就加个后缀：否则这个自定义档会被「内置预设不可删」挡死，永远删不掉
             var stem = safeName(display.substringBeforeLast('.', display))
             if (list(ctx).contains(stem)) stem = safeName(stem + "-自定义")
-            File(dir, stem + ".txt").writeText(text.trimEnd() + "\n", Charsets.UTF_8)
+            AtomicFile.write(File(dir, stem + ".txt"), text.trimEnd() + "\n")
             // 落盘的档名是安全文件名（可能改过），原文件名另存一份侧车，管理页显示用
-            File(dir, stem + ORIG_SUFFIX).writeText(display.trim(), Charsets.UTF_8)
+            AtomicFile.write(File(dir, stem + ORIG_SUFFIX), display.trim())
             ImportResult(ok = true, name = stem, message = display.trim())
         } catch (e: Exception) {
             ImportResult(message = "写入失败：" + (e.message ?: e.javaClass.simpleName))
