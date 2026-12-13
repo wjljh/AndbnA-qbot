@@ -354,9 +354,10 @@ def main():
 
     # ── 6) _CHAT_RULES 加强硬约束 ────────────────────────────────
     rules = br._CHAT_RULES
-    check("6a _CHAT_RULES 含新增三条硬约束且保留原有规则与 _NO_ECHO 结尾",
+    check("6a _CHAT_RULES 含新增硬约束（含「动作改用话说」）且保留原有规则与 _NO_ECHO 结尾",
           "默认一句话，4~18 字；回答正经问题最多 2~3 句、80 字以内。" in rules
-          and "禁止：下定义、辩论、排比与对仗、连续比喻、解释自己的设定、括号里的动作戏、复述对方的话。" in rules
+          and "禁止：下定义、辩论、排比与对仗、连续比喻、解释自己的设定、复述对方的话。" in rules
+          and "不要写括号里的动作或表情" in rules and "就用话说出来" in rules
           and "允许：只回两个字、反问、附和、跑题、直接不接。" in rules
           and "不用 Markdown" in rules and "文件路径" in rules
           and rules.rstrip().endswith(br._NO_ECHO),
