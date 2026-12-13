@@ -508,6 +508,19 @@ object BotStore {
             sp(this).edit().putString("video_watch", if (v) "1" else "0").apply()
         }
 
+    /**
+     * 允许 bot 发动作与表情（默认**关**）：设置页「回复节奏」卡里那一行全局开关。
+     *
+     * 与 [videoWatch] 同一套写法（缺键 → false，别让 getString 的默认值盖掉用户显式关闭）。
+     * prefs 存一份给界面读，llm.json 里再写一份 action_enabled（Python 侧每条消息现读文件，不用重启）。
+     * 生效优先级：单 bot 覆盖（<botdir>/action.json）> 这里 > 默认关闭。
+     */
+    var Context.actionEnabled: Boolean
+        get() = sp(this).getString("action_enabled", "0").orEmpty().trim() == "1"
+        set(v) {
+            sp(this).edit().putString("action_enabled", if (v) "1" else "0").apply()
+        }
+
     /** 每 bot 观看视频覆盖文件名（与 Python 侧同名）：{"enabled": true|false|null}，null = 跟随全局。 */
     const val VIDEO_WATCH_CONF = "video_watch.json"
 
@@ -531,6 +544,34 @@ object BotStore {
     fun setVideoWatchOverride(ctx: Context, appid: String, value: Boolean?) {
         val o = JSONObject().put("enabled", if (value == null) JSONObject.NULL else value)
         AtomicFile.write(videoWatchFile(ctx, appid), o.toString(2))
+    }
+
+    /** 每 bot 动作/表情覆盖文件名（与 Python 侧同名）：{"enabled": true|false}，没有这个键 = 跟随全局。 */
+    const val ACTION_CONF = "action.json"
+
+    /** 本 bot 的覆盖文件路径（<botdir>/action.json）。 */
+    fun actionFile(ctx: Context, appid: String): File =
+        File(WordsStore.botDir(ctx, appid), ACTION_CONF)
+
+    /** 读覆盖：文件不在 / 读不出来 / enabled 缺失或脏值，都当跟随全局（返回 null）。 */
+    fun actionOverride(ctx: Context, appid: String): Boolean? {
+        val f = actionFile(ctx, appid)
+        if (!f.isFile) return null
+        val o = try {
+            JSONObject(f.readText())
+        } catch (_: Exception) {
+            return null
+        }
+        return o.opt("enabled") as? Boolean
+    }
+
+    /**
+     * 写覆盖：null = 跟随全局 → 写 {}（契约里「字段缺失 = 跟随全局」）。
+     * 不写 {"enabled": null}：按「先看键在不在」读的实现会把它当成显式的关。
+     */
+    fun setActionOverride(ctx: Context, appid: String, value: Boolean?) {
+        val o = if (value == null) JSONObject() else JSONObject().put("enabled", value)
+        AtomicFile.write(actionFile(ctx, appid), o.toString(2))
     }
 
     /**
@@ -748,6 +789,8 @@ object BotStore {
             .put("sticker_cooldown_min", ctx.stickerCooldownMin)
             // 允许 bot 观看视频（默认 false）：开了才去搜 B 站字幕＆标签和抖音标签
             .put("video_watch", ctx.videoWatch)
+            // 允许 bot 发动作与表情（默认 false）：开了才能在回复里用（动作）和 emoji
+            .put("action_enabled", ctx.actionEnabled)
             // 全局每日上限：群配置「跟随全局」时 Python 侧读这一档（0 = 无上限）
             .put("daily_limit", ctx.dailyLimit)
             // 日志档位偏好（simple / detail）：Python 侧双轨同时落盘，供兼容与内存视图使用

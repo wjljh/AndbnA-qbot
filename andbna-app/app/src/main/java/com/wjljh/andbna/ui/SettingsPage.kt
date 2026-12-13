@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Face
 import androidx.compose.material.icons.filled.Forum
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Key
@@ -40,6 +41,7 @@ import com.wjljh.andbna.data.OnboardStore
 import com.wjljh.andbna.local.BotHost
 import com.wjljh.andbna.local.BotRestarts
 import com.wjljh.andbna.local.BotStore
+import com.wjljh.andbna.local.BotStore.actionEnabled
 import com.wjljh.andbna.local.BotStore.botGateEnabled
 import com.wjljh.andbna.local.BotStore.botMaxTurns
 import com.wjljh.andbna.local.BotStore.botSilenceMinutes
@@ -536,6 +538,9 @@ private class SettingsVm(val ctx: Context, val scope: CoroutineScope) {
     /** 允许多条连发（默认开）：一次回复可拆成最多 3 条发送，间隔 1~2 秒 */
     var multiReply by mutableStateOf(ctx.multiReplyEnabled)
 
+    /** 允许 bot 发动作与表情（默认关）：回复里能不能用（动作）和 emoji */
+    var actionEnabled by mutableStateOf(ctx.actionEnabled)
+
     val turnValues = listOf(3, 6, 10, 20)
     val turnLabels = listOf("3", "6", "10", "20")
     val silenceValues = listOf(5, 10, 30, 60)
@@ -605,6 +610,18 @@ private class SettingsVm(val ctx: Context, val scope: CoroutineScope) {
         persistBotChat(
             { ctx.multiReplyEnabled = on },
             if (on) "已开启多条连发" else "已关闭多条连发",
+        )
+    }
+
+    /**
+     * 切「允许 bot 发动作与表情」：prefs + llm.json 各一份，Python 侧每条消息重读文件 —— 不用重启 bot。
+     * 这只是全局那一档；单个 bot 还能用编辑页的「跟随全局 / 开 / 关」覆盖。
+     */
+    fun switchAction(on: Boolean) {
+        actionEnabled = on
+        persistBotChat(
+            { ctx.actionEnabled = on },
+            if (on) "允许 bot 发动作与表情：已开启" else "允许 bot 发动作与表情：已关闭，只用文字",
         )
     }
 
@@ -762,6 +779,15 @@ private fun MiuixSettingsBody(
                     icon = Icons.Filled.Forum,
                     checked = vm.multiReply,
                     onCheckedChange = { vm.switchMultiReply(it) },
+                )
+                // 动作 / 表情（全局那一档，llm.json 的 action_enabled，默认关）：
+                // 单个 bot 还能在编辑页三态覆盖（<botdir>/action.json）
+                PrefSwitchRow(
+                    title = ACTION_CARD_TITLE,
+                    summary = ACTION_CARD_SUMMARY,
+                    icon = Icons.Filled.Face,
+                    checked = vm.actionEnabled,
+                    onCheckedChange = { vm.switchAction(it) },
                 )
                 PrefDropdownRow(
                     title = "回复判定",
@@ -989,6 +1015,10 @@ private const val STICKER_CARD_TITLE = "回复节奏 - 表情 / 图片库管理"
 /** 「允许 bot 观看视频」那一行：开关名 + 副标题（两套结构同一份文案）。 */
 private const val VIDEO_CARD_TITLE = "允许 bot 观看视频"
 private const val VIDEO_CARD_SUMMARY = "是否允许 bot 搜索 B 站字幕＆标签和抖音标签"
+
+/** 「允许 bot 发动作与表情」那一行：全局档（llm.json 的 action_enabled），编辑页同名行是三态覆盖。 */
+private const val ACTION_CARD_TITLE = "允许 bot 发动作与表情"
+private const val ACTION_CARD_SUMMARY = "开启后可以在回复里用（动作）和 emoji；关闭则只用文字表达"
 
 /** B 站登录那行右侧的状态字（cookie 内容绝不显示；昵称没有就只写已登录）。 */
 private fun biliStateText(logged: Boolean, name: String?): String = when {

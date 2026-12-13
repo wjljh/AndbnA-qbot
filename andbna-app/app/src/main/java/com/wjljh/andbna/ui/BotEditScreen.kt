@@ -30,6 +30,7 @@ import com.wjljh.andbna.local.BotHost
 import com.wjljh.andbna.local.GroupAdmin
 import com.wjljh.andbna.local.BotRestarts
 import com.wjljh.andbna.local.BotStore
+import com.wjljh.andbna.local.BotStore.actionEnabled
 import com.wjljh.andbna.local.BotStore.groupAutochatOverride
 import com.wjljh.andbna.local.BotStore.setGroupAutochatOverride
 import com.wjljh.andbna.local.BotStore.llmApi
@@ -171,6 +172,11 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
     /** 全局观看视频（"跟随全局 · 现在 开/关" 里那一个字用） */
     var globalVideoWatch by remember { mutableStateOf(false) }
 
+    // 动作 / 表情的按 bot 覆盖（<botdir>/action.json）：null=跟随全局 / true=开 / false=关
+    var actionOverride by remember(appid) { mutableStateOf<Boolean?>(null) }
+    /** 全局动作 / 表情（"跟随全局（当前：开/关）" 里那两个字用） */
+    var globalAction by remember { mutableStateOf(false) }
+
     // 回复判定三档覆盖（localbots.json 的 judge_level_override）：""=跟随全局 / conservative / normal / eager
     var judgeOverride by remember(appid) { mutableStateOf("") }
     /** 全局判定档（"跟随全局（正常）" 括号里那两个字用） */
@@ -261,6 +267,9 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
         // 观看视频：本 bot 的覆盖（null = 跟随全局）+ 全局那一档
         videoWatchOverride = withContext(Dispatchers.IO) { BotStore.videoWatchOverride(ctx, appid) }
         globalVideoWatch = withContext(Dispatchers.IO) { ctx.videoWatch }
+        // 动作 / 表情：本 bot 的覆盖（null = 跟随全局）+ 全局那一档
+        actionOverride = withContext(Dispatchers.IO) { BotStore.actionOverride(ctx, appid) }
+        globalAction = withContext(Dispatchers.IO) { ctx.actionEnabled }
         globalJudge = withContext(Dispatchers.IO) { ctx.llmJudgeLevel }
         globalDelayMin = withContext(Dispatchers.IO) { ctx.replyDelayMinMs }
         globalDelayMax = withContext(Dispatchers.IO) { ctx.replyDelayMaxMs }
@@ -570,6 +579,29 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                             BotStore.setVideoWatchOverride(ctx, appid, v)
                             AppToast.show(
                                 "观看视频：" + when (v) {
+                                    null -> "跟随全局"
+                                    true -> "开"
+                                    false -> "关"
+                                }
+                            )
+                        },
+                    )
+                }
+
+                // ⑥‴ 动作 / 表情：按 bot 的三态覆盖（跟随全局 / 开 / 关），写 <botdir>/action.json。
+                //      改完立刻写文件，不用点保存 —— Python 侧每条消息现读这个文件。
+                PrefSection(title = "动作 / 表情") {
+                    PrefDropdownRow(
+                        title = ACTION_ROW_TITLE,
+                        summary = "开启后可以在回复里用（动作）和 emoji；关闭则只用文字表达",
+                        items = actionLabels(globalAction),
+                        selectedIndex = actionIndex(actionOverride),
+                        onSelectedIndexChange = { i ->
+                            val v = actionValue(i)
+                            actionOverride = v
+                            BotStore.setActionOverride(ctx, appid, v)
+                            AppToast.show(
+                                ACTION_ROW_TITLE + "：" + when (v) {
                                     null -> "跟随全局"
                                     true -> "开"
                                     false -> "关"
@@ -1282,6 +1314,30 @@ private val AUTOCHAT_LABELS = listOf("跟随全局", "开", "关")
  */
 private fun videoWatchLabels(globalOn: Boolean): List<String> =
     listOf("跟随全局 · 现在 " + if (globalOn) "开" else "关", "开", "关")
+
+/** 「动作 / 表情」三态行标题（设置页那一行同名，两边看到的是同一个开关的全局档与覆盖档）。 */
+private const val ACTION_ROW_TITLE = "允许 bot 发动作与表情"
+
+/**
+ * 「动作 / 表情」三态的下拉文案：第 0 项把全局实际档写进去（与观看视频那行同一个写法）。
+ * 落盘是 <botdir>/action.json 的 enabled，没有这个键 / 没有文件 = 跟随全局。
+ */
+private fun actionLabels(globalOn: Boolean): List<String> =
+    listOf("跟随全局（当前：" + (if (globalOn) "开" else "关") + "）", "开", "关")
+
+/** 落盘值 → 下拉下标（null 跟随 / true 开 / false 关）。 */
+private fun actionIndex(value: Boolean?): Int = when (value) {
+    true -> 1
+    false -> 2
+    null -> 0
+}
+
+/** 下拉下标 → 落盘值（0 = 跟随全局，action.json 里不写 enabled）。 */
+private fun actionValue(index: Int): Boolean? = when (index) {
+    1 -> true
+    2 -> false
+    else -> null
+}
 
 /** 落盘值 → 下拉下标（null 跟随 / true 开 / false 关）。 */
 private fun videoWatchIndex(value: Boolean?): Int = when (value) {
