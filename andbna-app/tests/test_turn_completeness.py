@@ -335,7 +335,8 @@ def main():
     reset(multi_reply_enabled=False)
     STATE["reply_fn"] = lambda msgs: "第一句<split>第二句"
     asyncio.run(br._handle_group(APPID, BOT, FakeMsg("t9_1", "聊聊呗", oid="user_M1", mentions=at_me()), "群@"))
-    sys9 = REPLY_MSGS[-1][0]["content"] if REPLY_MSGS else ""
+    sys9 = ("\n\n".join(m["content"] for m in REPLY_MSGS[-1] if m.get("role") == "system")
+            if REPLY_MSGS else "")
     check("9a 开关关闭 → 只发 1 条且保留原文不解析 <split>",
           len(API.sent) == 1 and API.sent[0]["content"] == "第一句<split>第二句",
           "sent=%s" % [s.get("content") for s in API.sent])
@@ -352,7 +353,8 @@ def main():
           br._multi_reply_on(BASE))
     STATE["reply_fn"] = lambda msgs: "先说第一句<split>再补第二句<split>最后第三句"
     asyncio.run(br._handle_group(APPID, BOT, FakeMsg("t10_1", "说说看", oid="user_M2", mentions=at_me()), "群@"))
-    sys10 = REPLY_MSGS[-1][0]["content"] if REPLY_MSGS else ""
+    sys10 = ("\n\n".join(m["content"] for m in REPLY_MSGS[-1] if m.get("role") == "system")
+             if REPLY_MSGS else "")
     contents10 = [s.get("content") for s in API.sent]
     seqs10 = [s.get("msg_seq") for s in API.sent]
     check("10b 开启时注入分段提示并拆成 3 条逐条发送",

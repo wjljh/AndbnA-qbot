@@ -2923,7 +2923,8 @@ def case_bot_punish():
                   if m == "POST" and p.endswith("restrict_chat_setting")]
         exp1 = expire_ts(mutes1[0][1] if mutes1 else None)
         mins1 = ((exp1 - time.time()) // 60) if exp1 is not None else -1
-        sys1 = captured[0][0]["content"] if captured else ""
+        sys1 = ("\n\n".join(m["content"] for m in captured[0] if m.get("role") == "system")
+                if captured else "")
         sent1 = sent_texts()
         check("BP1 禁言常开（踢人默认关）：注入禁言说明但不含踢出、标记剥离、禁言 15 分钟落地",
               conf0.get("bot_kick_enabled") is False
@@ -2970,7 +2971,8 @@ def case_bot_punish():
         out3 = asyncio.run(br._group_send(BOT_A, d, msg3, GID_A, "", "发外挂链接"))
         kicks3 = [(p, b) for (m, p, _a, b) in API.http.calls
                   if m == "POST" and p.endswith("batch_remove_members")]
-        sys3 = captured[0][0]["content"] if captured else ""
+        sys3 = ("\n\n".join(m["content"] for m in captured[0] if m.get("role") == "system")
+                if captured else "")
         sent3 = sent_texts()
         check("BP3 踢人开关开：能力说明含踢出、标记剥离、真调 batch_remove_members 并记日志",
               "踢出：" in sys3 and "<punish" not in out3

@@ -154,7 +154,8 @@ def test_inject():
     rules = br._words_rules(bot, "gGROUP99")
     check("aliases 空 → 非主人照样注入硬规则（禁止「主人」+ 用「你」）",
           "禁止用「主人」称呼对方" in rules and "「你」" in rules and "注入称呼" in logs(), rules)
-    sysmsg = br._build_messages(bot, "g1", "小明", "在吗", first=True)[0]["content"]
+    sysmsg = "\n\n".join(m["content"] for m in br._build_messages(bot, "g1", "小明", "在吗", first=True)
+                         if m.get("role") == "system")
     check("aliases 空 → prompt 里没有 master 那句", "称呼主人为" not in sysmsg)
     check("首句不再注入问候", "可以用这句开场" not in sysmsg and "问候" not in sysmsg)
 
@@ -167,7 +168,8 @@ def test_inject():
     check("日志出现注入的称呼规则（含配置值）", "注入称呼" in logs() and "阿爸" in logs(), logs())
     check("日志写出对象判定（主人 + openid 前 8 位）",
           "称呼：对象=主人（openid 前 8 位 OWNER123）" in logs(), logs())
-    sysmsg = br._build_messages(bot, "pOWNER1234", "", "在吗")[0]["content"]
+    sysmsg = "\n\n".join(m["content"] for m in br._build_messages(bot, "pOWNER1234", "", "在吗")
+                         if m.get("role") == "system")
     check("主人私聊的 prompt 带 master 称呼（人格之后、祈使句）",
           "请用「阿爸」称呼对方" in sysmsg and "小可爱" not in sysmsg, sysmsg[-80:])
     check("prompt 里不再有口癖注入", "口头习惯" not in sysmsg)
@@ -179,7 +181,8 @@ def test_inject():
           and "阿爸" not in rules2, rules2)
     # 群里的判定改成按 openid（1.1.x：「不认主」修复），日志带上判据；这里没传 member_oid
     check("日志写明对象=其他人", "称呼：对象=其他人（群=GROUP99｜作者前 8 位 未知）" in logs(), logs())
-    sysmsg2 = br._build_messages(bot, "gGROUP99", "小明", "在吗")[0]["content"]
+    sysmsg2 = "\n\n".join(m["content"] for m in br._build_messages(bot, "gGROUP99", "小明", "在吗")
+                          if m.get("role") == "system")
     check("群聊的 prompt 只有 others，没有 master",
           "小可爱" in sysmsg2 and "阿爸" not in sysmsg2 and "称呼主人为" not in sysmsg2,
           sysmsg2[-80:])
@@ -370,7 +373,8 @@ def test_time():
     print("[5] 时间")
     base = tempfile.mkdtemp(prefix="andbna-words-")
     bot = mkbot(base, "botTime")
-    sysmsg = br._build_messages(bot, "g1", "", "在吗")[0]["content"]
+    sysmsg = "\n\n".join(m["content"] for m in br._build_messages(bot, "g1", "", "在吗")
+                         if m.get("role") == "system")
     check("prompt 里带一行当前时间", ("现在是 %s。" % br._now_text()) in sysmsg, sysmsg[-120:])
     check("时间格式 YYYY-MM-DD 星期X HH:MM",
           re.match(r"^\d{4}-\d{2}-\d{2} 星期[一二三四五六日] \d{2}:\d{2}$", br._now_text()) is not None, br._now_text())

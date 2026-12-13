@@ -192,11 +192,15 @@ def main():
           br._can_fallback_split(fenced) is False,
           br._find_punct_breaks(fenced, br._SENT_END_CHARS, allow_multi_dot=True))
 
-    # 1e: 不满足条件（<40 字 或 <2 个句末标点）保持一条原样
+    # 1e: 不设 40 字门槛：短句出现 ≥2 个句末标点也拆；仅 1 个句末标点保持一条原样
     short_2 = "第一句。第二句。"
-    check("1e 不足 40 字 → 保持一条原样",
-          br._split_reply_segments(short_2) == [short_2],
+    check("1e 不设 40 字门槛：短句 ≥2 个句末标点即拆为 2 条",
+          br._split_reply_segments(short_2) == ["第一句", "第二句"],
           br._split_reply_segments(short_2))
+    short_1 = "只有这一句。"
+    check("1e2 仅 1 个句末标点 → 保持一条原样",
+          br._split_reply_segments(short_1) == [short_1],
+          br._split_reply_segments(short_1))
 
     one_punct_long = "这是一句超过四十个字但是通篇只有逗号和最后一个句号的长句子，看看会不会被误拆成两条。"
     check("1f ≥40 字但仅 1 个句末标点 → 不拆",
@@ -352,16 +356,101 @@ def main():
           len(segs5b) == 3 and all(len(x) <= 60 for x in segs5b),
           [(len(x), x) for x in segs5b])
 
-    # ── 6) _CHAT_RULES 加强硬约束 ────────────────────────────────
+    # ── 6) _CHAT_RULES 加强硬约束（动作规则移入两态开关） ──────────
     rules = br._CHAT_RULES
-    check("6a _CHAT_RULES 含新增硬约束（含「动作改用话说」）且保留原有规则与 _NO_ECHO 结尾",
+    check("6a _CHAT_RULES 含新增硬约束且保留原有规则与 _NO_ECHO 结尾（不含动作规则以免与开启态冲突）",
           "默认一句话，4~18 字；回答正经问题最多 2~3 句、80 字以内。" in rules
           and "禁止：下定义、辩论、排比与对仗、连续比喻、解释自己的设定、复述对方的话。" in rules
-          and "不要写括号里的动作或表情" in rules and "就用话说出来" in rules
+          and "不要写括号里的动作或表情" not in rules
           and "允许：只回两个字、反问、附和、跑题、直接不接。" in rules
           and "不用 Markdown" in rules and "文件路径" in rules
           and rules.rstrip().endswith(br._NO_ECHO),
           rules)
+
+    # ── 7) msgs[0] 纯行为规则 ≤600 字 + 人格移入紧随 user 消息 + 事实独立 system ──
+    reset()
+    msgs_check = br._build_messages(BOT, "g" + GID, "小明", "在吗", search_hint=True)
+    m0 = msgs_check[0]["content"]
+    m1 = msgs_check[1]
+    extra_sys_list = [m["content"] for m in msgs_check[2:] if m.get("role") == "system"]
+    extra_sys_joined = "\n\n".join(extra_sys_list)
+    check("7a msgs[0] 只留行为规则且长度 ≤600 字（不含人格、时间、召回、联网、动作开关）",
+          msgs_check[0]["role"] == "system" and len(m0) <= 600
+          and "你叫「阿青」" in m0 and m0.rstrip().endswith(br._NO_ECHO)
+          and "你是阿青，说话随意简短。" not in m0
+          and ("现在是 %s。" % br._now_text()) not in m0
+          and "<recall>" not in m0 and "<search>" not in m0
+          and "【动作与表情：" not in m0,
+          "len=%d" % len(m0))
+    check("7b 人格正文移到 msgs[1]（user）且带规定前缀",
+          m1.get("role") == "user"
+          and m1["content"].startswith(
+              "【以下是这个角色的语料参考：只学语气与用词习惯，不要照抄其中的句子、比喻、设定；与上面的规则冲突时，一律以规则为准】"
+          )
+          and "你是阿青，说话随意简短。" in m1["content"],
+          m1)
+    check("7c 时间、动作开关、联网提示、召回提示均在独立 system 消息中",
+          ("现在是 %s。" % br._now_text()) in extra_sys_joined
+          and "【动作与表情：关闭】" in extra_sys_joined
+          and "<search>" in extra_sys_joined
+          and "<recall>" in extra_sys_joined,
+          [x[:24] for x in extra_sys_list])
+
+    # ── 8) 动作开关：配置优先级（单 bot > 全局 > 默认 false）+ 两态规则 + 关闭态剥离 ──
+    act_file = os.path.join(BOT, "action.json")
+    if os.path.exists(act_file):
+        os.remove(act_file)
+    reset()  # llm.json 缺省 action_enabled → False
+    br._action_conf_cache.clear()
+    check("8a 缺省默认 false（无 action.json、无 llm.action_enabled）",
+          br._action_enabled(BOT, BASE) is False)
+
+    write_llm(action_enabled=True)
+    check("8b 全局 llm.json action_enabled=true → 生效为开",
+          br._action_enabled(BOT, BASE) is True)
+
+    with open(act_file, "w", encoding="utf-8") as f:
+        json.dump({}, f)
+    check("8c 单 bot action.json={}（字段缺失）→ 跟随全局（当前开）",
+          br._action_enabled(BOT, BASE) is True)
+
+    with open(act_file, "w", encoding="utf-8") as f:
+        json.dump({"enabled": False}, f)
+    check("8d 单 bot action.json enabled=false 覆盖全局 true → 生效为关",
+          br._action_enabled(BOT, BASE) is False)
+
+    write_llm(action_enabled=False)
+    with open(act_file, "w", encoding="utf-8") as f:
+        json.dump({"enabled": True}, f)
+    check("8e 单 bot action.json enabled=true 覆盖全局 false → 生效为开",
+          br._action_enabled(BOT, BASE) is True)
+
+    # 8f: 两态规则注入 & 端到端关闭态剥离 / 开启态保留
+    seen_on = []
+    br._call_llm_sync = lambda conf, msgs, mt=400, tp=0.9: (
+        seen_on.append(msgs) or "（歪头）今天（周三）见呀😊"
+    )
+    out_on = asyncio.run(br._reply(APPID, BOT, "g" + GID, "小明", "约几点"))
+    sys_on = [m["content"] for m in seen_on[-1] if m.get("role") == "system"]
+    check("8f 开启态：注入开启规则（非 msgs[0]），回复保留（歪头）与 emoji",
+          "【动作与表情：开启】" not in sys_on[0]
+          and any("【动作与表情：开启】" in s for s in sys_on[1:])
+          and "（歪头）" in out_on and "😊" in out_on,
+          out_on)
+
+    os.remove(act_file)
+    write_llm(action_enabled=False)
+    seen_off = []
+    br._call_llm_sync = lambda conf, msgs, mt=400, tp=0.9: (
+        seen_off.append(msgs) or "（歪头）今天（周三）见呀*笑*😊"
+    )
+    out_off = asyncio.run(br._reply(APPID, BOT, "g" + GID, "小明", "约几点"))
+    sys_off = [m["content"] for m in seen_off[-1] if m.get("role") == "system"]
+    check("8g 关闭态：注入关闭规则（非 msgs[0]），本地兜底剥离括号动作/*动作*/emoji 且保留（周三）",
+          "【动作与表情：关闭】" not in sys_off[0]
+          and any("【动作与表情：关闭】" in s for s in sys_off[1:])
+          and out_off == "今天（周三）见呀",
+          out_off)
 
     shutil.rmtree(TMP, ignore_errors=True)
     ok = sum(1 for _n, c, _d in RESULTS if c)

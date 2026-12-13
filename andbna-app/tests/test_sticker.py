@@ -101,7 +101,8 @@ MODEL = {"out": "", "systems": []}
 
 
 def fake_llm(conf, messages, max_tokens=400, temperature=0.9):
-    MODEL["systems"].append(messages[0]["content"])
+    # 事实与能力块已拆成独立 system 消息，收集全部 system 消息供断言定位。
+    MODEL["systems"].append("\n\n".join(m["content"] for m in messages if m.get("role") == "system"))
     return MODEL["out"]
 
 
@@ -273,7 +274,9 @@ def test_switch():
     MODEL["out"] = "嗯<sticker>s1</sticker>"
     out_ch, pend_ch = reply("在吗", key="cCHANNEL_1")
     check("3e 频道回复（会话键 c 开头）不注入候选、也不发表情",
-          out_ch == "嗯" and pend_ch is None and "表情" not in MODEL["systems"][-1], out_ch)
+          out_ch == "嗯" and pend_ch is None
+          and "本机表情库" not in MODEL["systems"][-1] and "<sticker>" not in MODEL["systems"][-1],
+          out_ch)
 
 
 # ── 4 / 5 · 标记解析 ───────────────────────────────────────

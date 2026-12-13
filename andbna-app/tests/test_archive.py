@@ -267,7 +267,7 @@ def main():
     br._base_dir = base
     br.set_llm("sk-test", "http://127.0.0.1:9/v1", "test-model")
     msgs = br._build_messages(botdir, "g" + "gR", "", "在上周谁提过张伟？", search_hint=True)
-    sysmsg = msgs[0]["content"]
+    sysmsg = "\n\n".join(m["content"] for m in msgs if m.get("role") == "system")
     check("规则1 存档规则进 system", "<recall>" in sysmsg, sysmsg[-160:])
     check("规则2 与联网规则并列（两个都在）", "<search>" in sysmsg and "<recall>" in sysmsg,
           "search=%s recall=%s" % ("<search>" in sysmsg, "<recall>" in sysmsg))

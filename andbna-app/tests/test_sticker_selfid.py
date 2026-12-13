@@ -118,7 +118,8 @@ def reset_state():
 
 
 def fake_llm(conf, messages, max_tokens=400, temperature=0.9):
-    STATE["systems"].append(messages[0]["content"])
+    # 事实块作为独立 system 消息注入，汇总全部 system 消息供定位断言。
+    STATE["systems"].append("\n\n".join(m["content"] for m in messages if m.get("role") == "system"))
     STATE["users"].append(messages[-1]["content"])
     return STATE["llm_out"]
 

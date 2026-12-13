@@ -1038,6 +1038,10 @@ def _llm_conf(base_dir):
     if isinstance(mr, str):
         mr = mr.strip().lower() not in ("", "0", "false", "no", "off")
     multi_reply_enabled = True if mr is None else bool(mr)
+    ae = c.get("action_enabled")
+    if isinstance(ae, str):
+        ae = ae.strip().lower() in ("1", "true", "yes", "on")
+    action_enabled = bool(ae) if isinstance(ae, bool) else False
     if not api or not key:
         return None
     if not api.endswith("/chat/completions"):
@@ -1052,7 +1056,8 @@ def _llm_conf(base_dir):
             "search_provider": provider, "search_base": s_base,
             "search_auth": s_auth, "search_fields": s_fields,
             "balance_api": balance_api,
-            "multi_reply_enabled": multi_reply_enabled}
+            "multi_reply_enabled": multi_reply_enabled,
+            "action_enabled": action_enabled}
 
 
 # 槽位 → 取值字段：reply 就是主模型本身，其余四个留空即回落主模型。
@@ -1877,7 +1882,6 @@ _MULTI_GAP_MAX = 2.0
 _MULTI_GAP_CAP = 3.0
 _MULTI_GAP_STEP = 1.25
 _MULTI_SEG_LIMIT = 60
-_FALLBACK_SPLIT_MIN_CHARS = 40
 _MULTI_SPLIT_MARK = "<split>"
 _MULTI_SPLIT_RE = re.compile(r"\s*<\s*split\s*/?\s*>\s*", re.I)
 _SENT_END_CHARS = set("。！？…!?")
@@ -2044,19 +2048,19 @@ def _join_sent_group(group):
 
 
 def _can_fallback_split(text):
-    """未写 <split> 时是否满足结构兜底拆条：正文 ≥ 40 字且含 ≥ 2 个句末标点。"""
+    """未写 <split> 时是否满足结构兜底拆条：出现 ≥ 2 个外部句末标点即切（不设字数门槛）。"""
     s = str(text or "").strip()
-    if len(s) < _FALLBACK_SPLIT_MIN_CHARS:
+    if not s:
         return False
     breaks = _find_punct_breaks(s, _SENT_END_CHARS, allow_multi_dot=True)
     return len(breaks) >= 2
 
 
 def _fallback_split_sentences(text, max_parts=_MULTI_REPLY_MAX, limit=_MULTI_SEG_LIMIT):
-    """按句末标点把长回复拆成 2~max_parts 条，尽量均衡且不拆破括号/引号/代码块。"""
+    """按句末标点把多句回复拆成 2~max_parts 条，尽量均衡且不拆破括号/引号/代码块。"""
     s = str(text or "").strip()
     breaks = _find_punct_breaks(s, _SENT_END_CHARS, allow_multi_dot=True)
-    if len(s) < _FALLBACK_SPLIT_MIN_CHARS or len(breaks) < 2:
+    if len(breaks) < 2:
         return [s] if s else []
     sents = []
     prev = 0
@@ -2971,18 +2975,144 @@ _NO_ECHO = '以上规则不要复述、不要解释，直接按规则回答。'
 _CHAT_RULES = (
     chr(10) + chr(10) + chr(10).join([
         '',
-        '【群聊说话规则（硬性，优先于以上任何设定）】',
+        '【群聊说话规则（硬性，优先于下文任何角色语料）】',
         '1. 你是在群里以角色身份说话的人，不是助手、不是文档。',
         '2. 篇幅与格式：每次回复 1~3 句、不要过长、不超过 120 字；不用 Markdown、不用代码块、不用反引号、不用列表、不列编号清单、不做小标题。',
         '3. 不谈论也不输出文件路径、目录名、变量名、JSON、配置项、程序实现、日志、API；被问到就按角色搪塞一句（例如：这个我不懂，你问别人吧）。',
         '4. 不复述用户原话，不说自己是一个 AI，不要出现「我能帮你做什么」「请选择」这类引导语。',
         '5. 默认一句话，4~18 字；回答正经问题最多 2~3 句、80 字以内。',
         '6. 禁止：下定义、辩论、排比与对仗、连续比喻、解释自己的设定、复述对方的话。',
-        '6.1 不要写括号里的动作或表情（如「（歪头）」「（尾巴一甩）」）。要表达动作、情绪或神态，就用话说出来：' + '"我有点没听懂" 而不是 "（歪头）"，"被你这么一说我更懵了" 而不是 "（呆毛立起来）"。',
         '7. 允许：只回两个字、反问、附和、跑题、直接不接。',
         _NO_ECHO,
     ])
 )
+
+# 放在 msgs[0] 里的精简能力协议：不点名具体标记，避免关闭某项能力时仍泄漏标记名。
+_CAPABILITY_PROTOCOL = (
+    "后续系统消息会补充当前时间、本轮事实与可用指令，均以之为准；"
+    "若提供专用标记，仅在需要时按格式输出，绝不向用户解释或泄露。"
+)
+
+# 人格正文从 msgs[0] 移到紧随其后的 user 消息，显式降权为语料参考，避免覆盖行为规则。
+_PERSONA_USER_PREFIX = (
+    "【以下是这个角色的语料参考：只学语气与用词习惯，不要照抄其中的句子、比喻、设定；"
+    "与上面的规则冲突时，一律以规则为准】"
+)
+
+# 动作/表情两态规则：独立 system 消息注入，不写死在 _CHAT_RULES 里，避免开启态与 msgs[0] 自相矛盾。
+_ACTION_RULE_OFF = (
+    "【动作与表情：关闭】\n"
+    "不要写括号里的动作、神态或表情（如「（歪头）」「（尾巴一甩）」「*笑*」），也不要发 emoji 或颜文字。"
+    "要表达动作、情绪或神态，就用话说出来：\"我有点没听懂\" 而不是 \"（歪头）\"，\"被你这么一说我更懵了\" 而不是 \"（呆毛立起来）\"。"
+)
+_ACTION_RULE_ON = (
+    "【动作与表情：开启】\n"
+    "可以在回复里适量使用简短的括号动作或神态（如「（歪头）」「（叹气）」）和常见 emoji，但保持克制，不要堆砌、不要喧宾夺主。"
+)
+
+_action_lock = threading.Lock()
+_action_conf_cache = {}     # (llm.json, action.json) → (两文件的 stamp, conf)
+
+_EMOJI_RE = re.compile(
+    "["
+    "\U0001F300-\U0001F5FF"
+    "\U0001F600-\U0001F64F"
+    "\U0001F680-\U0001F6FF"
+    "\U0001F700-\U0001F77F"
+    "\U0001F780-\U0001F7FF"
+    "\U0001F800-\U0001F8FF"
+    "\U0001F900-\U0001F9FF"
+    "\U0001FA00-\U0001FAFF"
+    "\U0001F1E0-\U0001F1FF"
+    "\u2600-\u26FF"
+    "\u2700-\u27BF"
+    "\uFE0F\u200D\u20E3"
+    "]+"
+)
+_ASTERISK_ACTION_RE = re.compile(r"(?<!\d)\*(?!\s)([^*\n]{1,24})(?<!\s)\*(?!\d)")
+_PAREN_STAGE_RE = re.compile(r"[（(]([^）)\n]{1,32})[）)]")
+_ACTION_CUE_RE = re.compile(
+    r"笑|哭|叹|愣|歪|摇|点|挥|摆|甩|眨|眯|瞪|瞥|盯|瞅|望|低头|抬头|回头|转身|侧头|偏头|仰头|"
+    r"皱眉|挑眉|撇嘴|嘟嘴|抿嘴|张嘴|捂|摸|拍|敲|戳|拉|拽|推|抱|托|伸|缩|揉|擦|挠|啃|咬|舔|"
+    r"跺|踢|趴|躺|靠|凑|躲|顿了顿|沉默|沉默片刻|发呆|出神|思索|若有所思|无奈|无语|汗|黑线|扶额|"
+    r"哈欠|懒腰|咳嗽|清嗓|哼|嘀咕|小声|轻声|嘟囔|摊手|叉腰|抱臂|背手|耸肩|翻白眼|翻了个白眼|"
+    r"眼神|目光|尾巴|耳朵|呆毛|发丝|裙摆|衣角|袖子|眼镜|脸红|羞|慌|懵|"
+    r"(?:sigh|smile|laugh|nod|shake|tilt|wink|grin|blush|yawn|shrug)",
+    re.I,
+)
+_KAOMOJI_INNER_RE = re.compile(
+    r"[°□・ω｡•́︿̀▽￣¬╯╰╥﹏≧≦∀ﾟд＾｀]|(?:[>T^oOuUwW_\-][_.oOωv▽][<T^oOuUwW_\-])|QAQ|QwQ|OwO|UwU",
+)
+_KAOMOJI_OUTER_RE = re.compile(r"(?:╮\([^)\n]{1,12}\)╭|╯°□°）╯︵\s*┻━┻|\(╯[^)\n]{1,16}\))")
+
+
+def _action_conf(botdir=None, base=None):
+    """动作/表情开关：llm.json 的 action_enabled（默认 false），<botdir>/action.json 覆盖。
+
+    覆盖文件只认 enabled：true / false 覆盖全局，缺失 / {} / null / 脏值 = 跟随全局。
+    用 _file_stamp（mtime_ns + size + ino）缓存：稳态零 open()，三种落盘形态长度各异
+    且 AtomicFile 写盘换 inode，改完下一条消息立即生效。
+    """
+    b = str(base if base is not None else (_base_dir or ""))
+    if not b and botdir:
+        b = os.path.dirname(os.path.abspath(str(botdir)))
+    path = os.path.join(b, "llm.json") if b else ""
+    ov = os.path.join(str(botdir or ""), "action.json") if botdir else ""
+    key = (path, ov)
+    stamp = (_file_stamp(path), _file_stamp(ov))
+    with _action_lock:
+        hit = _action_conf_cache.get(key)
+        if hit and hit[0] == stamp:
+            return hit[1]
+    on = None
+    if stamp[0] is not None:
+        raw = _load_json_cached(path, {})
+        if isinstance(raw, dict):
+            on = _video_on_of(raw.get("action_enabled"))
+    if on is None:
+        on = False
+    src = "全局"
+    if stamp[1] is not None:
+        oraw = _load_json_cached(ov, {})
+        if isinstance(oraw, dict):
+            o = _video_on_of(oraw.get("enabled"))
+            if o is not None:
+                on, src = o, "bot 覆盖"
+    conf = {"enabled": bool(on), "src": src}
+    with _action_lock:
+        if len(_action_conf_cache) >= 128 and key not in _action_conf_cache:
+            _action_conf_cache.clear()
+        _action_conf_cache[key] = (stamp, conf)
+    log("动作与表情：生效 %s（来源：%s）" % ("开" if conf["enabled"] else "关", src),
+        cat="系统", lv="detail")
+    return conf
+
+
+def _action_enabled(botdir=None, base=None):
+    """允许 bot 在回复里用（动作）和 emoji 吗？（默认关）"""
+    return bool(_action_conf(botdir, base)["enabled"])
+
+
+def _strip_actions_and_emoji(text):
+    """动作开关关闭时的本地兜底：剥离括号动作戏、*动作*、颜文字与 emoji，保留普通说明括号。"""
+    s = str(text or "")
+    if not s:
+        return ""
+    s = _EMOJI_RE.sub("", s)
+    s = _KAOMOJI_OUTER_RE.sub("", s)
+    s = _ASTERISK_ACTION_RE.sub("", s)
+
+    def _drop_stage_paren(m):
+        inner = (m.group(1) or "").strip()
+        if not inner:
+            return ""
+        if _ACTION_CUE_RE.search(inner) or _KAOMOJI_INNER_RE.search(inner):
+            return ""
+        return m.group(0)
+
+    s = _PAREN_STAGE_RE.sub(_drop_stage_paren, s)
+    s = re.sub(r"[ \t]{2,}", " ", s)
+    return s.strip()
 
 
 # ── 称呼 / 随机问候（每个 bot 各自一份）──────────────────
@@ -4816,12 +4946,34 @@ def _identity_line(botdir, persona=""):
     return line + chr(10) + chr(10)
 
 
-def _system_prompt(botdir, key, member_oid=""):
-    """系统提示词：身份 → 人格 → 称呼硬规则 → 当前时间 → 群聊硬规则。
+def _identity_rules_line(botdir, persona=""):
+    """msgs[0] 顶部的精简身份行（顺带触发一次人格自检日志）。"""
+    _identity_line(botdir, persona)
+    name, _src = _identity_name(botdir)
+    if not name:
+        return "你是一个 QQ 群里的机器人，说话自然简短，像真人聊天。"
+    shown = _display_name_of(botdir)
+    line = "你叫「%s」。" % name
+    if shown and shown != name:
+        line = line + chr(10) + "（在 QQ 里你的显示名是「%s」）" % shown
+    return line
 
-    身份行必须排第一（见上面的说明）：人格正文经常一次都没写自己的名字，
-    光拼人格等于没做自我介绍。人格走 _persona_for（该 bot 详情页那一份）。
-    """
+
+def _system_rules(botdir, key, member_oid=""):
+    """msgs[0]（纯行为规则，≤600 字）：身份一行 + 称呼规则 + 精简能力协议 + _CHAT_RULES（含 _NO_ECHO）。"""
+    persona = _persona_for(botdir, key)
+    head = _identity_rules_line(botdir, persona)
+    words = _words_rules(botdir, key, member_oid).strip()
+    parts = [head]
+    if words:
+        parts.append(words)
+    parts.append(_CAPABILITY_PROTOCOL)
+    parts.append(_CHAT_RULES.lstrip(chr(10)))
+    return (chr(10) + chr(10)).join(parts)
+
+
+def _system_prompt(botdir, key, member_oid=""):
+    """系统提示词全量视图（供上下文 token 估算与旧直调接口兼容）：身份 → 人格 → 称呼 → 时间 → 规则。"""
     persona = _persona_for(botdir, key)
     sys = _identity_line(botdir, persona) + (
         persona or "你是一个 QQ 群里的机器人，说话自然简短，像真人聊天。")
@@ -4833,18 +4985,27 @@ def _system_prompt(botdir, key, member_oid=""):
 
 def _build_messages(botdir, key, who, text, first=False, search_hint=False,
                    member_oid=""):
-    """system →（有摘要时）此前对话摘要 → 最近 12 条原文 → 这一条。
+    """msgs[0] 行为规则 → 人格语料（user）→ 事实/能力（独立 system）→ 历史原文 → 当前消息。
 
-    first 参数只为兼容老调用点保留：首句不再注入问候语（问候改成时段随机主动私聊）。
-    search_hint=True 时在 system 末尾补一段「要不要上网查」的规则（模型自判搜索用）。
-    摘要由 _maybe_compress 在 _reply 里写盘，这里只读：读不到就还是纯最近 12 条。
+    人格正文从 system 降权到 user 语料参考，事实/能力块拆成独立 system 消息，
+    避免长人设和动态事实稀释 msgs[0] 的硬性行为规则。
     """
-    sys_text = _system_prompt(botdir, key, member_oid)
+    msgs = [{"role": "system", "content": _system_rules(botdir, key, member_oid)}]
+    persona = _persona_for(botdir, key)
+    if persona:
+        msgs.append({
+            "role": "user",
+            "content": _PERSONA_USER_PREFIX + chr(10) + persona,
+        })
+    msgs.append({"role": "system", "content": "现在是 %s。" % _now_text()})
+    msgs.append({
+        "role": "system",
+        "content": _ACTION_RULE_ON if _action_enabled(botdir) else _ACTION_RULE_OFF,
+    })
     if search_hint:
-        sys_text = sys_text + _WEB_HINT_RULE
+        msgs.append({"role": "system", "content": _WEB_HINT_RULE.strip()})
     # 存档召回与联网并列：跟 web_search 开关无关（翻的是本机聊天记录，不花钱、不出网）
-    sys_text = sys_text + _RECALL_HINT_RULE
-    msgs = [{"role": "system", "content": sys_text}]
+    msgs.append({"role": "system", "content": _RECALL_HINT_RULE.strip()})
     sm = _summary_of(botdir, key)
     summary = str(sm.get("summary") or "").strip()
     if summary:
@@ -15144,39 +15305,37 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
         auto_decide = web_on and bool(conf.get("search_auto_decide", True))
         msgs = _build_messages(botdir, key, who, incoming, first=first, search_hint=auto_decide,
                                member_oid=_member_openid_ctx.get())
-        # 多条连发：只在开关开启且群/私聊下注入提示；关闭时不注入、也不做任何分段解析。
-        # 放在表情候选之前，保持表情候选仍在 system 末尾（与既有约束一致）。
+        # 多条连发、群管处置、自检事实、表情候选与表情事实均作为独立 system 消息插入，
+        # 不再混入 msgs[0]，避免事实/能力说明稀释行为规则。
         multi_on = _multi_reply_on(_base_dir) and str(key or "")[:1] in ("g", "p")
         if multi_on:
-            msgs[0]["content"] = msgs[0]["content"] + chr(10) + chr(10) + _MULTI_REPLY_HINT
+            msgs.insert(len(msgs) - 1, {"role": "system", "content": _MULTI_REPLY_HINT})
         # bot 自主处置：群聊（且非违规警告生成）每轮都注入；禁言常开，踢人是否写进提示词
         # 由该群 bot_kick_enabled 决定。私聊 / 频道不注入。
         punish_on = bool(gid_key and not _in_gm_warn.get())
         if punish_on:
             kick_on = bool(group_admin_conf(botdir, gid_key).get("bot_kick_enabled"))
-            msgs[0]["content"] = (msgs[0]["content"] + chr(10) + chr(10)
-                                  + _gm_bot_punish_hint(kick_on))
+            msgs.insert(len(msgs) - 1, {"role": "system", "content": _gm_bot_punish_hint(kick_on)})
         if gid_key:
             _self_note = _gm_self_note_take(gid_key)
             if _self_note:
-                msgs[0]["content"] = msgs[0]["content"] + chr(10) + chr(10) + _self_note
+                msgs.insert(len(msgs) - 1, {"role": "system", "content": _self_note})
         # 表情候选：只给「正常回复」注入（#搜 / #读 / 回时间 / 命令在 _reply 之前就分流了），
         # 频道的会话键是 c 开头、平台也没给频道侧的上传口子 → 只对群 g 和私聊 p 注入。
         hint, cands = _sticker_hint(botdir) if str(key or "")[:1] in ("g", "p") else ("", [])
         if hint:
-            msgs[0]["content"] = msgs[0]["content"] + chr(10) + chr(10) + hint
+            msgs.insert(len(msgs) - 1, {"role": "system", "content": hint})
             log("表情候选：%d 个" % len(cands), appid, cat="系统", lv="detail")
-        # 上一轮写了 <sticker> 却没发出去：这一轮 system 里留一句事实，
+        # 上一轮写了 <sticker> 却没发出去：这一轮留一句独立 system 事实，
         # 不然它会接着自己「已经发了」的话往下说，用户只看到一张不存在的图。
         bad = _sticker_fail_take(key)
         if bad:
-            msgs[0]["content"] = (msgs[0]["content"] + chr(10) + chr(10)
-                                  + (_STICKER_LOST_FACT % bad))
+            msgs.insert(len(msgs) - 1, {"role": "system", "content": _STICKER_LOST_FACT % bad})
             log("表情：上一轮有标记没发出去（%s）→ 本轮 system 里带一句事实" % bad,
                 appid, cat="判定")
-        # 表情自识别：对方发的图命中本 bot 自己的表情库 → 本轮 system 里带一句事实
+        # 表情自识别：对方发的图命中本 bot 自己的表情库 → 本轮留一句独立 system 事实
         if self_sticker_fact:
-            msgs[0]["content"] = msgs[0]["content"] + chr(10) + chr(10) + self_sticker_fact
+            msgs.insert(len(msgs) - 1, {"role": "system", "content": self_sticker_fact})
         # extra_sys：群内最近消息（带名字标签）/ 收尾提示 —— 插在这一条之前当 system
         if extra_sys:
             msgs.insert(len(msgs) - 1, {"role": "system", "content": extra_sys})
@@ -15289,6 +15448,13 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
                 if pick is None and sk_why == "id":
                     _sticker_lost.set(True)     # 欠用户一句「图上不去了」
         raw_len = len(text)
+        # 动作开关关闭时的本地兜底：剥离括号动作、*动作*、颜文字与 emoji；开启态不做剥离。
+        if not _action_enabled(botdir, _base_dir) and text:
+            before_act = text
+            text = _strip_actions_and_emoji(text)
+            if text != before_act:
+                log("动作兜底：关闭态剥离动作/表情（%d → %d 字）" % (len(before_act), len(text)),
+                    appid, cat="回复", lv="detail")
         # ① 出站清洗（多条连发开启时支持 <split> 与结构兜底拆条；关闭时绝不做分段解析）
         if multi_on and _MULTI_SPLIT_RE.search(text or ""):
             parts = _split_reply_segments(text)
