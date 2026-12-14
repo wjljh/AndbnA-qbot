@@ -174,6 +174,7 @@ fun BotFormSecretSection(
     saved: Boolean,
     value: String,
     onValueChange: (String) -> Unit,
+    secretBroken: Boolean = false,
     bottomGap: Dp = PanelTokens.CardSpacing,
 ) {
     PrefSection(
@@ -190,13 +191,20 @@ fun BotFormSecretSection(
                 ellipsis = true,
             )
         }
-        PrefNote(
-            text = if (saved) {
-                "已保存（Keystore AES-256/GCM 加密，落盘看不到明文）；留空保存 = 不改"
-            } else {
-                "未填写 AppSecret 或丢失"
-            },
-        )
+        if (secretBroken) {
+            PrefNote(
+                text = "密钥读取失败，请重新填写 AppSecret",
+                color = PanelTokens.ErrorColor,
+            )
+        } else {
+            PrefNote(
+                text = if (saved) {
+                    "已保存（Keystore AES-256/GCM 加密，落盘看不到明文）；留空保存 = 不改"
+                } else {
+                    "未填写 AppSecret 或丢失"
+                },
+            )
+        }
     }
 }
 

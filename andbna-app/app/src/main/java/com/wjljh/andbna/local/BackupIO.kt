@@ -418,12 +418,14 @@ object BackupIO {
 
     private fun importBot(p: JSONObject, old: LocalBot?): LocalBot = LocalBot(
         appid = p.optString("appid").trim(),
-        // 密钥不在备份里：同一个 AppID 沿用本机已有的；新 bot 只能是空（用户自己填）
+        // 密钥不在备份里：同一个 AppID 沿用本机已有的（含原密文损坏状态）；新 bot 只能是空（用户自己填）
         secret = old?.secret.orEmpty(),
         persona = p.optString("persona", ""),
         enabled = p.optBoolean("enabled", false),
         name = p.optString("name", ""),
         useGlobalLlm = p.optBoolean("use_global_llm", true),
+        secretBroken = old?.secretBroken ?: false,
+        secretRaw = old?.secretRaw.orEmpty(),
     )
 
     private fun applyGlobal(ctx: Context, g: JSONObject) {

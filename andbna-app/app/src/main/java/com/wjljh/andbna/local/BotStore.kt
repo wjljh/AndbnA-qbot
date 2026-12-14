@@ -1,6 +1,7 @@
 package com.wjljh.andbna.local
 
 import android.content.Context
+import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -26,35 +27,65 @@ data class LocalBot(
     /** 本 bot 的回复延迟（毫秒）：0 = 用全局（键名 reply_delay_min_ms / reply_delay_max_ms） */
     val replyDelayMinMs: Int = 0,
     val replyDelayMaxMs: Int = 0,
+    /** 原密文解不开：落盘必须原样写回 [secretRaw]，避免任何保存把密文覆盖成空串 */
+    val secretBroken: Boolean = false,
+    /** 落盘时的原始密文（enc:v1:…）：用于解不开或加密失败时保底 */
+    val secretRaw: String = "",
 ) {
     val title: String get() = name.ifBlank { appid }
 
     /** 落盘一律加密：业务代码用的 [secret] 始终是明文，加密只发生在这里 */
-    fun toJson(): JSONObject = JSONObject()
-        .put("appid", appid)
-        .put("secret", SecureStore.encrypt(secret))
-        .put("persona", persona)
-        .put("enabled", enabled)
-        .put("name", name)
-        .put("use_global_llm", useGlobalLlm)
-        // Bot 互聊：每 bot 的判定覆盖 + 延迟覆盖（0 = 用全局）
-        .put("judge_level_override", judgeLevelOverride)
-        .put("reply_delay_min_ms", replyDelayMinMs)
-        .put("reply_delay_max_ms", replyDelayMaxMs)
+    fun toJson(fallbackRaw: String = ""): JSONObject {
+        val storedSecret = when {
+            secretBroken -> secretRaw
+            secret.isEmpty() -> ""
+            else -> SecureStore.encryptOrNull(secret) ?: run {
+                // 密钥库不可用时拒绝降级明文，优先保住已有密文不被写空
+                val keep = secretRaw.takeIf { SecureStore.isEncrypted(it) }
+                    ?: fallbackRaw.takeIf { SecureStore.isEncrypted(it) }
+                if (keep != null) {
+                    Log.w("BotStore", "bot $appid 密钥加密失败，保留原有密文")
+                    keep
+                } else {
+                    Log.w("BotStore", "bot $appid 密钥加密失败且无原有密文，暂写空串（不落明文）")
+                    ""
+                }
+            }
+        }
+        return JSONObject()
+            .put("appid", appid)
+            .put("secret", storedSecret)
+            .put("persona", persona)
+            .put("enabled", enabled)
+            .put("name", name)
+            .put("use_global_llm", useGlobalLlm)
+            // Bot 互聊：每 bot 的判定覆盖 + 延迟覆盖（0 = 用全局）
+            .put("judge_level_override", judgeLevelOverride)
+            .put("reply_delay_min_ms", replyDelayMinMs)
+            .put("reply_delay_max_ms", replyDelayMaxMs)
+    }
 
     companion object {
-        fun from(j: JSONObject): LocalBot = LocalBot(
-            appid = j.optString("appid"),
-            // 旧明文没有前缀，decrypt 会原样返回；BotStore.load 负责把它加密写回
-            secret = SecureStore.decrypt(j.optString("secret")),
-            persona = j.optString("persona"),
-            enabled = j.optBoolean("enabled"),
-            name = j.optString("name"),
-            useGlobalLlm = j.optBoolean("use_global_llm", true),
-            judgeLevelOverride = normJudge(j.optString("judge_level_override")),
-            replyDelayMinMs = j.optInt("reply_delay_min_ms", 0).coerceAtLeast(0),
-            replyDelayMaxMs = j.optInt("reply_delay_max_ms", 0).coerceAtLeast(0),
-        )
+        fun from(j: JSONObject): LocalBot {
+            val raw = j.optString("secret")
+            val encrypted = SecureStore.isEncrypted(raw)
+            val decrypted = if (encrypted) SecureStore.decryptOrNull(raw) else raw
+            val broken = encrypted && decrypted == null
+            return LocalBot(
+                appid = j.optString("appid"),
+                // 旧明文没有前缀，原样读出；BotStore.load 负责在密钥库可用时加密写回
+                secret = decrypted.orEmpty(),
+                persona = j.optString("persona"),
+                enabled = j.optBoolean("enabled"),
+                name = j.optString("name"),
+                useGlobalLlm = j.optBoolean("use_global_llm", true),
+                judgeLevelOverride = normJudge(j.optString("judge_level_override")),
+                replyDelayMinMs = j.optInt("reply_delay_min_ms", 0).coerceAtLeast(0),
+                replyDelayMaxMs = j.optInt("reply_delay_max_ms", 0).coerceAtLeast(0),
+                secretBroken = broken,
+                secretRaw = if (encrypted) raw else "",
+            )
+        }
 
         /** 脏值一律当「跟随全局」：Python 侧也只认这三个字面值 */
         fun normJudge(raw: String): String = raw.trim().lowercase()
@@ -64,16 +95,58 @@ data class LocalBot(
 
 object BotStore {
 
+    private const val TAG = "BotStore"
+
     /** 「群里自动接话」按 bot 覆盖的落盘键（值 = {appid: "1"/"0"}，缺键 = 跟随全局）。 */
     const val KEY_AUTOCHAT_OVERRIDE = "group_autochat_override"
 
-    private fun file(ctx: Context): File = File(ctx.filesDir, "localbots.json")
+    private fun file(filesDir: File): File = File(filesDir, "localbots.json")
 
     /** 上一份写好过的清单（坏文件时用它顶上）。 */
-    private fun bakFile(ctx: Context): File = File(ctx.filesDir, "localbots.json.bak")
+    private fun bakFile(filesDir: File): File = File(filesDir, "localbots.json.bak")
+
+    private data class RosterRead(
+        val bots: List<LocalBot>,
+        val hadPlaintext: Boolean,
+        val hasAnySecret: Boolean,
+    )
+
+    private data class RawSnapshot(
+        val text: String,
+        val rawSecretsByAppid: Map<String, String>,
+        val hasAnySecret: Boolean,
+    )
+
+    // 不触发加解密，只检验现有文件是否可解析且含非空 secret，供写前轮转 .bak 与加密失败保底
+    private fun inspectRawFile(f: File): RawSnapshot? {
+        if (!f.isFile) return null
+        val txt = try {
+            f.readText()
+        } catch (_: Exception) {
+            return null
+        }
+        if (txt.isBlank()) return null
+        return try {
+            val arr = JSONArray(txt)
+            val secrets = HashMap<String, String>()
+            var anySecret = false
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val raw = o.optString("secret")
+                if (raw.isNotBlank()) {
+                    anySecret = true
+                    val id = o.optString("appid")
+                    if (id.isNotBlank()) secrets[id] = raw
+                }
+            }
+            RawSnapshot(txt, secrets, anySecret)
+        } catch (_: Exception) {
+            null
+        }
+    }
 
     /** 解析一份清单；文件不存在 / 空 / 解析失败 / 全是 NUL → null（视为不可用）。 */
-    private fun readRoster(f: File): Pair<List<LocalBot>, Boolean>? {
+    private fun readRoster(f: File): RosterRead? {
         if (!f.isFile) return null
         val txt = try {
             f.readText()
@@ -85,45 +158,79 @@ object BotStore {
             val arr = JSONArray(txt)
             val out = ArrayList<LocalBot>()
             var plain = false
+            var anySecret = false
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
                 val raw = o.optString("secret")
                 if (raw.isNotEmpty() && !SecureStore.isEncrypted(raw)) plain = true
+                if (raw.isNotBlank()) anySecret = true
                 out.add(LocalBot.from(o))
             }
-            out to plain
+            RosterRead(out, plain, anySecret)
         } catch (_: Exception) {
             null
         }
     }
 
-    /** 自动备份目录里最新的那份清单（backup-auto-YYYYMMDD-HHMMSS 名字可直接按字典序比）。 */
-    private fun newestBackupRoster(ctx: Context): File? {
-        val dirs = ctx.filesDir.listFiles { f -> f.isDirectory && f.name.startsWith("backup-auto-") }
-            ?: return null
+    /** 自动备份目录里的清单按时间倒序（backup-auto-YYYYMMDD-HHMMSS 名字可直接按字典序比）。 */
+    private fun backupRosters(filesDir: File): List<File> {
+        val dirs = filesDir.listFiles { f -> f.isDirectory && f.name.startsWith("backup-auto-") }
+            ?: return emptyList()
         return dirs.sortedByDescending { it.name }
             .map { File(it, "localbots.json") }
-            .firstOrNull { it.isFile }
+            .filter { it.isFile }
+    }
+
+    internal fun loadFromDir(filesDir: File): List<LocalBot> {
+        val f = file(filesDir)
+        val primary = readRoster(f)
+        var chosen = primary
+        var recovered = false
+
+        val primaryAllSecretsEmpty = primary != null && primary.bots.isNotEmpty() && !primary.hasAnySecret
+        if (primary == null || primaryAllSecretsEmpty) {
+            // 主文件损坏或所有 secret 全空时，按 .bak → 最新 backup-auto-* 寻找含非空 secret 的副本，
+            // 避免全空主文件或全空副本盖掉还留着密文的好副本
+            val sources = ArrayList<File>()
+            sources.add(bakFile(filesDir))
+            sources.addAll(backupRosters(filesDir))
+            var firstParseable: RosterRead? = null
+            var withSecret: RosterRead? = null
+            for (src in sources) {
+                val r = readRoster(src) ?: continue
+                if (firstParseable == null) firstParseable = r
+                if (r.hasAnySecret) {
+                    withSecret = r
+                    break
+                }
+            }
+            if (withSecret != null) {
+                chosen = withSecret
+                recovered = true
+            } else if (primary == null && firstParseable != null) {
+                chosen = firstParseable
+                recovered = true
+            }
+        }
+
+        val out = ArrayList<LocalBot>(chosen?.bots.orEmpty())
+        val hadPlaintext = chosen?.hadPlaintext ?: false
+        val canEncryptPlaintext = !hadPlaintext || out.all { b ->
+            b.secretBroken || b.secret.isEmpty() || SecureStore.encryptOrNull(b.secret) != null
+        }
+        if (recovered && canEncryptPlaintext) {
+            saveToDir(filesDir, out)
+        } else if (hadPlaintext && canEncryptPlaintext) {
+            // 旧明文只在密钥库能加密时回写，避免密钥库不可用时把明文写空
+            saveToDir(filesDir, out)
+        } else if (hadPlaintext) {
+            Log.w(TAG, "密钥库当前不可用，暂缓旧明文加密回写")
+        }
+        return out
     }
 
     fun load(ctx: Context): List<LocalBot> {
-        val f = file(ctx)
-        var recovered = false
-        val primary = readRoster(f)
-        var pair = primary
-        if (pair == null) {
-            // 清单坏了（典型：断电后整份变 NUL）：先 .bak，再退到最新的自动备份，
-            // 别再让用户开机就看到「一个 bot 都没有」。
-            pair = readRoster(bakFile(ctx))
-            if (pair == null) {
-                val nb = newestBackupRoster(ctx)
-                if (nb != null) pair = readRoster(nb)
-            }
-            recovered = pair != null
-        }
-        val out = ArrayList<LocalBot>(pair?.first.orEmpty())
-        var hadPlaintext = pair?.second ?: false
-        if (recovered) save(ctx, out)
+        val out = ArrayList<LocalBot>(loadFromDir(ctx.filesDir))
         // 从旧版单条 prefs 迁移一次
         if (out.isEmpty()) {
             val sp = ctx.getSharedPreferences("andbna_local", Context.MODE_PRIVATE)
@@ -142,23 +249,43 @@ object BotStore {
                 save(ctx, out)
             }
         }
-        // 旧明文立刻重新加密写回（内容不变，只改落盘形态）
-        if (hadPlaintext) save(ctx, out)
         return out
     }
 
-    fun save(ctx: Context, bots: List<LocalBot>) {
+    internal fun saveToDir(filesDir: File, bots: List<LocalBot>) {
+        val main = file(filesDir)
+        val existing = inspectRawFile(main)
+        // 写新内容前，只把「上一份可解析且至少有一条非空 secret」的旧主文件复制到 .bak，
+        // 绝不把刚写的新内容写进 .bak，也绝不用全空主文件覆盖 .bak 里的好副本
+        if (existing != null && existing.hasAnySecret) {
+            AtomicFile.write(bakFile(filesDir), existing.text)
+        }
         val arr = JSONArray()
-        bots.forEach { arr.put(it.toJson()) }
+        val rawById = existing?.rawSecretsByAppid.orEmpty()
+        bots.forEach { arr.put(it.toJson(fallbackRaw = rawById[it.appid].orEmpty())) }
         val text = arr.toString(2)
-        // 走 AtomicFile（内部会 fsync 再 rename），另存一份 .bak 兜底
-        if (AtomicFile.write(file(ctx), text)) AtomicFile.write(bakFile(ctx), text)
+        AtomicFile.write(main, text)
+    }
+
+    fun save(ctx: Context, bots: List<LocalBot>) {
+        saveToDir(ctx.filesDir, bots)
     }
 
     fun upsert(ctx: Context, bot: LocalBot) {
         val list = load(ctx).toMutableList()
         val idx = list.indexOfFirst { it.appid == bot.appid }
-        if (idx >= 0) list[idx] = bot else list.add(bot)
+        if (idx >= 0) {
+            val prev = list[idx]
+            // 调用方留空 secret 表示不改：旧记录原密文损坏时必须继续保留密文，避免添加页等路径覆盖成空串
+            val merged = if (prev.secretBroken && bot.secret.isBlank() && !bot.secretBroken) {
+                bot.copy(secretBroken = true, secretRaw = prev.secretRaw)
+            } else {
+                bot
+            }
+            list[idx] = merged
+        } else {
+            list.add(bot)
+        }
         save(ctx, list)
     }
 

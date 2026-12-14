@@ -328,11 +328,15 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                 val prevApi = ctx.llmApi
                 val prevModel = ctx.llmModel
                 val prevWords = WordsStore.loadBot(ctx, appid)
+                val newSecret = secret.trim()
                 if (old != null) {
                     BotStore.upsert(
                         ctx,
                         old.copy(
-                            secret = secret.trim().ifBlank { old.secret },
+                            secret = newSecret.ifBlank { old.secret },
+                            // 填了新密钥才清损坏状态让 toJson 重新加密；留空则维持原密文
+                            secretBroken = if (newSecret.isNotBlank()) false else old.secretBroken,
+                            secretRaw = if (newSecret.isNotBlank()) "" else old.secretRaw,
                             persona = persona,
                             enabled = enabled,
                             name = name.trim(),
@@ -344,6 +348,7 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                         )
                     )
                 }
+                val refreshedBot = BotStore.load(ctx).firstOrNull { it.appid == appid }
                 // 启用开关在这一页也走同一套「立刻生效」：落盘之后直接起停这一个 bot，
                 // 不再等重启 App（Bot 页那个开关走的是同一个 BotHost.startOne/stopOne）
                 if (old != null && old.enabled != enabled) {
@@ -420,10 +425,19 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                 val note = if (!changed || !BotRestarts.requestOne(ctx, appid, "编辑保存")) "" else {
                     "重启中「" + name.trim().ifBlank { appid } + "」…"
                 }
-                SavedNote(note = note, wordsErr = wordsErr, slotChanged = slotChanged)
+                SavedNote(
+                    note = note,
+                    wordsErr = wordsErr,
+                    slotChanged = slotChanged,
+                    refreshedBot = refreshedBot,
+                )
             }
             // 存过就是新基线：下次保存没再动时段，就不会又断一次线
             if (saved.slotChanged) slotsBaseline = slots
+            if (saved.refreshedBot != null) {
+                bot = saved.refreshedBot
+                if (!saved.refreshedBot.secretBroken && secret.isNotBlank()) secret = ""
+            }
             AppToast.show(
                 when {
                     saved.wordsErr.isNotBlank() -> "已保存，但" + saved.wordsErr
@@ -479,6 +493,7 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                 // ② 密钥：落盘加密（Keystore），输入框默认掩码 + 眼睛切换，留空 = 不修改
                 BotFormSecretSection(
                     saved = bot?.secret?.isNotBlank() == true,
+                    secretBroken = bot?.secretBroken == true,
                     value = secret,
                     onValueChange = { secret = it },
                     bottomGap = 0.dp,
@@ -1026,6 +1041,7 @@ private data class SavedNote(
     val note: String,
     val wordsErr: String,
     val slotChanged: Boolean = false,
+    val refreshedBot: LocalBot? = null,
 )
 
 /** bot_runner._PRESET_GREETINGS 里的一段（只读展示用）。 */

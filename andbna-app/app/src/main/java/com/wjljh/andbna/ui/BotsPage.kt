@@ -338,10 +338,15 @@ private fun BotCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    val secretHint = when {
+                        bot.secretBroken -> " · 密钥读取失败，请重填"
+                        bot.secret.isBlank() -> " · 缺 AppSecret"
+                        else -> ""
+                    }
                     Text(
-                        text = "AppID " + bot.appid + if (bot.secret.isBlank()) " · 缺 AppSecret" else "",
+                        text = "AppID " + bot.appid + secretHint,
                         fontSize = 14.sp,
-                        color = if (bot.secret.isBlank()) PanelTokens.ErrorColor else summaryColor,
+                        color = if (secretHint.isNotEmpty()) PanelTokens.ErrorColor else summaryColor,
                         modifier = Modifier.padding(top = 2.dp),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
