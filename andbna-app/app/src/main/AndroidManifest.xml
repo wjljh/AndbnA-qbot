@@ -11,6 +11,8 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- 纯 APK 模式：把 bot 挂在前台服务上，避免被系统回收后丢消息 -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <!-- targetSdk=37 下 BotService 为长连消息中继，使用 remoteMessaging 避免 dataSync 6 小时配额与开机限制 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_REMOTE_MESSAGING" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- 让系统在本 App 窗口上隐藏第三方 overlay（MIUI 的 securitycenter 浮窗就是左侧那条竖线） -->
@@ -60,7 +62,7 @@
         <service
             android:name=".local.BotService"
             android:exported="false"
-            android:foregroundServiceType="dataSync" />
+            android:foregroundServiceType="remoteMessaging" />
 
         <!-- 更新包下载：前台服务 + 通知进度（独立通道「更新下载」） -->
         <service
@@ -84,14 +86,13 @@
                 android:resource="@xml/file_paths" />
         </provider>
 
-        <!-- 开机自启：系统发起，不受 non-exported 限制，且不需要 root -->
+        <!-- 开机自启：仅接收系统受保护的 BOOT_COMPLETED（移除非免除的 QUICKBOOT_POWERON） -->
         <receiver
             android:name=".local.BootReceiver"
             android:exported="true"
             android:enabled="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
-                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
             </intent-filter>
         </receiver>
 

@@ -210,19 +210,42 @@ object SecureStore {
 
     fun decrypt(stored: String): String = decryptOrNull(stored).orEmpty()
 
-    /** 读一个可能加密的键；旧明文仅在加密成功时写回，避免密钥库异常时覆盖原值 */
-    fun readPref(sp: SharedPreferences, k: String): String {
+    /** 读取加密偏好键的完整状态：区分「本来为空」与「已有密文但当前解不开」。 */
+    data class PrefState(val plain: String, val broken: Boolean)
+
+    /** 读一个可能加密的键并标出密文是否损坏；旧明文仅在加密成功时写回，避免密钥库异常时覆盖原值 */
+    fun readPrefState(sp: SharedPreferences, k: String): PrefState {
         val raw = sp.getString(k, "").orEmpty()
-        if (raw.isEmpty() || isEncrypted(raw)) return decryptOrNull(raw).orEmpty()
+        if (raw.isEmpty()) return PrefState("", false)
+        if (isEncrypted(raw)) {
+            val dec = decryptOrNull(raw)
+            return if (dec != null) PrefState(dec, false) else PrefState("", true)
+        }
         val enc = encryptOrNull(raw)
         if (enc != null) sp.edit().putString(k, enc).apply()
-        return raw
+        return PrefState(raw, false)
     }
 
-    /** 写一个密钥类键；加密失败时保留原值，绝不写明文或覆盖成空串 */
-    fun writePref(sp: SharedPreferences, k: String, v: String) {
+    /** 读一个可能加密的键；旧明文仅在加密成功时写回，避免密钥库异常时覆盖原值 */
+    fun readPref(sp: SharedPreferences, k: String): String = readPrefState(sp, k).plain
+
+    /**
+     * 写一个密钥类键；加密失败或原密文当前解不开（未显式允许清空）时保留原值，
+     * 绝不写明文，也不在 Keystore 偶发失败时把已有密文永久覆写成空串。
+     */
+    fun writePref(
+        sp: SharedPreferences,
+        k: String,
+        v: String,
+        allowClearBroken: Boolean = false,
+    ) {
         val trimmed = v.trim()
         if (trimmed.isEmpty()) {
+            val cur = sp.getString(k, "").orEmpty()
+            if (!allowClearBroken && isEncrypted(cur) && decryptOrNull(cur) == null) {
+                Log.w(TAG, "偏好键 $k 原密文暂时解不开，留空保存将保留原密文")
+                return
+            }
             sp.edit().putString(k, "").apply()
             return
         }

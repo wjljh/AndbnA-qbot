@@ -206,49 +206,72 @@ object GroupAdmin {
         return UNDERSCORE_RE.replace(sb.toString(), "_").trim('_').take(60)
     }
 
+    private val resetLock = Any()
+
+    /** 从 <botdir>/known_chats.json 回退查群名（与 Python _group_name_fast 保持同一兜底链）。 */
+    private fun groupNameFromKnownChats(ctx: Context, appid: String, gid: String): String {
+        val f = File(File(BotHost.dataDir(ctx), appid.trim()), "known_chats.json")
+        if (!f.isFile) return ""
+        val o = runCatching { JSONObject(f.readText(Charsets.UTF_8)) }.getOrNull() ?: return ""
+        val arr = o.optJSONArray("chats") ?: return ""
+        for (i in 0 until arr.length()) {
+            val c = arr.optJSONObject(i) ?: continue
+            if (c.optString("openid", "").trim() == gid) {
+                val nm = c.optString("name", "").trim()
+                if (nm.isNotBlank()) return nm
+            }
+        }
+        return ""
+    }
+
     /**
-     * 清零本群两处违规计数：
+     * 清零本群两处违规计数（及 Python 内存兜底表 _gm_mem）：
      *  · files/localbot/group_admin_shared/<群名>/violations.json（及本 bot 独立退化文件）
      *  · files/localbot/<appid>/group_admin/_stats.json → <gid>.{users:0, hits:0}
-     * 返回 null = 成功，否则是给人看的原因。
+     * 运行期经 BotHost.withGroupAdminResetLock 持 Python `_gm_lock` 执行并同步查 `_gm_names`，
+     * 消除跨语言并发写与未落盘群名导致的漏清表。返回 null = 成功，否则是给人看的原因。
      */
     fun resetViolations(ctx: Context, appid: String, gid: String, groupName: String = ""): String? {
         val key = gid.trim()
         if (key.isBlank()) return "没有群 openid，重置不了"
-        val resolvedName = groupName.trim().ifBlank {
-            GroupNames.load(ctx, appid)[key]?.name.orEmpty().trim()
-        }
-        val emptyViolations = JSONObject().put("users", JSONObject()).toString(2)
-        val targets = LinkedHashSet<File>()
-        if (resolvedName.isNotBlank()) {
-            val sharedRoot = File(BotHost.dataDir(ctx), SHARED_DIR)
-            val slug = groupSlug(resolvedName)
-            if (slug.isNotBlank()) {
-                targets.add(File(File(sharedRoot, slug), VIOLATIONS_FILE))
+        return synchronized(resetLock) {
+            BotHost.withGroupAdminResetLock(ctx, appid, key, groupName) { resolvedFromPy ->
+                val resolvedName = resolvedFromPy.trim()
+                    .ifBlank { GroupNames.load(ctx, appid)[key]?.name.orEmpty().trim() }
+                    .ifBlank { groupNameFromKnownChats(ctx, appid, key) }
+                val emptyViolations = JSONObject().put("users", JSONObject()).toString(2)
+                val targets = LinkedHashSet<File>()
+                if (resolvedName.isNotBlank()) {
+                    val sharedRoot = File(BotHost.dataDir(ctx), SHARED_DIR)
+                    val slug = groupSlug(resolvedName)
+                    if (slug.isNotBlank()) {
+                        targets.add(File(File(sharedRoot, slug), VIOLATIONS_FILE))
+                    }
+                    if (resolvedName != slug && !resolvedName.contains('/') && !resolvedName.contains('\\') &&
+                        resolvedName != "." && resolvedName != ".."
+                    ) {
+                        val rawFile = File(File(sharedRoot, resolvedName), VIOLATIONS_FILE)
+                        if (rawFile.isFile) targets.add(rawFile)
+                    }
+                }
+                val localFile = File(dir(ctx, appid), key.take(64).ifBlank { "nogid" } + "." + VIOLATIONS_FILE)
+                if (localFile.isFile) targets.add(localFile)
+                for (vf in targets) {
+                    if (vf.isFile && !AtomicFile.write(vf, emptyViolations)) {
+                        return@withGroupAdminResetLock "重置失败：写盘没成功"
+                    }
+                }
+                val statsFile = File(dir(ctx, appid), STATS_FILE)
+                val statsObj = if (statsFile.isFile) {
+                    runCatching { JSONObject(statsFile.readText(Charsets.UTF_8)) }.getOrNull() ?: JSONObject()
+                } else {
+                    JSONObject()
+                }
+                statsObj.put(key, JSONObject().put("users", 0).put("hits", 0))
+                if (AtomicFile.write(statsFile, statsObj.toString(2))) null
+                else "重置失败：写盘没成功"
             }
-            if (resolvedName != slug && !resolvedName.contains('/') && !resolvedName.contains('\\') &&
-                resolvedName != "." && resolvedName != ".."
-            ) {
-                val rawFile = File(File(sharedRoot, resolvedName), VIOLATIONS_FILE)
-                if (rawFile.isFile) targets.add(rawFile)
-            }
         }
-        val localFile = File(dir(ctx, appid), key.take(64).ifBlank { "nogid" } + "." + VIOLATIONS_FILE)
-        if (localFile.isFile) targets.add(localFile)
-        for (vf in targets) {
-            if (vf.isFile && !AtomicFile.write(vf, emptyViolations)) {
-                return "重置失败：写盘没成功"
-            }
-        }
-        val statsFile = File(dir(ctx, appid), STATS_FILE)
-        val statsObj = if (statsFile.isFile) {
-            runCatching { JSONObject(statsFile.readText(Charsets.UTF_8)) }.getOrNull() ?: JSONObject()
-        } else {
-            JSONObject()
-        }
-        statsObj.put(key, JSONObject().put("users", 0).put("hits", 0))
-        return if (AtomicFile.write(statsFile, statsObj.toString(2))) null
-        else "重置失败：写盘没成功"
     }
 
     /** 判定方式归一：只认契约里的三个值，其余（含空串）按推荐的 keyword+model。 */

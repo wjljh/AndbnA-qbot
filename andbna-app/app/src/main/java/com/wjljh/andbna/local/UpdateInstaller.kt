@@ -18,7 +18,9 @@ import androidx.core.content.FileProvider
 import com.wjljh.andbna.BuildConfig
 import java.io.File
 import java.io.FileInputStream
+import java.nio.file.Files
 import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipFile
 
@@ -42,9 +44,103 @@ object UpdateInstaller {
 
     private const val TAG = "更新"
 
-    /** 完成通知点下来的动作：MainActivity 收到就校验 + 安装 */
+    /** 完成通知点下来的动作：MainActivity 收到后校验一次性 token 与私有目录文件名再装 */
     const val ACTION_INSTALL = "com.wjljh.andbna.action.UPDATE_INSTALL"
     const val EXTRA_PATH = "path"
+    const val EXTRA_NAME = "apk_name"
+    const val EXTRA_TOKEN = "install_token"
+
+    private const val PREF_PENDING = "andbna_update_install"
+    private const val KEY_TOKEN = "token"
+    private const val KEY_NAME = "name"
+    private const val KEY_SHA256 = "sha256"
+    private val SAFE_APK_NAME = Regex("^[A-Za-z0-9._-]+\\.apk$")
+    private val pendingLock = Any()
+
+    data class PendingInstall(val apk: File, val sha256: String)
+
+    /** 校验是否为合法纯 APK 文件名，拒绝路径分隔符与穿越。 */
+    internal fun isSafeApkName(name: String): Boolean =
+        name.isNotBlank() && SAFE_APK_NAME.matches(name) && !name.contains("..")
+
+    /** 仅接受私有 updateDir 下的非符号链接普通文件，防止外部传入任意路径或符号链接 TOCTOU。 */
+    internal fun resolveTrustedApk(updateDir: File, rawName: String): File? {
+        val name = rawName.trim()
+        if (!isSafeApkName(name)) return null
+        return try {
+            val base = updateDir.canonicalFile
+            val rawFile = File(base, name)
+            if (Files.isSymbolicLink(rawFile.toPath())) return null
+            val canon = rawFile.canonicalFile
+            if (canon.parentFile != base || !canon.isFile) null else canon
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /** 计算文件 SHA-256 十六进制摘要（用于下载后登记与安装前防 TOCTOU 复核）。 */
+    internal fun sha256Hex(file: File): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        FileInputStream(file).use { input ->
+            val buf = ByteArray(16 * 1024)
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                md.update(buf, 0, n)
+            }
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    /** 下载完成登记一次性安装票据（落私有 prefs，跨进程重启仍有效，外部应用无法伪造）。 */
+    fun registerPendingInstall(ctx: Context, apkName: String, sha256: String): String {
+        val bytes = ByteArray(16)
+        SecureRandom().nextBytes(bytes)
+        val token = bytes.joinToString("") { "%02x".format(it) }
+        synchronized(pendingLock) {
+            ctx.getSharedPreferences(PREF_PENDING, Context.MODE_PRIVATE).edit()
+                .putString(KEY_TOKEN, token)
+                .putString(KEY_NAME, apkName.trim())
+                .putString(KEY_SHA256, sha256.lowercase())
+                .commit()
+        }
+        return token
+    }
+
+    /** 校验并消费一次性票据；不匹配或文件不在私有 updateDir 时静默拒绝并记日志。 */
+    fun consumePendingInstall(ctx: Context, name: String, token: String): PendingInstall? {
+        val cleanName = name.trim()
+        val cleanToken = token.trim()
+        if (!isSafeApkName(cleanName) || cleanToken.isBlank()) {
+            Log.w(TAG, "更新：拒绝非法安装请求（文件名或票据无效）")
+            return null
+        }
+        val expectedSha = synchronized(pendingLock) {
+            val sp = ctx.getSharedPreferences(PREF_PENDING, Context.MODE_PRIVATE)
+            val storedToken = sp.getString(KEY_TOKEN, "").orEmpty()
+            val storedName = sp.getString(KEY_NAME, "").orEmpty()
+            val storedSha = sp.getString(KEY_SHA256, "").orEmpty()
+            val match = storedToken.isNotEmpty() &&
+                MessageDigest.isEqual(
+                    storedToken.toByteArray(Charsets.UTF_8),
+                    cleanToken.toByteArray(Charsets.UTF_8),
+                ) &&
+                storedName == cleanName
+            if (!match) return@synchronized null
+            sp.edit().clear().commit()
+            storedSha
+        }
+        if (expectedSha == null) {
+            Log.w(TAG, "更新：拒绝未授权或已过期的安装请求")
+            return null
+        }
+        val apk = resolveTrustedApk(UpdateDownloadService.dir(ctx), cleanName)
+        if (apk == null) {
+            Log.w(TAG, "更新：安装包不在受信任私有目录或为符号链接，已拒绝")
+            return null
+        }
+        return PendingInstall(apk, expectedSha)
+    }
 
     private const val CHANNEL = UpdateDownloadService.CHANNEL
     private const val ID_RESULT = 4803
@@ -107,19 +203,37 @@ object UpdateInstaller {
         return Check(true)
     }
 
-    /** 校验通过才装；不通过就发「更新包校验失败」并停手 */
-    fun verifyAndInstall(ctx: Context, apk: File) {
-        val c = verify(ctx, apk)
+    /** 校验通过才装；强制限定在私有 updateDir 内并在校验前后复核摘要，关闭 TOCTOU 时间窗。 */
+    fun verifyAndInstall(ctx: Context, apk: File, expectedSha256: String = "") {
+        val trusted = resolveTrustedApk(UpdateDownloadService.dir(ctx), apk.name)
+        if (trusted == null || trusted.canonicalPath != runCatching { apk.canonicalPath }.getOrNull()) {
+            Log.w(TAG, "更新：拒绝非受信任路径安装（" + apk.name + "）")
+            notify(ctx, "更新包校验失败", "安装包路径不受信任")
+            return
+        }
+        val preSha = runCatching { sha256Hex(trusted) }.getOrNull()
+        if (preSha == null || (expectedSha256.isNotBlank() && !preSha.equals(expectedSha256, ignoreCase = true))) {
+            Log.w(TAG, "更新：安装包摘要与下载记录不一致，疑似被篡改")
+            notify(ctx, "更新包校验失败", "安装包完整性校验未通过")
+            return
+        }
+        val c = verify(ctx, trusted)
         if (!c.ok) {
             Log.w(TAG, "更新：校验失败（" + c.reason + "）")
             notify(ctx, "更新包校验失败", c.reason)
             return
         }
-        Log.i(TAG, "更新：校验通过（" + apk.name + "，" + apk.length() + " 字节）")
+        val postSha = runCatching { sha256Hex(trusted) }.getOrNull()
+        if (postSha == null || postSha != preSha) {
+            Log.w(TAG, "更新：校验后安装包发生变更，已中止安装")
+            notify(ctx, "更新包校验失败", "安装包在校验期间发生变化")
+            return
+        }
+        Log.i(TAG, "更新：校验通过（" + trusted.name + "，" + trusted.length() + " 字节）")
         when (ModeStore.get(ctx) ?: RunMode.NORMAL) {
-            RunMode.ROOT -> installRoot(ctx, apk)
-            RunMode.ADB -> installAdb(ctx, apk)
-            RunMode.NORMAL -> installNormal(ctx, apk)
+            RunMode.ROOT -> installRoot(ctx, trusted, preSha)
+            RunMode.ADB -> installAdb(ctx, trusted, preSha)
+            RunMode.NORMAL -> installNormal(ctx, trusted)
         }
     }
 
@@ -129,12 +243,17 @@ object UpdateInstaller {
      * `pm install -S <size>` 读 stdin：把 APK 字节从 App 进程灌进 su 里那个 pm。
      * 不带 `-r`：四条校验已保证 versionCode 比已装的新，这是正常升级，不需要强制覆盖。
      */
-    private fun installRoot(ctx: Context, apk: File) {
+    private fun installRoot(ctx: Context, apk: File, expectedSha256: String) {
         val size = apk.length()
         Thread({
             var p: Process? = null
             val out = StringBuilder()
             try {
+                if (Files.isSymbolicLink(apk.toPath()) || sha256Hex(apk) != expectedSha256) {
+                    Log.w(TAG, "更新：root 安装前摘要复核失败")
+                    notify(ctx, "更新包校验失败", "安装包完整性校验未通过")
+                    return@Thread
+                }
                 // timeout 兜底：客户端死了也不留一个卡住的 pm
                 p = ProcessBuilder("su", "-c", "exec timeout -s KILL 180 pm install -S " + size)
                     .redirectErrorStream(true)
@@ -170,9 +289,14 @@ object UpdateInstaller {
     // ── ADB(Shizuku) ────────────────────────────────────────────────────────
 
     /** 同一条 pm install 命令，字节流经 binder 送进 shell 进程（shell 读不到 App 私有目录） */
-    private fun installAdb(ctx: Context, apk: File) {
+    private fun installAdb(ctx: Context, apk: File, expectedSha256: String) {
         Thread({
             try {
+                if (Files.isSymbolicLink(apk.toPath()) || sha256Hex(apk) != expectedSha256) {
+                    Log.w(TAG, "更新：ADB 安装前摘要复核失败")
+                    notify(ctx, "更新包校验失败", "安装包完整性校验未通过")
+                    return@Thread
+                }
                 if (!ShizukuShell.ensureForUse(ctx, waitMs = 4_000L)) {
                     Log.w(TAG, "更新：ADB 通道不可用（" + ShizukuShell.lastError + "）")
                     notify(ctx, "更新失败", "Shizuku 通道不可用：" + ShizukuShell.lastError.ifBlank { "没绑定上" })
@@ -209,6 +333,8 @@ object UpdateInstaller {
                         ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     )
                 }
+                // 引导授权后直接返回，不能继续拉起安装会话顶掉授权设置页
+                return@Thread
             }
             val committed = runCatching { sessionInstall(ctx, apk) }.getOrElse { e ->
                 Log.w(TAG, "更新：PackageInstaller 失败（" + (e.message ?: e.javaClass.simpleName) + "）")
@@ -227,20 +353,27 @@ object UpdateInstaller {
             runCatching { setSize(apk.length()) }
         }
         val id = installer.createSession(params)
-        installer.openSession(id).use { session ->
-            val out = session.openWrite("base.apk", 0L, apk.length())
-            try {
-                FileInputStream(apk).use { it.copyTo(out) }
-                out.flush()
-                session.fsync(out)
-            } finally {
-                runCatching { out.close() }
+        var committed = false
+        try {
+            installer.openSession(id).use { session ->
+                val out = session.openWrite("base.apk", 0L, apk.length())
+                try {
+                    FileInputStream(apk).use { it.copyTo(out) }
+                    out.flush()
+                    session.fsync(out)
+                } finally {
+                    runCatching { out.close() }
+                }
+                val report = Intent(ctx, UpdateInstallReceiver::class.java).setAction(ACTION_INSTALL)
+                val flags = PendingIntent.FLAG_UPDATE_CURRENT or
+                    (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0)
+                val pending = PendingIntent.getBroadcast(ctx, id, report, flags)
+                session.commit(pending.intentSender)
+                committed = true
             }
-            val report = Intent(ctx, UpdateInstallReceiver::class.java).setAction(ACTION_INSTALL)
-            val flags = PendingIntent.FLAG_UPDATE_CURRENT or
-                (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0)
-            val pending = PendingIntent.getBroadcast(ctx, id, report, flags)
-            session.commit(pending.intentSender)
+        } catch (e: Throwable) {
+            if (!committed) runCatching { installer.abandonSession(id) }
+            throw e
         }
         Log.i(TAG, "更新：已提交系统安装")
         return true
@@ -320,16 +453,39 @@ object UpdateInstaller {
     }
 }
 
-/** PackageInstaller 的 commit 回执（结果只进日志；成功时进程通常已被系统杀掉） */
+/** PackageInstaller 的 commit 回执：处理待用户确认弹窗与最终结果 */
 class UpdateInstallReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, -999)
-        val msg = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE).orEmpty()
-        if (status == PackageInstaller.STATUS_SUCCESS) {
-            Log.i("更新", "更新：系统安装完成")
-        } else {
-            Log.w("更新", "更新：系统安装未完成（" + msg.ifBlank { "状态码 $status" } + "）")
-            UpdateInstaller.notify(context, "更新失败", "系统安装器：$msg".ifBlank { "安装被取消" })
+        val msg = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE).orEmpty().trim()
+        when (status) {
+            PackageInstaller.STATUS_PENDING_USER_ACTION -> {
+                val confirm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(Intent.EXTRA_INTENT)
+                }
+                if (confirm == null) {
+                    Log.w("更新", "更新：系统未返回安装确认页 Intent")
+                    UpdateInstaller.notify(context, "更新失败", "无法打开系统安装确认页")
+                    return
+                }
+                runCatching {
+                    context.startActivity(confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                }.onFailure { e ->
+                    Log.w("更新", "更新：拉起系统安装确认页失败（" + (e.message ?: e.javaClass.simpleName) + "）")
+                    UpdateInstaller.notify(context, "更新失败", "拉起系统安装确认页失败：" + (e.message ?: ""))
+                }
+            }
+            PackageInstaller.STATUS_SUCCESS -> {
+                Log.i("更新", "更新：系统安装完成")
+            }
+            else -> {
+                Log.w("更新", "更新：系统安装未完成（" + msg.ifBlank { "状态码 $status" } + "）")
+                val detail = if (msg.isNotBlank()) "系统安装器：$msg" else "安装被取消"
+                UpdateInstaller.notify(context, "更新失败", detail)
+            }
         }
     }
 }

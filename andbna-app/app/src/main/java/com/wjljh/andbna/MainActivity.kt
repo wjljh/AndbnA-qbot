@@ -45,16 +45,25 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
-     * 通知点下来的安装动作：校验（包名 / 版本 / ABI / 签名）→ 按当前模式装。
+     * 通知点下来的安装动作：消费一次性 token + 限定 cacheDir/update 内文件名 → 校验 → 按当前模式装。
      *
      * 放在 Activity 里跑而不是 Service 里：普通模式的 PackageInstaller 要能拉起系统确认页，
      * 「安装未知应用」的引导页也只能从 Activity 起（后台不允许起 Activity）。
      */
     private fun handleUpdateIntent(intent: Intent?) {
         if (intent?.action != UpdateInstaller.ACTION_INSTALL) return
-        val path = intent.getStringExtra(UpdateInstaller.EXTRA_PATH).orEmpty()
-        if (path.isBlank()) return
+        val name = intent.getStringExtra(UpdateInstaller.EXTRA_NAME).orEmpty()
+        val token = intent.getStringExtra(UpdateInstaller.EXTRA_TOKEN).orEmpty()
+        // 立刻消费 Intent，避免配置变更或 Activity 重建重复触发安装
+        intent.action = null
+        intent.removeExtra(UpdateInstaller.EXTRA_NAME)
+        intent.removeExtra(UpdateInstaller.EXTRA_TOKEN)
+        intent.removeExtra(UpdateInstaller.EXTRA_PATH)
+        if (name.isBlank() || token.isBlank()) return
         val app = applicationContext
-        Thread({ UpdateInstaller.verifyAndInstall(app, java.io.File(path)) }, "update-verify").start()
+        Thread({
+            val pending = UpdateInstaller.consumePendingInstall(app, name, token) ?: return@Thread
+            UpdateInstaller.verifyAndInstall(app, pending.apk, pending.sha256)
+        }, "update-verify").start()
     }
 }

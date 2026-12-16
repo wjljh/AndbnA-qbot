@@ -181,9 +181,14 @@ fun BotsPage(
                         AppToast.show("已删除 " + b.appid)
                         scope.launch {
                             bots = withContext(Dispatchers.IO) {
+                                // 删除前先停掉运行中的连接，避免已删 bot 仍留在后台回话与耗电
+                                if (BotHost.pythonReady) {
+                                    BotHost.stopOne(ctx, b.appid, "删除 bot")
+                                }
                                 BotStore.remove(ctx, b.appid)
                                 BotStore.load(ctx)
                             }
+                            pullSnapshot()
                         }
                     }
 
@@ -227,11 +232,14 @@ fun BotsPage(
                                     text = "停止全部",
                                     modifier = Modifier.weight(1f),
                                     onClick = {
-                                        // 先写停顿标记再停服务，看门狗不会把刚停掉的 App 又拉起来
-                                        BotService.stopByUser(ctx)
-                                        BotHost.stopAll()
-                                        scope.launch { pullSnapshot() }
+                                        // 先写停顿标记再停服务，看门狗不会把刚停掉的 App 又拉起来；停 Python 放 IO 避免卡主线程
                                         AppToast.show("已停止")
+                                        scope.launch {
+                                            withContext(Dispatchers.IO) {
+                                                BotService.stopByUser(ctx)
+                                            }
+                                            pullSnapshot()
+                                        }
                                     },
                                 )
                             }

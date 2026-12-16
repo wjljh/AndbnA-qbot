@@ -206,12 +206,49 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
     var openSlot by remember(appid) { mutableStateOf(-1) }
     // 读盘时的原始时段表：保存时用它判断「时段真的改了」，改了才重启 bot
     var slotsBaseline by remember(appid) { mutableStateOf<List<GreetSlot>>(emptyList()) }
+    // 异步加载完成前禁用保存，避免默认值覆写已有配置
+    var ready by remember(appid) { mutableStateOf(false) }
+    var saving by remember(appid) { mutableStateOf(false) }
+    var personaSeq by remember(appid) { mutableStateOf(0) }
+
+    /** 切换人格后联动刷新欢迎语锁定态、内置欢迎语名与问候时段表。 */
+    fun onPersonaSelected(nextPersona: String) {
+        persona = nextPersona
+        val seq = ++personaSeq
+        val wasPreset = preset
+        scope.launch {
+            val pName = presetPersonaName(nextPersona)
+            val isBuiltin = withContext(Dispatchers.IO) { PersonaAssets.isBuiltinName(ctx, nextPersona) }
+            val fixed = if (isBuiltin) {
+                parsePresetSlots(withContext(Dispatchers.IO) { BotHost.presetGreetings(pName) })
+            } else {
+                emptyList()
+            }
+            val words = withContext(Dispatchers.IO) { WordsStore.loadBot(ctx, appid) }
+            if (seq != personaSeq) return@launch
+            welcomeBuiltin = isBuiltin
+            welcomeName = pName
+            openSlot = -1
+            if (isBuiltin && fixed.isNotEmpty()) {
+                preset = true
+                slots = mergeGreetSlots(fixed, words.slots.map { it.toGreetSlot() })
+            } else {
+                preset = false
+                // 从内置切到自定义时释放锁定，只保留含候选文案的自定义时段（避免沿用内置只读文案）
+                if (wasPreset) {
+                    slots = words.slots
+                        .filter { it.lines.any { line -> line.isNotBlank() } }
+                        .map { it.toGreetSlot() }
+                }
+            }
+        }
+    }
 
     // 「自定义…（导入文件）」：OpenDocument(text/*) → files/personas/<安全名>.txt → 直接选中它
     val openPersonaPicker = rememberPersonaImporter(
         onImported = { n ->
             personas = PersonaAssets.listAll(ctx)
-            persona = PersonaAssets.CUSTOM_PREFIX + n
+            onPersonaSelected(PersonaAssets.CUSTOM_PREFIX + n)
             AppToast.show("人格已导入：" + n)
         },
         onMessage = { AppToast.show(it) },
@@ -308,10 +345,12 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
         }
         welcomeName = presetPersonaName(loaded?.persona.orEmpty())
         builtinW = withContext(Dispatchers.IO) { parseBuiltinWelcomes(BotHost.builtinWelcomes()) }
+        ready = true
     }
 
     // 老的 tasks.json「定时任务」已下线：编辑页不再读写它，运行侧也不再执行（见 bot_runner._sched_loop）
     fun saveAll() {
+        if (!ready || saving) return
         // 时段表先在本线程校验 / 归一化：时刻写错、候选空着都不落盘（也不静默丢时段）
         val (normalized, slotErr) = normalizeGreetSlots(slots, preset)
         if (normalized == null) {
@@ -319,8 +358,10 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
             return
         }
         slots = normalized
+        saving = true
         // 读盘 + 写盘（加密、落 JSON）都塞进 IO：点一下保存不该把主线程顶住
         scope.launch {
+            try {
             val saved = withContext(Dispatchers.IO) {
                 val old = BotStore.load(ctx).firstOrNull { it.appid == appid }
                 // 保存前的现值：真变了才重启（并走 1.5 秒合并窗口），每次点保存都断线没人受得了
@@ -445,6 +486,9 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                     else -> "已保存"
                 }
             )
+            } finally {
+                saving = false
+            }
         }
     }
 
@@ -539,12 +583,12 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                     personas = personas,
                     selected = persona,
                     customNames = customNames,
-                    onSelect = { persona = it },
+                    onSelect = { onPersonaSelected(it) },
                     onImport = { openPersonaPicker() },
                     onDeleteCustom = { full ->
                         PersonaAssets.deleteCustom(ctx, full)
                         personas = PersonaAssets.listAll(ctx)
-                        if (persona == full) persona = ""
+                        if (persona == full) onPersonaSelected("")
                         AppToast.show("已删除人格：" + full.removePrefix(PersonaAssets.CUSTOM_PREFIX))
                     },
                     bottomGap = 0.dp,
@@ -853,7 +897,12 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
 
                 // ⑩ 动作：两个胶囊本身有底，不再给它们套一层卡（一卡一行按钮 = 最典型的臃肿）
                 PanelPillRow {
-                    PanelPrimaryButton(text = "保存", onClick = { saveAll() }, modifier = Modifier.weight(1f))
+                    PanelPrimaryButton(
+                        text = "保存",
+                        enabled = ready && !saving,
+                        onClick = { saveAll() },
+                        modifier = Modifier.weight(1f),
+                    )
                     PanelSecondaryButton(text = "返回", onClick = onBack, modifier = Modifier.weight(1f))
                 }
             }

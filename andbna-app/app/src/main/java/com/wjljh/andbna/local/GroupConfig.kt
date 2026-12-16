@@ -90,8 +90,7 @@ object GroupConfig {
     fun save(ctx: Context, appid: String, gid: String, conf: Conf): String? {
         if (gid.isBlank()) return "没有群 openid，写不了"
         if (conf.isDefault) {
-            clear(ctx, appid, gid)
-            return null
+            return if (clear(ctx, appid, gid)) null else "删除默认群配置失败"
         }
         return try {
             dir(ctx, appid).mkdirs()
@@ -105,8 +104,8 @@ object GroupConfig {
                     "owner_member_openid",
                     conf.ownerMemberOpenid?.trim()?.ifBlank { null } ?: JSONObject.NULL,
                 )
-            file(ctx, appid, gid).writeText(o.toString(1), Charsets.UTF_8)
-            null
+            val f = file(ctx, appid, gid)
+            if (AtomicFile.write(f, o.toString(1))) null else "写入 " + f.name + " 失败"
         } catch (e: Exception) {
             e.message ?: e.javaClass.simpleName
         }
@@ -114,8 +113,8 @@ object GroupConfig {
 
     /** 恢复默认（删除覆盖）。 */
     fun clear(ctx: Context, appid: String, gid: String): Boolean = try {
-        file(ctx, appid, gid).delete()
-        true
+        val f = file(ctx, appid, gid)
+        !f.exists() || f.delete()
     } catch (e: Exception) {
         false
     }

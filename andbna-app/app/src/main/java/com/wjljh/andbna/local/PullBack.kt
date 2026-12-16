@@ -57,6 +57,42 @@ object PullBack {
     /** 设置页那个「自动拉回」开关的落盘键（默认开，见 [autoEnabled]） */
     private const val KEY_AUTO = "auto_pull"
 
+    /** PID 白名单：仅接受纯正整数，防止任何非数字内容拼进特权 shell 命令 */
+    private val VALID_PID_RE = Regex("^[1-9][0-9]*$")
+    private val SAFE_PKG_RE = Regex("^[A-Za-z0-9._]+$")
+    private val SAFE_PATH_RE = Regex("^[A-Za-z0-9._/@-]+$")
+
+    internal fun isValidPid(raw: String): Boolean = VALID_PID_RE.matches(raw.trim())
+
+    /**
+     * 特权看门狗脚本与 PID 文件的独占目录（0700），禁止放进外部存储：
+     *  · root 通道：/data/adb/andbna/<pkg>/autopull（root 独占）
+     *  · ADB 通道：/data/local/tmp/andbna/<pkg>/autopull（shell 独占）
+     */
+    internal fun privDirPath(pkg: String, mode: RunMode): String {
+        val safePkg = pkg.trim().takeIf { SAFE_PKG_RE.matches(it) } ?: "com.wjljh.andbna"
+        val base = if (mode == RunMode.ROOT) "/data/adb/andbna" else "/data/local/tmp/andbna"
+        return "$base/$safePkg/autopull"
+    }
+
+    /** 构造校验过 PID 的 kill -0 + /proc/cmdline 探活命令；非法 PID 返回 null 拒绝执行 */
+    internal fun buildKill0Cmd(pid: String): String? {
+        val clean = pid.trim()
+        if (!isValidPid(clean)) return null
+        return "kill -0 $clean 2>/dev/null && tr '\\0' ' ' < /proc/$clean/cmdline 2>/dev/null | grep -q 'autopull/watchdog.sh' && echo alive || echo gone"
+    }
+
+    /** 构造按特权 PID 文件收尾的 shell 片段：校验纯数字且 cmdline 命中 watchdog.sh 才 kill -9，防止 PID 复用误杀 */
+    internal fun buildKillByPidFileSnippet(privPidPath: String): String {
+        val d = "\$"
+        val qPid = sq(privPidPath)
+        return "P=" + d + "(cat $qPid 2>/dev/null | tr -d ' \\t\\r\\n'); " +
+            "case \"" + d + "P\" in ''|*[!0-9]*|0*) P=\"\" ;; esac; " +
+            "[ -n \"" + d + "P\" ] && tr '\\0' ' ' < \"/proc/" + d + "P/cmdline\" 2>/dev/null | grep -q 'autopull/watchdog.sh' && kill -9 \"" + d + "P\" 2>/dev/null"
+    }
+
+    private fun sq(s: String): String = "'" + s.replace("'", "'\"'\"'") + "'"
+
     // ── 对外：状态 ─────────────────────────────────────────────────────────
 
     /** 脚本回报的状态文件（读不到就是默认值，等于「没在跑」） */
@@ -67,6 +103,7 @@ object PullBack {
         val last: Long = 0L,
         val hb: Long = 0L,
         val channel: String = "",
+        val pid: String = "",
     ) {
         /** 心跳够新才算活着（脚本每周期刷一次 hb） */
         val alive: Boolean
@@ -95,7 +132,7 @@ object PullBack {
      * 用户停止全部）。只有「达上限」和「手动关闭」可点，动作用 [Action] 表达。
      */
     fun status(ctx: Context, mode: RunMode): Status {
-        val st = dir(ctx)?.let { readState(it) } ?: State()
+        val st = dir(ctx, mode)?.let { readState(it) } ?: State()
         return when {
             mode == RunMode.NORMAL -> Status("未启用（普通模式）")
             // 设置里关掉优先于通道状态：这是用户自己的决定，不该被写成「未绑定 Shizuku」
@@ -151,17 +188,17 @@ object PullBack {
         app.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit()
             .putBoolean(KEY_AUTO, on).apply()
         if (on) {
-            dir(app)?.let { runCatching { File(it, OFF).delete() } }
+            allDirs(app).forEach { runCatching { File(it, OFF).delete() } }
             // 关着的时候脚本已经退了，它留下的 state/hb 是「尸体」：不清掉的话心跳还新鲜，
             // start() 会以为看门狗还在跑直接 return，开关打开后要等两分钟才真上岗
             clearState(app)
-            // 这个开关就是「自动拉回」的总闸：打开它 = 让它工作，所以顺带清掉「停止全部」留下的
+            // 这个开关就是「自动拉回」的总闸：打开它 = 让它工作，所以顺带清掉「停止全部」的
             // 停顿标记（start() 会因它一次都不 spawn，卡片就永远停在「已暂停（用户停止全部）」）。
             // 想再停：按状态页的「停止」/ Bot 页的「停止全部」，标记会重新写上。
             if (isUserStopped(app)) {
                 app.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit()
                     .putBoolean(KEY_STOPPED, false).apply()
-                dir(app)?.let { runCatching { File(it, PAUSE).delete() } }
+                allDirs(app).forEach { runCatching { File(it, PAUSE).delete() } }
                 log("设置里打开「自动拉回」：清掉「停止全部」的停顿标记")
             }
             log("设置里打开「自动拉回」：立刻开启自动拉回")
@@ -183,8 +220,7 @@ object PullBack {
     fun resumeFromLimit(ctx: Context) {
         val app = ctx.applicationContext
         appCtx = app
-        val d = dir(app)
-        if (d != null) {
+        allDirs(app).forEach { d ->
             runCatching { File(d, STATE).delete() }
             runCatching { File(d, HB).delete() }
             runCatching { File(d, OFF).delete() }
@@ -209,10 +245,14 @@ object PullBack {
         val app = ctx.applicationContext
         app.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit()
             .putBoolean(KEY_STOPPED, stopped).apply()
-        val d = dir(app)
-        if (d != null) {
+        allDirs(app).forEach { d ->
             if (stopped) {
-                runCatching { File(d, PAUSE).writeText("user_stopped=1") }
+                if (d.exists() || d == dir(app)) {
+                    runCatching {
+                        d.mkdirs()
+                        File(d, PAUSE).writeText("user_stopped=1")
+                    }
+                }
             } else {
                 runCatching { File(d, PAUSE).delete() }
                 // 用户重新启动 = 想跑：如果看门狗是「达上限」自己退的，顺手解除停顿让它重新上岗；
@@ -381,8 +421,7 @@ object PullBack {
      * 杀旧脚本必须用**它自己的**通道（root 杀得掉 shell，shell 杀不掉 root）。
      */
     private fun ensureChannel(ctx: Context, mode: RunMode) {
-        val d = dir(ctx) ?: return
-        val st = readState(d)
+        val st = allDirs(ctx).map { readState(it) }.firstOrNull { it.alive } ?: State()
         val want = if (mode == RunMode.ROOT) "root" else "shell"
         val prev = lastMode
         val modeChanged = prev != null && prev != mode
@@ -407,7 +446,7 @@ object PullBack {
 
     /** 通道可用时把看门狗拉起来（已经在跑就什么都不做） */
     private fun start(ctx: Context, mode: RunMode) {
-        val d = dir(ctx) ?: return
+        val d = dir(ctx, mode) ?: return
         val st = readState(d)
         // 「已达上限」是脚本自己下的结论：别重启它，不然上限形同虚设（等用户点「启动全部」再解放）
         if (st.state == "paused" && st.reason == "limit") return
@@ -417,39 +456,31 @@ object PullBack {
         if (aliveNow(d, st)) return
         if (isUserStopped(ctx)) {
             // 用户停过且脚本不在了：标记已经表达了意图，不重新拉起
-            if (!File(d, PAUSE).exists()) runCatching { File(d, PAUSE).writeText("user_stopped=1") }
+            if (!File(d, PAUSE).exists()) {
+                runCatching {
+                    d.mkdirs()
+                    File(d, PAUSE).writeText("user_stopped=1")
+                }
+            }
             return
         }
         d.mkdirs()
+        // 清理旧版本残留在外部存储的脚本与 PID 文件，彻底杜绝外部存储提权面
+        externalDir(ctx)?.let { ext ->
+            runCatching { File(ext, SCRIPT).delete() }
+            runCatching { File(ext, PID).delete() }
+        }
         // 到这里就是「脚本已死」：先把尸体标清楚（state=dead），日志留下死因
         if (st.hb > 0 || st.state != "off") log("看门狗已死（" + deadWhy(d, st) + "）：清掉状态并重新拉起")
         markDead(d, mode, st)
-        val script = File(d, SCRIPT)
-        val text = scriptText(ctx, d, mode)
-        val wrote = runCatching { script.writeText(text) }.isSuccess
-        if (!wrote) {
-            // 目录可能是上一次运行留下的、当前 App 写不进去：让通道按自己的身份重建一次再写
-            val fix = "rm -rf " + d.absolutePath + " && mkdir -p " + d.absolutePath +
-                " && chmod 0777 " + d.absolutePath
-            if (mode == RunMode.ADB) {
-                // 真要把目录重建掉 = 真要用 shell：这时才按需绑定
-                ShizukuShell.ensureForUse(ctx)
-                ShizukuShell.exec(fix)
-            } else {
-                RootHost.sh(fix)
-            }
-            d.mkdirs()
-            if (!runCatching { script.writeText(text) }.isSuccess) {
-                log("看门狗启动失败：脚本写不进去（" + d.absolutePath + "）")
-                return
-            }
-        }
+        val privDir = privDirPath(ctx.packageName, mode)
+        val text = scriptText(ctx, d, mode, privDir)
         runCatching { File(d, OFF).delete() }
-        var ok = spawnOnce(ctx, mode, d, script)
+        var ok = spawnOnce(ctx, mode, d, privDir, text)
         if (!ok) {
             log("看门狗启动失败：pid 不存在，重试一次")
             runCatching { Thread.sleep(1000L) }
-            ok = spawnOnce(ctx, mode, d, script)
+            ok = spawnOnce(ctx, mode, d, privDir, text)
         }
         if (!ok) {
             log("看门狗启动失败：pid 不存在（重试后仍不存在，" + d.absolutePath + "）")
@@ -465,21 +496,30 @@ object PullBack {
      * 起一份新脚本，并且**必须**让它脱离 su / Shizuku 的 shell：父 shell 一退出就跟着死，
      * 正是「App 重启后没有自动上岗」的根本原因。
      *
-     * setsid（新会话、没有控制终端）+ nohup（忽略 SIGHUP）+ 三个流全重定向到文件，
-     * 三者缺一不可：只要 stdin/stdout/stderr 还挂在父 shell 的管道上，父 shell 一退就把它带走。
-     *
-     * 启动后 3 秒内用 kill -0 确认它真活着，不行返回 false（调用方记日志并重试一次）。
+     * 脚本与 PID 文件只落特权独占 0700 目录（不再放进外部存储，也不再 chmod 0777/0666），
+     * 经 Base64 写入临时文件后原子改名并 chmod 0600，杜绝外部应用篡改提权。
      */
-    private fun spawnOnce(ctx: Context, mode: RunMode, d: File, script: File): Boolean {
+    private fun spawnOnce(ctx: Context, mode: RunMode, d: File, privDir: String, scriptBody: String): Boolean {
+        if (!SAFE_PATH_RE.matches(d.absolutePath) || !SAFE_PATH_RE.matches(privDir)) {
+            log("看门狗启动失败：路径含非法字符")
+            return false
+        }
         LogRotate.rotateIfNeeded(File(d, LOGFILE))
         LogRotate.rotateIfNeeded(File(d, RUNLOG))
-        val D = "\$"
-        // 起新脚本前按 pid 文件收掉残留的旧进程（不用 pkill -f：模式串会命中包装它的 sh -c）
-        val cmd = "cd " + d.absolutePath + " && rm -f " + OFF + "; P=" + D + "(cat " +
-            File(d, PID).absolutePath + " 2>/dev/null); [ -n \"" + D + "P\" ] && kill -9 " +
-            D + "P 2>/dev/null; rm -f " + File(d, PID).absolutePath + " " + File(d, HB).absolutePath + "; " +
-            "nohup setsid sh " + script.absolutePath + " </dev/null >>" +
-            File(d, RUNLOG).absolutePath + " 2>&1 & echo spawned"
+        val privScript = "$privDir/$SCRIPT"
+        val privPid = "$privDir/$PID"
+        val b64 = java.util.Base64.getEncoder().encodeToString(scriptBody.toByteArray(Charsets.UTF_8))
+        val killOld = buildKillByPidFileSnippet(privPid)
+        val cmd = "umask 077; " +
+            "mkdir -p " + sq(privDir) + " && chmod 0700 " + sq(privDir) + " && " +
+            "mkdir -p " + sq(d.absolutePath) + " && rm -f " + sq(File(d, OFF).absolutePath) + "; " +
+            killOld + "; " +
+            "rm -f " + sq(privPid) + " " + sq(File(d, HB).absolutePath) + "; " +
+            "printf '%s' " + sq(b64) + " | base64 -d > " + sq("$privScript.tmp") + " && " +
+            "mv -f " + sq("$privScript.tmp") + " " + sq(privScript) + " && " +
+            "chmod 0600 " + sq(privScript) + " && " +
+            "nohup setsid sh " + sq(privScript) + " </dev/null >>" +
+            sq(File(d, RUNLOG).absolutePath) + " 2>&1 & echo spawned"
         runCatching {
             // 起看门狗是「真要用 shell」的场景：ADB 通道到这里才按需绑定（启动时不绑）
             val out = if (mode == RunMode.ADB) {
@@ -490,40 +530,44 @@ object PullBack {
             }
             if (!out.contains("spawned")) log("看门狗启动失败：" + out.trim())
         }
-        // 脚本自己写 pid；3 秒内用 kill -0 验活（state/hb 会被上一份脚本的残留骗过去）
+        // 脚本自己写 pid；3 秒内用 kill -0 + /proc/cmdline 验活（state/hb 会被上一份脚本的残留骗过去）
         val want = if (mode == RunMode.ROOT) "root" else "shell"
         for (i in 1..6) {
             runCatching { Thread.sleep(500L) }
             val pid = pidOf(d)
-            if (pid.isNotBlank() && kill0(pid, want)) return true
+            if (isValidPid(pid) && kill0(pid, want)) return true
         }
         return false
     }
 
     /**
-     * 让看门狗退出（写 off 标记，同时尽量立刻 pkill；通道没了就靠脚本下一轮自己看到标记）。
+     * 让看门狗退出（写 off 标记，同时尽量立刻杀进程；通道没了就靠脚本下一轮自己看到标记）。
      *
      * [via] 指定用哪条通道去杀：换模式时必须用**旧**通道 —— shell 杀不掉 uid 0 的进程，
      * 不然切 root→ADB 时旧脚本会活下来，变成两份同时在跑。为空就按当前模式。
      */
     private fun stop(ctx: Context, reason: String, via: RunMode? = null) {
-        val d = dir(ctx) ?: return
+        val mode = via ?: ModeStore.get(ctx)
+        val d = dir(ctx, mode) ?: return
         // 同一条暂停原因只记一次（脚本退出前心跳还新鲜，下一轮会再来一次，不该重复刷屏）
         val off = File(d, OFF)
         val same = off.exists() && runCatching { off.readText() }.getOrNull() == reason
-        runCatching { off.writeText(reason) }
+        allDirs(ctx).forEach { dirItem ->
+            if (dirItem.exists() || dirItem == d) {
+                runCatching {
+                    dirItem.mkdirs()
+                    File(dirItem, OFF).writeText(reason)
+                }
+            }
+        }
         // 杀进程这一步不能进「同一原因只记一次」的分支：off 内容没变、但进程还在时也得补一刀
         val stillAlive = alive(ctx)
         if (same && !stillAlive) return
-        // 换通道时按「旧」通道去杀：shell 杀不掉 uid 0 的进程，root 谁都杀得掉
-        val mode = via ?: ModeStore.get(ctx)
-        val D = "\$"
-        // 必须 -9：实测 SIGTERM 打不死 mksh 里的看门狗（进程还在，接着和新脚本一起拉回）。
-        // 路径也必须是绝对路径：su / Shizuku 的 cwd 不是这个目录，写相对名会 cat 不到 pid，
-        // 等于什么都没杀（旧脚本存活 = 两份脚本同时拉回）。
-        val pidFile = File(d, PID).absolutePath
-        val cmd = "P=" + D + "(cat " + pidFile + " 2>/dev/null); [ -n \"" + D + "P\" ] && kill -9 " +
-            D + "P 2>/dev/null; pkill -9 -f 'autopull/watch[d]og.sh' 2>/dev/null; echo done"
+        val targetMode = if (mode == RunMode.ROOT) RunMode.ROOT else RunMode.ADB
+        val privPid = privDirPath(ctx.packageName, targetMode) + "/" + PID
+        val cmd = buildKillByPidFileSnippet(privPid) + "; " +
+            "rm -f " + sq(privPid) + "; " +
+            "pkill -9 -f 'autopull/watch[d]og.sh' 2>/dev/null; echo done"
         var killed = false
         runCatching {
             if (mode == RunMode.ADB && ShizukuShell.bound) {
@@ -548,18 +592,19 @@ object PullBack {
      * pid 文件故意留着：start() 起新脚本前会按它再 kill 一次，双保险。
      */
     private fun clearState(ctx: Context) {
-        val d = dir(ctx) ?: return
-        runCatching { File(d, STATE).delete() }
-        runCatching { File(d, HB).delete() }
+        allDirs(ctx).forEach { d ->
+            runCatching { File(d, STATE).delete() }
+            runCatching { File(d, HB).delete() }
+        }
     }
 
     private fun channelReady(): Boolean = ShizukuShell.bound && ShizukuShell.running()
 
-    private fun alive(ctx: Context): Boolean = dir(ctx)?.let { aliveNow(it) } ?: false
+    private fun alive(ctx: Context): Boolean = allDirs(ctx).any { aliveNow(it) }
 
     /**
      * **三重**存活判定（任何一条不成立都算「脚本已死」）：
-     *   ① kill -0 <pid> 成功 —— 进程真的在（心跳能被残留文件骗，进程不会）；
+     *   ① kill -0 <pid> 且 /proc/<pid>/cmdline 命中 watchdog.sh —— 进程真的在；
      *   ② autopull.hb 在 2 个周期（[PERIOD]*2 秒）内更新过 —— 进程在但卡死也算死；
      *   ③ state 是 running（limit / off / dead 这些「尸体状态」都不算活）。
      *
@@ -568,8 +613,8 @@ object PullBack {
     private fun aliveNow(d: File, st: State = readState(d)): Boolean {
         if (st.state != "running") return false
         if (!st.alive) return false
-        val pid = pidOf(d)
-        if (pid.isBlank()) return false
+        val pid = st.pid.ifBlank { pidOf(d) }
+        if (!isValidPid(pid)) return false
         // ADB 通道是按需绑定的：没绑定的时候 kill -0 得先 bind，而「只为确认还活着」不值得
         // 一个新进程（每次进程重启会多留一个 :shell 孤儿）。这种情况退一步只认心跳文件：
         // 心跳 2 个周期内刷过、state 还是 running，就当它活着；真异常会有别的路径去处理。
@@ -577,10 +622,9 @@ object PullBack {
         return kill0(pid, st.channel)
     }
 
-    /** kill -0：进程在不在。走哪条通道看脚本自己报的 channel（root 杀得掉 shell，反之不行） */
+    /** kill -0：进程在不在。严格校验纯数字 PID 后才拼命令，并核对 /proc/cmdline。 */
     private fun kill0(pid: String, channel: String): Boolean {
-        if (pid.isBlank()) return false
-        val cmd = "kill -0 " + pid + " 2>/dev/null && echo alive || echo gone"
+        val cmd = buildKill0Cmd(pid) ?: return false
         val out = runCatching {
             when {
                 channel == "root" && RootHost.hasRoot() -> RootHost.sh(cmd).out
@@ -593,8 +637,14 @@ object PullBack {
         return out.contains("alive")
     }
 
-    private fun pidOf(d: File): String =
-        runCatching { File(d, PID).readText().trim() }.getOrNull().orEmpty()
+    private fun pidOf(d: File): String {
+        val fromState = readState(d).pid
+        if (isValidPid(fromState)) return fromState
+        return runCatching { File(d, PID).readText().trim() }
+            .getOrNull()
+            ?.takeIf { isValidPid(it) }
+            .orEmpty()
+    }
 
     /** 死因（只进日志；UI 只看 state） */
     private fun deadWhy(d: File, st: State): String {
@@ -627,7 +677,20 @@ object PullBack {
 
     // ── 文件通道 ───────────────────────────────────────────────────────────
 
-    private fun dir(ctx: Context): File? = ctx.getExternalFilesDir(null)?.let { File(it, "autopull") }
+    private fun privateDir(ctx: Context): File = File(ctx.filesDir, "autopull")
+
+    private fun externalDir(ctx: Context): File? = ctx.getExternalFilesDir(null)?.let { File(it, "autopull") }
+
+    /**
+     * 状态与标记目录：root 模式全程使用应用私有目录（files/autopull），不碰外部存储；
+     * ADB（shell uid 2000）受 SELinux 限制无法访问 app_data_file，状态/标记退回外部私有目录，
+     * 但脚本与 PID 始终只放 0700 特权目录，外部目录内绝不存放可执行脚本。
+     */
+    private fun dir(ctx: Context, mode: RunMode? = ModeStore.get(ctx)): File? =
+        if (mode == RunMode.ROOT) privateDir(ctx) else externalDir(ctx)
+
+    private fun allDirs(ctx: Context): List<File> =
+        listOfNotNull(privateDir(ctx), externalDir(ctx)).distinctBy { it.absolutePath }
 
     private fun readState(d: File): State {
         val f = File(d, STATE)
@@ -638,13 +701,18 @@ object PullBack {
                 if (i <= 0) null else line.substring(0, i) to line.substring(i + 1)
             }.toMap()
         }.getOrNull() ?: return State()
+        val hb = runCatching {
+            val hf = File(d, HB)
+            if (hf.isFile) hf.readText().trim().toLongOrNull() ?: 0L else 0L
+        }.getOrDefault(0L)
         return State(
             state = m["state"] ?: "off",
             reason = m["reason"] ?: "none",
             count = m["count"]?.toIntOrNull() ?: 0,
             last = m["last"]?.toLongOrNull() ?: 0L,
-            hb = File(d, HB).let { if (it.exists()) it.readText().trim().toLongOrNull() ?: 0L else 0L },
+            hb = hb,
             channel = m["channel"] ?: "",
+            pid = m["pid"]?.trim()?.takeIf { isValidPid(it) }.orEmpty(),
         )
     }
 
@@ -654,12 +722,12 @@ object PullBack {
     // ── 看门狗脚本（ADB / root 共用同一份）────────────────────────────────
 
     /**
-     * 脚本模板。DOLLAR 常量代替 $（Kotlin 原始字符串里 $ 会被当模板插值，没法直接写 shell 变量）。
+     * 脚本模板。§ 代替 $（Kotlin 原始字符串里 $ 会被当模板插值，没法直接写 shell 变量）。
      *
      * 判定只有一条：「应当运行」= 没有用户停顿标记；此时进程不在就 am start 拉回来。
      * 兜底全写在脚本里，App 死没死都不影响判定。
      */
-    private fun scriptText(ctx: Context, d: File, mode: RunMode): String {
+    private fun scriptText(ctx: Context, d: File, mode: RunMode, privDir: String): String {
         val pkg = ctx.packageName
         val channel = if (mode == RunMode.ROOT) "root" else "shell"
         // 拉起日志里写的命令名：「已通过 su 拉起」/「已通过 shell 拉起」，一眼看出走的哪条通道
@@ -668,6 +736,7 @@ object PullBack {
             .replace("@PKG@", pkg)
             .replace("@ACT@", "com.wjljh.andbna.MainActivity")
             .replace("@DIR@", d.absolutePath)
+            .replace("@PRIV_DIR@", privDir)
             .replace("@CH@", channel)
             .replace("@VIA@", via)
             .replace("@PERIOD@", PERIOD.toString())
@@ -678,22 +747,40 @@ object PullBack {
 
     private val TPL: String = """
 #!/system/bin/sh
-# AndbnA 自动拉回看门狗（由 App 生成，每次启用都会覆盖，手改无效）
-PKG=@PKG@
-ACT=@ACT@
-DIR=@DIR@
-CH=@CH@
-LOG=§DIR/autopull.log
-RUNLOG=§DIR/autopull.run.log
+# AndbnA 自动拉回看门狗（由 App 生成并写入特权 0700 目录，每次启用都会覆盖）
+umask 077
+PKG='@PKG@'
+ACT='@ACT@'
+DIR='@DIR@'
+PRIV_DIR='@PRIV_DIR@'
+CH='@CH@'
+LOG="§DIR/autopull.log"
+RUNLOG="§DIR/autopull.run.log"
 LOG_MAX=2097152
-STATE=§DIR/autopull.state
-OFF=§DIR/autopull.off
-PAUSE=§DIR/autopull.pause
-PIDF=§DIR/autopull.pid
-HB=§DIR/autopull.hb
+STATE="§DIR/autopull.state"
+OFF="§DIR/autopull.off"
+PAUSE="§DIR/autopull.pause"
+PIDF="§PRIV_DIR/autopull.pid"
+HB="§DIR/autopull.hb"
 PERIOD=@PERIOD@
 MAX=@MAX@
 WIN=@WIN@
+
+APP_UG=""
+if [ "§CH" = "root" ]; then
+  APP_UG=§(stat -c '%u:%g' "§DIR" 2>/dev/null)
+fi
+
+fix_perm() {
+  if [ "§CH" = "root" ]; then
+    if [ -n "§APP_UG" ]; then
+      chown "§APP_UG" "§@" 2>/dev/null
+      chmod 0600 "§@" 2>/dev/null
+    else
+      chmod 0644 "§@" 2>/dev/null
+    fi
+  fi
+}
 
 COUNT=0
 SINCE=0
@@ -702,19 +789,20 @@ REASON=none
 PAUSE_SEEN=0
 ALIVE=0
 
+mkdir -p "§PRIV_DIR" && chmod 0700 "§PRIV_DIR" 2>/dev/null
 echo §§ > "§PIDF"
+chmod 0600 "§PIDF" 2>/dev/null
 : >> "§LOG" 2>/dev/null
-# 日志文件是 shell 建的：放开写权限，App 侧才能把同一行「自动拉回：…」也写进来
-chmod 0666 "§LOG" 2>/dev/null
+fix_perm "§LOG"
 date +%s > "§HB"
-chmod 0666 "§HB" 2>/dev/null
+fix_perm "§HB"
 
 rotate_log() {
   [ -f "§1" ] || return
   SZ=§(wc -c < "§1" 2>/dev/null)
   if [ -n "§SZ" ] && [ "§SZ" -ge "§LOG_MAX" ] 2>/dev/null; then
     mv -f "§1" "§1.1" 2>/dev/null || : > "§1"
-    chmod 0666 "§1.1" 2>/dev/null
+    fix_perm "§1.1"
   fi
 }
 
@@ -724,7 +812,7 @@ cap_runlog() {
   if [ -n "§SZ" ] && [ "§SZ" -ge "§LOG_MAX" ] 2>/dev/null; then
     cp -f "§RUNLOG" "§RUNLOG.1" 2>/dev/null
     : > "§RUNLOG" 2>/dev/null
-    chmod 0666 "§RUNLOG" "§RUNLOG.1" 2>/dev/null
+    fix_perm "§RUNLOG" "§RUNLOG.1"
   fi
 }
 
@@ -732,7 +820,7 @@ al() {
   rotate_log "§LOG"
   echo "§(date '+%m-%d %H:%M:%S') 自动拉回：§1" >> "§LOG"
   /system/bin/log -t AndbnA "自动拉回：§1" >/dev/null 2>&1
-  chmod 0666 "§LOG" 2>/dev/null
+  fix_perm "§LOG"
 }
 
 write_state() {
@@ -744,30 +832,31 @@ write_state() {
     echo "last=§LAST"
     echo "channel=§CH"
     echo "pid=§§"
-  } > "§STATE"
-  chmod 0666 "§STATE" 2>/dev/null
+  } > "§STATE.tmp" && mv -f "§STATE.tmp" "§STATE"
+  fix_perm "§STATE"
 }
 
 al "看门狗已启动（§CH 通道，周期 §{PERIOD}s，§((WIN/60)) 分钟内最多 §MAX 次）"
 write_state running
 
 while :; do
-  # 同一时刻只允许一份看门狗：pid 文件里不是自己就退出（后起的赢）
+  # 同一时刻只允许一份看门狗：特权目录里的 pid 文件不是自己就退出（后起的赢）
   if [ -f "§PIDF" ]; then
-    OTH=§(cat "§PIDF" 2>/dev/null)
+    OTH=§(cat "§PIDF" 2>/dev/null | tr -d ' \t\r\n')
+    case "§OTH" in ''|*[!0-9]*|0*) OTH="" ;; esac
     if [ -n "§OTH" ] && [ "§OTH" != "§§" ]; then
       al "检测到新的看门狗（pid §OTH），本进程退出"
       exit 0
     fi
   fi
-  # 活下来就每轮抢注一次：外面（设置页关掉 / 换模式）永远按 pid 文件杀得掉这一个
+  # 活下来就每轮抢注一次：外面（设置页关掉 / 换模式）永远按特权 pid 文件杀得掉这一个
   echo §§ > "§PIDF"
-  chmod 0666 "§PIDF" 2>/dev/null
+  chmod 0600 "§PIDF" 2>/dev/null
   if [ -f "§OFF" ]; then
     REASON=off
     write_state paused
     rm -f "§PIDF"
-    al "看门狗已停止（§(cat "§OFF" 2>/dev/null)）"
+    al "看门狗已停止（收到停用标记）"
     exit 0
   fi
   if [ -f "§PAUSE" ]; then
@@ -835,6 +924,7 @@ while :; do
   fi
   cap_runlog
   date +%s > "§HB"
+  fix_perm "§HB"
   sleep "§PERIOD"
 done
 """

@@ -17,6 +17,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -60,6 +61,14 @@ object BackupIO {
     /** 每个 bot 目录里归备份管的文件 */
     private val BOT_FILES = listOf("phrases.json", "greetings.json", "tasks.json", "memory.json")
 
+    /** 自动备份/回滚额外保护的人格落盘文件 */
+    private val BOT_PERSONA_FILES = listOf("persona.txt", "persona_name.txt", PersonaAssets.META)
+
+    /** AppID 白名单：拒绝路径分隔符、.. 等路径穿越字符 */
+    private val VALID_APPID_RE = Regex("^[A-Za-z0-9_-]{1,64}$")
+
+    internal fun isValidAppid(appid: String): Boolean = VALID_APPID_RE.matches(appid.trim())
+
     private val BOT_KEYS = mapOf(
         "phrases.json" to "phrases",
         "greetings.json" to "greetings",
@@ -94,7 +103,20 @@ object BackupIO {
 
     private fun log(msg: String) = Log.i(TAG, PREFIX + msg)
 
-    private fun botDir(ctx: Context, appid: String): File = File(BotHost.dataDir(ctx), appid)
+    private fun botDir(ctx: Context, appid: String): File {
+        val clean = appid.trim()
+        if (!isValidAppid(clean)) throw IllegalArgumentException("非法 appid：$clean")
+        val base = BotHost.dataDir(ctx).canonicalFile
+        val dir = File(base, clean).canonicalFile
+        if (dir.parentFile != base) throw IllegalArgumentException("appid 路径越界：$clean")
+        return dir
+    }
+
+    private fun writeOrThrow(f: File, text: String) {
+        if (!AtomicFile.write(f, text)) {
+            throw IOException("写入 " + f.name + " 失败")
+        }
+    }
 
     // ── 导出 ────────────────────────────────────────────────────────────
 
@@ -139,6 +161,9 @@ object BackupIO {
                 .put("enabled", b.enabled)
                 .put("persona", b.persona)
                 .put("use_global_llm", b.useGlobalLlm)
+                .put("judge_level_override", b.judgeLevelOverride)
+                .put("reply_delay_min_ms", b.replyDelayMinMs)
+                .put("reply_delay_max_ms", b.replyDelayMaxMs)
                 .put("secret", PLACEHOLDER)
             jsonOf(File(dir, "phrases.json"))?.let { o.put("phrases", it) }
             jsonOf(File(dir, "greetings.json"))?.let { o.put("greetings", it) }
@@ -266,8 +291,19 @@ object BackupIO {
         for (i in 0 until botsRaw.length()) {
             val o = botsRaw.optJSONObject(i)
                 ?: return fail("bots 第 " + (i + 1) + " 项不是对象（结构不完整）")
-            if (o.optString("appid").trim().isBlank()) {
+            val id = o.optString("appid").trim()
+            if (id.isBlank()) {
                 return fail("bots 第 " + (i + 1) + " 项缺少 appid（结构不完整）")
+            }
+            if (!isValidAppid(id)) {
+                return fail("bots 第 " + (i + 1) + " 项 appid 非法（只允许字母、数字、下划线与短横线）")
+            }
+            val pName = o.optString("persona", "").trim()
+            if (PersonaAssets.isCustom(pName)) {
+                val stem = pName.removePrefix(PersonaAssets.CUSTOM_PREFIX).trim()
+                if (stem.contains('/') || stem.contains('\\') || stem.contains("..") || stem.contains('\u0000')) {
+                    return fail("bots 第 " + (i + 1) + " 项 persona 名称含非法路径字符")
+                }
             }
             bots.add(o)
         }
@@ -327,20 +363,35 @@ object BackupIO {
     fun applyPlan(ctx: Context, plan: Plan, replace: Boolean): Result {
         val mode = if (replace) "替换" else "合并"
         log("开始写入（" + mode + " 模式）")
+        val appids = plan.bots.map { it.optString("appid").trim() }.filter { isValidAppid(it) }
+        val existingIds = BotStore.load(ctx).map { it.appid }.filter { isValidAppid(it) }
+        val affectedIds = (appids + if (replace) existingIds else emptyList()).distinct()
+        // 写盘前先停受影响及替换模式被移除的运行中 bot，防止 Python 回写覆盖导入文件或遗留僵尸连接
+        val wasRunning = if (BotHost.pythonReady) {
+            affectedIds.filter { BotHost.isBotRunning(it) }.toSet()
+        } else {
+            emptySet()
+        }
+        wasRunning.forEach { id -> BotHost.stopOne(ctx, id, "配置导入") }
+
         val auto = try {
             autoBackup(ctx, mode + " 模式导入前自动备份")
         } catch (e: Exception) {
             val why = e.message ?: e.javaClass.simpleName
+            wasRunning.forEach { id -> BotHost.startOne(ctx, id, "配置导入恢复") }
             log("导入中止：自动备份失败（" + why + "），现有数据未改动")
             return Result(false, "导入中止：自动备份失败（" + why + "），现有数据未改动")
         }
         log("已备份现有数据到 files/" + auto.name + "/")
-        val appids = plan.bots.map { it.optString("appid").trim() }.filter { it.isNotBlank() }
         try {
             writeAll(ctx, plan, replace)
         } catch (e: Throwable) {
             val why = e.message ?: e.javaClass.simpleName
             val rolled = rollback(ctx, auto)
+            if (BotHost.pythonReady) {
+                BotHost.pushRuntimeConfig(ctx)
+                wasRunning.forEach { id -> BotHost.startOne(ctx, id, "配置导入回滚") }
+            }
             if (rolled) {
                 log("导入失败：" + why + "；已回滚到导入前状态")
                 return Result(false, "导入失败：" + why + "（已回滚，现有数据没变）")
@@ -348,8 +399,19 @@ object BackupIO {
             log("导入失败：" + why + "；回滚没成功，备份在 files/" + auto.name)
             return Result(false, "导入失败：" + why + "（回滚失败，备份在 files/" + auto.name + "）")
         }
-        // 受影响的 bot 逐个重启（没在跑就返回空串，不会替用户拉起）
-        val notes = appids.mapNotNull { id -> BotHost.restartOne(ctx, id, "配置导入").takeIf { it.isNotBlank() } }
+        // 先推新运行时配置再重启原本在跑且导入后仍启用的 bot
+        val notes = ArrayList<String>()
+        if (BotHost.pythonReady) {
+            BotHost.pushRuntimeConfig(ctx)
+            val afterById = BotStore.load(ctx).associateBy { it.appid }
+            for (id in appids) {
+                val b = afterById[id] ?: continue
+                if (id in wasRunning && b.enabled && b.secret.isNotBlank()) {
+                    val r = BotHost.startOne(ctx, id, "配置导入")
+                    if (r.isNotBlank()) notes.add("$id:$r")
+                }
+            }
+        }
         val note = if (notes.isEmpty()) "无需重启（受影响的 bot 都没在跑）" else notes.joinToString(" · ")
         val summary = plan.bots.size.toString() + " 个 bot / " + plan.memories + " 条对话 / " +
             plan.sessions + " 个会话 / " + plan.personaCount + " 个人格"
@@ -369,9 +431,15 @@ object BackupIO {
             plan.personas.forEach { p ->
                 val name = safeName(p.optString("name"))
                 if (name.isBlank()) return@forEach
-                AtomicFile.write(File(dir, name + ".txt"), p.optString("content", "").trimEnd() + "\n")
+                val txtFile = PersonaAssets.resolveCustomFile(dir, name, ".txt")
+                    ?: throw IOException("人格名非法：" + name)
+                writeOrThrow(txtFile, p.optString("content", "").trimEnd() + "\n")
                 val orig = p.optString("original", "").trim()
-                if (orig.isNotBlank()) AtomicFile.write(File(dir, name + ".orig"), orig)
+                if (orig.isNotBlank()) {
+                    val origFile = PersonaAssets.resolveCustomFile(dir, name, ".orig")
+                        ?: throw IOException("人格侧车名非法：" + name)
+                    writeOrThrow(origFile, orig)
+                }
                 written++
             }
             log("人格文件已写入：files/personas/ 下 " + written + " 个")
@@ -391,23 +459,30 @@ object BackupIO {
             }
             out
         }
-        BotStore.save(ctx, merged)
+        if (!BotStore.save(ctx, merged, clearStaleBackup = replace)) {
+            throw IOException("写入 localbots.json 失败")
+        }
         log("bot 清单已写入：" + merged.size + " 条（" + (if (replace) "替换" else "合并") + " 模式）")
 
         // ③ 每个 bot 自己的数据文件
         for (p in plan.bots) {
             val appid = p.optString("appid").trim()
-            if (appid.isBlank()) continue
+            if (!isValidAppid(appid)) throw IOException("非法 appid：" + appid)
             val dir = botDir(ctx, appid).apply { mkdirs() }
             for (fileName in BOT_FILES) {
                 val v = p.opt(BOT_KEYS.getValue(fileName)) ?: continue
                 if (v == JSONObject.NULL) continue
-                AtomicFile.write(File(dir, fileName), asText(v))
+                writeOrThrow(File(dir, fileName), asText(v))
             }
             // persona.txt / persona_name.txt 跟着人格名重写（重启后立刻读到新正文）
             val persona = p.optString("persona", "")
-            if (persona.isNotBlank() && !PersonaAssets.writeTo(ctx, persona, dir)) {
-                log("人格正文没写进 " + appid + "（" + persona + " 读不到，可能是内置档缺失）")
+            if (persona.isNotBlank()) {
+                val readable = PersonaAssets.readText(ctx, persona) != null
+                if (readable && !PersonaAssets.writeTo(ctx, persona, dir)) {
+                    throw IOException("写入 " + appid + " 人格正文失败")
+                } else if (!readable) {
+                    log("人格正文没写进 " + appid + "（" + persona + " 读不到，可能是内置档缺失或名称非法）")
+                }
             }
         }
 
@@ -424,6 +499,21 @@ object BackupIO {
         enabled = p.optBoolean("enabled", false),
         name = p.optString("name", ""),
         useGlobalLlm = p.optBoolean("use_global_llm", true),
+        judgeLevelOverride = if (p.has("judge_level_override")) {
+            LocalBot.normJudge(p.optString("judge_level_override", ""))
+        } else {
+            old?.judgeLevelOverride.orEmpty()
+        },
+        replyDelayMinMs = if (p.has("reply_delay_min_ms")) {
+            p.optInt("reply_delay_min_ms", 0).coerceAtLeast(0)
+        } else {
+            old?.replyDelayMinMs ?: 0
+        },
+        replyDelayMaxMs = if (p.has("reply_delay_max_ms")) {
+            p.optInt("reply_delay_max_ms", 0).coerceAtLeast(0)
+        } else {
+            old?.replyDelayMaxMs ?: 0
+        },
         secretBroken = old?.secretBroken ?: false,
         secretRaw = old?.secretRaw.orEmpty(),
     )
@@ -473,15 +563,15 @@ object BackupIO {
         }
         val tasks = g.opt("tasks")
         if (tasks != null && tasks != JSONObject.NULL) {
-            AtomicFile.write(File(BotHost.dataDir(ctx), "tasks.json"), asText(tasks))
+            writeOrThrow(File(BotHost.dataDir(ctx), "tasks.json"), asText(tasks))
         }
     }
 
     // ── 自动备份 / 回滚 ─────────────────────────────────────────────────
 
     /**
-     * 把导入会碰到的文件整份镜像到 files/backup-auto-<时间戳>/（相对路径不变）。
-     * manifest.json 记下「当时存在哪些文件」，回滚时据此还原、并删掉导入新建的那些。
+     * 把导入会碰到的文件与全局配置快照整份镜像到 files/backup-auto-<时间戳>/（相对路径不变）。
+     * 任一文件复制失败立即抛异常中止导入，避免不完整 manifest 在回滚时误删原文件。
      */
     fun autoBackup(ctx: Context, reason: String): File {
         val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
@@ -491,7 +581,7 @@ object BackupIO {
             dir = File(ctx.filesDir, AUTO_PREFIX + stamp + "-" + seq)
             seq++
         }
-        if (!dir.mkdirs() && !dir.isDirectory) throw IllegalStateException("建不了备份目录")
+        if (!dir.mkdirs() && !dir.isDirectory) throw IOException("建不了备份目录")
         val existed = JSONArray()
         managedPaths(ctx).forEach { rel ->
             val src = File(ctx.filesDir, rel)
@@ -502,21 +592,37 @@ object BackupIO {
                 src.copyTo(dst, overwrite = true)
                 existed.put(rel)
             } catch (e: Exception) {
-                Log.w(TAG, PREFIX + "复制 " + rel + " 没成功：" + (e.message ?: ""))
+                // 复制失败绝不能吞掉：否则 manifest 缺项会导致 rollback 反向删除原文件
+                throw IOException("复制 " + rel + " 失败：" + (e.message ?: e.javaClass.simpleName), e)
             }
         }
-        File(dir, "manifest.json").writeText(
+        val prefsSnap = JSONObject()
+            .put("llm_api", ctx.llmApi)
+            .put("llm_model", ctx.llmModel)
+            .put("llm_vision_model", ctx.llmVisionModel)
+            .put("llm_reasoning_effort", ctx.llmReasoningEffort)
+            .put("llm_judge_model", ctx.llmJudgeModel)
+            .put("llm_summary_model", ctx.llmSummaryModel)
+            .put("llm_context_window", ctx.llmContextWindow)
+            .put("llm_judge_level", ctx.llmJudgeLevel)
+            .put("name_hit_as_call", ctx.nameHitAsCall)
+            .put("web_search_enabled", ctx.webSearchEnabled)
+            .put("running_notification", RunNotification.enabled(ctx))
+            .put("auto_pull", PullBack.autoEnabled(ctx))
+            .put("mode", ModeStore.get(ctx)?.key ?: "")
+        writeOrThrow(File(dir, "prefs_snapshot.json"), prefsSnap.toString(2))
+        writeOrThrow(
+            File(dir, "manifest.json"),
             JSONObject()
                 .put("created_at", stamp)
                 .put("reason", reason)
                 .put("paths", existed)
                 .toString(2),
-            Charsets.UTF_8,
         )
         return dir
     }
 
-    /** 从自动备份回滚：备份里有就拷回去，备份里本来没有（导入新建的）就删掉 */
+    /** 从自动备份回滚：备份里有就拷回去，备份里本来没有（导入新建的）就删掉，同时恢复 prefs 快照 */
     private fun rollback(ctx: Context, dir: File): Boolean {
         val existed = try {
             JSONObject(File(dir, "manifest.json").readText(Charsets.UTF_8)).optJSONArray("paths") ?: JSONArray()
@@ -528,11 +634,14 @@ object BackupIO {
         var ok = true
         keep.forEach { rel ->
             try {
-                File(dir, rel).copyTo(File(ctx.filesDir, rel), overwrite = true)
+                val dst = File(ctx.filesDir, rel)
+                dst.parentFile?.mkdirs()
+                File(dir, rel).copyTo(dst, overwrite = true)
             } catch (e: Exception) {
                 ok = false
             }
         }
+        BotStore.invalidateCache()
         managedPaths(ctx).forEach { rel ->
             if (!keep.contains(rel)) {
                 try {
@@ -542,16 +651,46 @@ object BackupIO {
                 }
             }
         }
+        val prefsFile = File(dir, "prefs_snapshot.json")
+        if (prefsFile.isFile) {
+            runCatching {
+                val ps = JSONObject(prefsFile.readText(Charsets.UTF_8))
+                ctx.llmApi = ps.optString("llm_api", ctx.llmApi)
+                ctx.llmModel = ps.optString("llm_model", ctx.llmModel)
+                ctx.llmVisionModel = ps.optString("llm_vision_model", ctx.llmVisionModel)
+                ctx.llmReasoningEffort = ps.optString("llm_reasoning_effort", ctx.llmReasoningEffort)
+                ctx.llmJudgeModel = ps.optString("llm_judge_model", ctx.llmJudgeModel)
+                ctx.llmSummaryModel = ps.optString("llm_summary_model", ctx.llmSummaryModel)
+                ctx.llmContextWindow = ps.optString("llm_context_window", ctx.llmContextWindow)
+                ctx.llmJudgeLevel = ps.optString("llm_judge_level", ctx.llmJudgeLevel)
+                ctx.nameHitAsCall = ps.optBoolean("name_hit_as_call", ctx.nameHitAsCall)
+                ctx.webSearchEnabled = ps.optBoolean("web_search_enabled", ctx.webSearchEnabled)
+                if (ps.has("running_notification")) {
+                    val on = ps.optBoolean("running_notification", true)
+                    if (RunNotification.enabled(ctx) != on) RunNotification.set(ctx, on)
+                }
+                if (ps.has("auto_pull")) {
+                    val on = ps.optBoolean("auto_pull", true)
+                    if (PullBack.autoEnabled(ctx) != on) PullBack.setAutoEnabled(ctx, on)
+                }
+                RunMode.of(ps.optString("mode", "").trim())?.let { m ->
+                    if (ModeStore.get(ctx) != m) ModeStore.set(ctx, m)
+                }
+            }.onFailure { ok = false }
+        }
+        BotStore.invalidateCache()
         log(if (ok) "已回滚（files/" + dir.name + "/）" else "回滚完成但有文件没还原（files/" + dir.name + "/）")
         return ok
     }
 
     /** 归备份管的文件（相对 files/ 的路径） */
     private fun managedPaths(ctx: Context): List<String> {
-        val out = mutableListOf("localbots.json", "localbot/llm.json", "localbot/tasks.json")
+        val out = LinkedHashSet<String>()
+        out.addAll(listOf("localbots.json", "localbot/llm.json", "localbot/tasks.json"))
         try {
-            BotStore.load(ctx).map { it.appid }.filter { it.isNotBlank() }.forEach { id ->
+            BotStore.load(ctx).map { it.appid }.filter { isValidAppid(it) }.forEach { id ->
                 BOT_FILES.forEach { out.add("localbot/" + id + "/" + it) }
+                BOT_PERSONA_FILES.forEach { out.add("localbot/" + id + "/" + it) }
             }
         } catch (e: Exception) {
         }
@@ -561,7 +700,7 @@ object BackupIO {
             }
         } catch (e: Exception) {
         }
-        return out
+        return out.toList()
     }
 
     // ── 小工具 ─────────────────────────────────────────────────────────
@@ -644,10 +783,10 @@ object BackupIO {
         else -> bytes.toString() + " 字节"
     }
 
-    /** 人格档名：与 PersonaAssets 导入时同一套安全字符（路径分隔符与保留字符换成 _） */
-    private fun safeName(raw: String): String = raw.trim()
+    /** 人格档名：与 PersonaAssets 导入时同一套安全字符（路径分隔符含反斜杠与保留字符换成 _） */
+    internal fun safeName(raw: String): String = raw.trim()
         .removePrefix(PersonaAssets.CUSTOM_PREFIX)
-        .replace(Regex("[\\/:*?\"<>|\u0000-\u001f]"), "_")
+        .replace(Regex("[\\\\/:*?\"<>|\\u0000-\\u001f]"), "_")
         .replace(Regex("\\s+"), " ")
         .trim()
         .trim('.')

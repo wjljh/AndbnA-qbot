@@ -97,6 +97,22 @@ object BotStore {
 
     private const val TAG = "BotStore"
 
+    private val storeLock = Any()
+
+    private data class LoadCache(
+        val path: String,
+        val mtime: Long,
+        val size: Long,
+        val bots: List<LocalBot>,
+    )
+
+    @Volatile
+    private var loadCache: LoadCache? = null
+
+    internal fun invalidateCache() {
+        synchronized(storeLock) { loadCache = null }
+    }
+
     /** 「群里自动接话」按 bot 覆盖的落盘键（值 = {appid: "1"/"0"}，缺键 = 跟随全局）。 */
     const val KEY_AUTOCHAT_OVERRIDE = "group_autochat_override"
 
@@ -181,16 +197,24 @@ object BotStore {
             .filter { it.isFile }
     }
 
-    internal fun loadFromDir(filesDir: File): List<LocalBot> {
+    internal fun loadFromDir(filesDir: File): List<LocalBot> = synchronized(storeLock) {
         val f = file(filesDir)
+        if (f.isFile) {
+            val cached = loadCache
+            if (cached != null &&
+                cached.path == f.absolutePath &&
+                cached.mtime == f.lastModified() &&
+                cached.size == f.length()
+            ) {
+                return@synchronized ArrayList(cached.bots)
+            }
+        }
         val primary = readRoster(f)
         var chosen = primary
         var recovered = false
 
-        val primaryAllSecretsEmpty = primary != null && primary.bots.isNotEmpty() && !primary.hasAnySecret
-        if (primary == null || primaryAllSecretsEmpty) {
-            // 主文件损坏或所有 secret 全空时，按 .bak → 最新 backup-auto-* 寻找含非空 secret 的副本，
-            // 避免全空主文件或全空副本盖掉还留着密文的好副本
+        if (primary == null) {
+            // 主文件损坏或缺失时，按 .bak → 最新 backup-auto-* 寻找可用副本
             val sources = ArrayList<File>()
             sources.add(bakFile(filesDir))
             sources.addAll(backupRosters(filesDir))
@@ -207,8 +231,47 @@ object BotStore {
             if (withSecret != null) {
                 chosen = withSecret
                 recovered = true
-            } else if (primary == null && firstParseable != null) {
+            } else if (firstParseable != null) {
                 chosen = firstParseable
+                recovered = true
+            }
+        } else if (primary.bots.isNotEmpty() && !primary.hasAnySecret) {
+            // 仅按同 AppID 交集定向补回缺失密钥，绝不整表用旧 .bak 覆写替换导入或新建的无密钥新清单
+            val needIds = primary.bots.map { it.appid }.filter { it.isNotBlank() }.toSet()
+            val backupById = HashMap<String, LocalBot>()
+            var backupHadPlaintext = false
+            val sources = ArrayList<File>()
+            sources.add(bakFile(filesDir))
+            sources.addAll(backupRosters(filesDir))
+            for (src in sources) {
+                val r = readRoster(src) ?: continue
+                if (!r.hasAnySecret) continue
+                for (b in r.bots) {
+                    if (b.appid in needIds && b.appid !in backupById && (b.secret.isNotBlank() || b.secretBroken)) {
+                        backupById[b.appid] = b
+                        if (r.hadPlaintext) backupHadPlaintext = true
+                    }
+                }
+                if (backupById.size == needIds.size) break
+            }
+            if (backupById.isNotEmpty()) {
+                val patched = primary.bots.map { b ->
+                    val hit = backupById[b.appid]
+                    if (hit != null && b.secret.isBlank() && !b.secretBroken) {
+                        b.copy(
+                            secret = hit.secret,
+                            secretBroken = hit.secretBroken,
+                            secretRaw = hit.secretRaw,
+                        )
+                    } else {
+                        b
+                    }
+                }
+                chosen = RosterRead(
+                    bots = patched,
+                    hadPlaintext = primary.hadPlaintext || backupHadPlaintext,
+                    hasAnySecret = true,
+                )
                 recovered = true
             }
         }
@@ -226,10 +289,14 @@ object BotStore {
         } else if (hadPlaintext) {
             Log.w(TAG, "密钥库当前不可用，暂缓旧明文加密回写")
         }
-        return out
+        // 文件正常且无待重试的损坏密文/明文迁移时缓存结果，避免 StatusPage 高频轮询反复触发 TEE 解密
+        if (f.isFile && !hadPlaintext && out.none { it.secretBroken }) {
+            loadCache = LoadCache(f.absolutePath, f.lastModified(), f.length(), out.toList())
+        }
+        out
     }
 
-    fun load(ctx: Context): List<LocalBot> {
+    fun load(ctx: Context): List<LocalBot> = synchronized(storeLock) {
         val out = ArrayList<LocalBot>(loadFromDir(ctx.filesDir))
         // 从旧版单条 prefs 迁移一次
         if (out.isEmpty()) {
@@ -249,29 +316,42 @@ object BotStore {
                 save(ctx, out)
             }
         }
-        return out
+        out
     }
 
-    internal fun saveToDir(filesDir: File, bots: List<LocalBot>) {
+    internal fun saveToDir(
+        filesDir: File,
+        bots: List<LocalBot>,
+        clearStaleBackup: Boolean = false,
+    ): Boolean = synchronized(storeLock) {
+        loadCache = null
         val main = file(filesDir)
+        val bak = bakFile(filesDir)
         val existing = inspectRawFile(main)
-        // 写新内容前，只把「上一份可解析且至少有一条非空 secret」的旧主文件复制到 .bak，
-        // 绝不把刚写的新内容写进 .bak，也绝不用全空主文件覆盖 .bak 里的好副本
-        if (existing != null && existing.hasAnySecret) {
-            AtomicFile.write(bakFile(filesDir), existing.text)
+        val newHasSecret = bots.any { it.secret.isNotBlank() || it.secretBroken }
+        val newIds = bots.map { it.appid }.filter { it.isNotBlank() }.toSet()
+        val overlapsExistingSecret = existing != null && existing.rawSecretsByAppid.keys.any { it in newIds }
+        if (clearStaleBackup && !newHasSecret && !overlapsExistingSecret) {
+            // 替换模式导入全新无密钥清单时清掉陈旧 .bak，避免后续误恢复旧清单
+            runCatching { if (bak.exists()) bak.delete() }
+        } else if (existing != null && existing.hasAnySecret) {
+            // 写新内容前，只把「上一份可解析且至少有一条非空 secret」的旧主文件复制到 .bak，
+            // 绝不把刚写的新内容写进 .bak，也绝不用全空主文件覆盖 .bak 里的好副本
+            AtomicFile.write(bak, existing.text)
         }
         val arr = JSONArray()
         val rawById = existing?.rawSecretsByAppid.orEmpty()
         bots.forEach { arr.put(it.toJson(fallbackRaw = rawById[it.appid].orEmpty())) }
         val text = arr.toString(2)
-        AtomicFile.write(main, text)
+        val ok = AtomicFile.write(main, text)
+        loadCache = null
+        ok
     }
 
-    fun save(ctx: Context, bots: List<LocalBot>) {
-        saveToDir(ctx.filesDir, bots)
-    }
+    fun save(ctx: Context, bots: List<LocalBot>, clearStaleBackup: Boolean = false): Boolean =
+        saveToDir(ctx.filesDir, bots, clearStaleBackup)
 
-    fun upsert(ctx: Context, bot: LocalBot) {
+    fun upsert(ctx: Context, bot: LocalBot) = synchronized(storeLock) {
         val list = load(ctx).toMutableList()
         val idx = list.indexOfFirst { it.appid == bot.appid }
         if (idx >= 0) {
@@ -287,20 +367,25 @@ object BotStore {
             list.add(bot)
         }
         save(ctx, list)
+        Unit
     }
 
-    fun remove(ctx: Context, appid: String) {
-        save(ctx, load(ctx).filter { it.appid != appid })
+    fun remove(ctx: Context, appid: String) = synchronized(storeLock) {
+        val next = load(ctx).filter { it.appid != appid }
+        save(ctx, next, clearStaleBackup = next.isEmpty())
+        Unit
     }
 
-    fun setEnabled(ctx: Context, appid: String, enabled: Boolean) {
+    fun setEnabled(ctx: Context, appid: String, enabled: Boolean) = synchronized(storeLock) {
         val list = load(ctx).map { if (it.appid == appid) it.copy(enabled = enabled) else it }
         save(ctx, list)
+        Unit
     }
 
-    fun setPersona(ctx: Context, appid: String, persona: String) {
+    fun setPersona(ctx: Context, appid: String, persona: String) = synchronized(storeLock) {
         val list = load(ctx).map { if (it.appid == appid) it.copy(persona = persona) else it }
         save(ctx, list)
+        Unit
     }
 
     /**

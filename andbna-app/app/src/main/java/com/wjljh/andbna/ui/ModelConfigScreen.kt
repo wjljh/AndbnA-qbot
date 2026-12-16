@@ -69,7 +69,9 @@ fun ModelConfigScreen(metrics: Metrics, onBack: () -> Unit) {
     val scope = rememberCoroutineScope()
 
     var api by remember { mutableStateOf(ModelPrefs.read(ctx, "llm_api")) }
-    var key by remember { mutableStateOf(ModelPrefs.read(ctx, "llm_key")) }
+    val initKeyState = remember { ModelPrefs.readKeyState(ctx) }
+    var key by remember { mutableStateOf(initKeyState.plain) }
+    var keyBroken by remember { mutableStateOf(initKeyState.broken) }
     var mainModel by remember { mutableStateOf(ModelPrefs.read(ctx, "llm_model")) }
     var visionModel by remember { mutableStateOf(ModelPrefs.read(ctx, "llm_vision_model")) }
     var judgeModel by remember { mutableStateOf(ModelPrefs.read(ctx, "llm_judge_model")) }
@@ -160,7 +162,7 @@ fun ModelConfigScreen(metrics: Metrics, onBack: () -> Unit) {
         // 保存前后各取一次指纹：值真变了才重启 bot（点保存不看改动就把 bot 踢下线很烦）
         val before = ModelPrefs.snapshot(ctx)
         ModelPrefs.save(
-            ctx, api = api, key = key, model = mainModel, vision = visionModel,
+            ctx, api = api, key = key.trim(), model = mainModel, vision = visionModel,
             judge = judgeModel, summary = summaryModel, search = searchModel,
             window = contextWindow, web = webOn, personaStyle = personaStyle,
             autoDecide = autoDecide, effort = effort,
@@ -168,6 +170,7 @@ fun ModelConfigScreen(metrics: Metrics, onBack: () -> Unit) {
             searchAuth = authWire(authMode, authName, authValue, provider),
             searchFields = searchFields,
         )
+        keyBroken = ModelPrefs.readKeyState(ctx).broken
         val restarted = if (ModelPrefs.snapshot(ctx) != before) {
             // 全局配置：所有启用中的 bot 都要重连（Key / 模型名只在进程内存里，光重启不够）
             BotRestarts.requestAllEnabled(ctx, "模型配置保存")
@@ -243,6 +246,9 @@ fun ModelConfigScreen(metrics: Metrics, onBack: () -> Unit) {
                     secret = true,
                     label = "API Key",
                 )
+            }
+            if (keyBroken && key.isBlank()) {
+                PrefNote(text = "原密钥暂时解不开，留空将保留原密文")
             }
         }
 
@@ -776,7 +782,17 @@ private object ModelPrefs {
         "search_fields", "llm_reasoning_effort",
     )
 
-    fun snapshot(ctx: Context): String = SAVED_KEYS.joinToString("\u0000") { read(ctx, it) }
+    fun snapshot(ctx: Context): String = SAVED_KEYS.joinToString("\u0000") { k ->
+        if (k == "llm_key") {
+            val st = readKeyState(ctx)
+            "${st.plain}|${st.broken}"
+        } else {
+            read(ctx, k)
+        }
+    }
+
+    fun readKeyState(ctx: Context): SecureStore.PrefState =
+        SecureStore.readPrefState(sp(ctx), "llm_key")
 
     fun read(ctx: Context, k: String): String {
         val v = SecureStore.get(sp(ctx), k)
@@ -830,7 +846,7 @@ private object ModelPrefs {
             // 老键读完就删：只保留一个识图模型键
             .remove("vision_model")
             .apply()
-        SecureStore.writePref(sp(ctx), "llm_key", key)
+        SecureStore.writePref(sp(ctx), "llm_key", key.trim())
         BotStore.writeLlmJson(ctx)
     }
 }

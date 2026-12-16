@@ -72,8 +72,25 @@ object PersonaAssets {
     /** 自定义人格的落盘目录（应用私有，不需要任何存储权限）。 */
     fun customDir(ctx: Context): File = File(ctx.filesDir, DIR)
 
-    private fun customFile(ctx: Context, name: String): File =
-        File(customDir(ctx), name.removePrefix(CUSTOM_PREFIX).trim() + ".txt")
+    /** 仅允许 customDir 下的直接子文件，拒绝路径分隔符与 .. 穿越（防止读出 bili_cookie.txt 等私有文件）。 */
+    internal fun resolveCustomFile(dir: File, name: String, suffix: String = ".txt"): File? {
+        val stem = name.removePrefix(CUSTOM_PREFIX).trim()
+        if (stem.isBlank() || stem == "." || stem == ".." ||
+            stem.contains('/') || stem.contains('\\') || stem.contains('\u0000')
+        ) {
+            return null
+        }
+        return try {
+            val base = dir.canonicalFile
+            val f = File(base, stem + suffix).canonicalFile
+            if (f.parentFile == base) f else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun customFile(ctx: Context, name: String): File? =
+        resolveCustomFile(customDir(ctx), name, ".txt")
 
     /** 已导入的自定义人格名（不带前缀，按名字排序）。 */
     fun customNames(ctx: Context): List<String> = try {
@@ -91,13 +108,17 @@ object PersonaAssets {
 
     fun isCustom(name: String): Boolean = name.startsWith(CUSTOM_PREFIX)
 
-    /** 读某档正文：自定义读私有文件，内置读 assets。读不到返回 null。 */
+    /** 读某档正文：自定义读私有文件（强制目录边界校验），内置读 assets。读不到返回 null。 */
     fun readText(ctx: Context, name: String): String? = try {
         if (isCustom(name)) {
-            val f = customFile(ctx, name)
+            val f = customFile(ctx, name) ?: return null
             if (f.isFile) f.readText(Charsets.UTF_8).trim() else null
         } else {
-            ctx.assets.open("$DIR/$name.txt").bufferedReader().use { it.readText() }.trim()
+            val clean = name.trim()
+            if (clean.isBlank() || clean.contains('/') || clean.contains('\\') || clean.contains("..")) {
+                return null
+            }
+            ctx.assets.open("$DIR/$clean.txt").bufferedReader().use { it.readText() }.trim()
         }
     } catch (e: Exception) {
         null
@@ -132,10 +153,10 @@ object PersonaAssets {
         val text = readText(ctx, name) ?: return false
         return try {
             dir.mkdirs()
-            AtomicFile.write(File(dir, "persona.txt"), text + "\n")
-            AtomicFile.write(File(dir, "persona_name.txt"), name + "\n")
-            writePersonaMeta(dir, isBuiltinName(ctx, name), name)
-            true
+            val okBody = AtomicFile.write(File(dir, "persona.txt"), text + "\n")
+            val okName = AtomicFile.write(File(dir, "persona_name.txt"), name + "\n")
+            val okMeta = writePersonaMeta(dir, isBuiltinName(ctx, name), name)
+            okBody && okName && okMeta
         } catch (e: Exception) {
             false
         }
@@ -156,7 +177,6 @@ object PersonaAssets {
             .put("builtin", builtin)
             .put("name", name.removePrefix(CUSTOM_PREFIX).trim())
         AtomicFile.write(File(dir, META), o.toString(1))
-        true
     } catch (e: Exception) {
         Log.w(TAG, "写 " + META + " 失败：" + (e.message ?: e.javaClass.simpleName))
         false
@@ -221,7 +241,9 @@ object PersonaAssets {
             // 撞名内置预设就加个后缀：否则这个自定义档会被「内置预设不可删」挡死，永远删不掉
             var stem = safeName(display.substringBeforeLast('.', display))
             if (list(ctx).contains(stem)) stem = safeName(stem + "-自定义")
-            AtomicFile.write(File(dir, stem + ".txt"), text.trimEnd() + "\n")
+            if (!AtomicFile.write(File(dir, stem + ".txt"), text.trimEnd() + "\n")) {
+                return ImportResult(message = "写入失败：无法保存人格文件")
+            }
             // 落盘的档名是安全文件名（可能改过），原文件名另存一份侧车，管理页显示用
             AtomicFile.write(File(dir, stem + ORIG_SUFFIX), display.trim())
             ImportResult(ok = true, name = stem, message = display.trim())
@@ -234,7 +256,7 @@ object PersonaAssets {
     fun originalName(ctx: Context, name: String): String {
         val stem = name.removePrefix(CUSTOM_PREFIX).trim()
         return try {
-            val side = File(customDir(ctx), stem + ORIG_SUFFIX)
+            val side = resolveCustomFile(customDir(ctx), stem, ORIG_SUFFIX) ?: return stem
             if (side.isFile) side.readText(Charsets.UTF_8).trim().ifBlank { stem } else stem
         } catch (e: Exception) {
             stem
@@ -257,15 +279,13 @@ object PersonaAssets {
         }
         val f = customFile(ctx, clean)
         val ok = try {
-            // 只删 files/personas 下的那份；名字里的 .. 之类由 removePrefix+File 归一，删之前再确认一次目录
-            if (!f.isFile || f.canonicalFile.parentFile != customDir(ctx).canonicalFile) false
-            else f.delete()
+            f != null && f.isFile && f.delete()
         } catch (e: Exception) {
             false
         }
         if (!ok) return DeleteResult(name = clean, message = "没找到这个人格，可能已经删掉了")
         try {
-            File(customDir(ctx), clean + ORIG_SUFFIX).delete()
+            resolveCustomFile(customDir(ctx), clean, ORIG_SUFFIX)?.delete()
         } catch (e: Exception) {
         }
         Log.i(TAG, "已删除自定义人格：$clean")

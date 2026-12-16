@@ -37,25 +37,34 @@ class UpdateDownloadService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        ensureChannel(this)
         val url = intent?.getStringExtra(EXTRA_URL).orEmpty()
-        val name = intent?.getStringExtra(EXTRA_NAME).orEmpty().ifBlank { "andbna-update.apk" }
+        val rawName = intent?.getStringExtra(EXTRA_NAME).orEmpty().ifBlank { "andbna-update.apk" }
+        val name = sanitizeApkName(rawName)
         val hint = intent?.getLongExtra(EXTRA_SIZE, 0L) ?: 0L
-        if (url.isBlank()) {
-            stopSelf()
-            return START_NOT_STICKY
-        }
-        // 立刻挂上「更新下载」通知（进程还没开始动 IO，这里就是用户点更新后第一眼看到的那条）
+        // 经 startForegroundService 拉起时，即使参数为空也要先占前台再退出，否则必抛 ForegroundServiceDidNotStartInTimeException
         val first = preparing(this, name)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(ID_PROGRESS, first, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         } else {
             startForeground(ID_PROGRESS, first)
         }
-        Thread({ runDownload(url, name, hint) }, "update-download").start()
+        if (url.isBlank()) {
+            stopForegroundCompat()
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+        Thread({ runDownload(url, name, hint, startId) }, "update-download").start()
         return START_NOT_STICKY
     }
 
-    private fun runDownload(url: String, name: String, hint: Long) {
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        Log.w(TAG, "更新：下载前台服务超时（fgsType=$fgsType），正在停止")
+        stopForegroundCompat()
+        stopSelf(startId)
+    }
+
+    private fun runDownload(url: String, name: String, hint: Long, startId: Int) {
         val dir = dir(this)
         // 旧包先清掉：cacheDir/update 只放「这一次的更新包」，多个残留只会占地方
         runCatching { dir.listFiles()?.filter { it.name.endsWith(".part") }?.forEach { it.delete() } }
@@ -67,7 +76,8 @@ class UpdateDownloadService : Service() {
         if (rel == null) {
             failure = prep.reason
         } else {
-            val target = File(dir, rel.apkName.ifBlank { name })
+            val safeFileName = sanitizeApkName(rel.apkName.ifBlank { name })
+            val target = File(dir, safeFileName)
             val tmp = File(dir, target.name + ".part")
             var conn: HttpURLConnection? = null
             try {
@@ -103,7 +113,6 @@ class UpdateDownloadService : Service() {
                         out.flush()
                     }
                 }
-                if (target.exists()) target.delete()
                 if (!AtomicFile.replace(tmp, target)) throw java.io.IOException("写入失败：改不了文件名")
                 if (total > 0 && target.length() != total) {
                     throw java.io.IOException("大小不符：" + target.length() + " ≠ " + total)
@@ -122,7 +131,7 @@ class UpdateDownloadService : Service() {
         stopForegroundCompat()
         val apk = done
         if (apk != null) notifyCompleted(apk) else notifyFailed(name, failure ?: "未知错误")
-        stopSelf()
+        stopSelf(startId)
     }
 
     private fun stopForegroundCompat() {
@@ -141,11 +150,14 @@ class UpdateDownloadService : Service() {
     }
 
     private fun notifyCompleted(apk: File) {
+        val sha256 = runCatching { UpdateInstaller.sha256Hex(apk) }.getOrDefault("")
+        val token = UpdateInstaller.registerPendingInstall(this, apk.name, sha256)
         val open = PendingIntent.getActivity(
             this, ID_DONE,
             Intent(this, MainActivity::class.java).apply {
                 action = UpdateInstaller.ACTION_INSTALL
-                putExtra(UpdateInstaller.EXTRA_PATH, apk.absolutePath)
+                putExtra(UpdateInstaller.EXTRA_NAME, apk.name)
+                putExtra(UpdateInstaller.EXTRA_TOKEN, token)
                 addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_NEW_TASK)
             },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
@@ -197,11 +209,18 @@ class UpdateDownloadService : Service() {
         /** 下载落地目录：cacheDir/update（FileProvider 只暴露这一层） */
         fun dir(ctx: Context): File = File(ctx.cacheDir, "update").apply { mkdirs() }
 
+        /** 仅保留纯 APK 文件名，防止服务端或调用方传入路径穿越片段 */
+        private fun sanitizeApkName(raw: String): String {
+            val base = File(raw.trim()).name
+            return if (UpdateInstaller.isSafeApkName(base)) base else "andbna-update.apk"
+        }
+
         /**
-         * 点「更新」立刻调：先在通知栏同步挂一条「正在准备下载…」，
+         * 点「更新」立刻调：先确保渠道已建好，再在通知栏同步挂一条「正在准备下载…」，
          * 再起前台服务接手（服务内会原地换成进度，失败也改这一条）。
          */
         fun start(ctx: Context, url: String, name: String, size: Long) {
+            ensureChannel(ctx)
             runCatching { manager(ctx).notify(ID_PROGRESS, preparing(ctx, name)) }
                 .onFailure { Log.w(TAG, "更新：准备通知失败（" + it.message + "）") }
             val i = Intent(ctx, UpdateDownloadService::class.java).apply {

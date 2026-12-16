@@ -5,6 +5,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -58,9 +59,31 @@ class BotService : Service() {
      * 冷启动一旦超过 10 秒就必然踩这条线。现在顺序反过来：先挂「正在启动…」占住前台位置，
      * 耗时的初始化交给 [startInit] 里的协程。
      */
+    @Volatile
+    private var inForeground: Boolean = false
+
+    private fun promoteForeground(notif: Notification) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING)
+        } else {
+            startForeground(NOTIF_ID, notif)
+        }
+        inForeground = true
+    }
+
+    private fun demoteForeground(remove: Boolean) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            stopForeground(if (remove) STOP_FOREGROUND_REMOVE else STOP_FOREGROUND_DETACH)
+        } else {
+            @Suppress("DEPRECATION")
+            stopForeground(remove)
+        }
+        inForeground = false
+    }
+
     override fun onCreate() {
         super.onCreate()
-        alive = true
+        activeService = this
         // BotHost 的 appCtx 以前只由 Activity 塞（MainActivity / 三个页面）：
         // 开机广播、看门狗 am start-foreground-service、WakeActivity 这三条路**没有任何 Activity**，
         // ctx 一直是 null → startAll 的 ensure() 立刻返回 null → bot 根本没起（真机实测：
@@ -68,7 +91,7 @@ class BotService : Service() {
         BotHost.init(this)
         // 渠道必须先建好，否则这条「正在启动」在 Android 8+ 上落不了地（复用运行通知的同一条渠道）
         RunNotification.ensureOnChannel(this)
-        startForeground(NOTIF_ID, buildNotification(TITLE, TEXT_STARTING, RunNotification.CHANNEL_ON))
+        promoteForeground(buildNotification(TITLE, TEXT_STARTING, RunNotification.CHANNEL_ON))
         Log.i(TAG, "前台服务：已先占前台（" + TEXT_STARTING + "），耗时初始化放到协程里做")
         // 渠道按落盘状态备好（顺带清掉旧版本遗留的「不显示」渠道）
         RunNotification.ensureChannels(this)
@@ -107,8 +130,15 @@ class BotService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // 运行通知关闭时服务可能已退回后台；若再次经 startForegroundService 拉入，必须在任何 stopSelf/异步分支前同步进前台
+        if (!inForeground && intent?.action != ACTION_REFRESH) {
+            RunNotification.ensureOnChannel(this)
+            val label = if (intent?.action == ACTION_STOP) TEXT_RUNNING else TEXT_STARTING
+            promoteForeground(buildNotification(TITLE, label, RunNotification.CHANNEL_ON))
+        }
         if (intent?.action == ACTION_STOP) {
-            BotHost.stopAll()
+            BotHost.stopAllAsync()
+            demoteForeground(remove = true)
             stopSelf()
             return START_NOT_STICKY
         }
@@ -121,7 +151,8 @@ class BotService : Service() {
             BotHost.logNote("跳过启动：用户已停止全部（来源=" + why + "）")
             Log.i(TAG, "跳过启动：用户已停止全部（来源=" + why + "）")
             // 幂等：真停一遍 python（关 http / 停 loop / 提升 generation），不留半死连接
-            BotHost.stopAll()
+            BotHost.stopAllAsync()
+            demoteForeground(remove = true)
             stopSelf()
             return START_NOT_STICKY
         }
@@ -134,10 +165,26 @@ class BotService : Service() {
             // 通知内容就写「运行中」，不要把逐条启动结果塞进通知栏
             applyNotification()
         } else {
-            // 这里**绝不能**同步做初始化：onCreate 已经占住前台，慢活在协程里做
+            // 这里**绝不能**同步做初始化：入口已占住前台，慢活在协程里做
             startInit()
         }
         return START_STICKY
+    }
+
+    override fun onTimeout(startId: Int) {
+        handleTimeout(startId, -1)
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        handleTimeout(startId, fgsType)
+    }
+
+    private fun handleTimeout(startId: Int, fgsType: Int) {
+        Log.w(TAG, "前台服务收到系统超时通知（fgsType=$fgsType），正在优雅停止")
+        BotHost.logNote("前台服务：收到系统超时通知，准备退出")
+        BotHost.stopAllAsync()
+        demoteForeground(remove = true)
+        stopSelf(startId)
     }
 
     /** 初始化协程：起 python / 推运行时配置 / 连 ws / 读 localbots.json —— 都是可能十几秒的活 */
@@ -162,9 +209,11 @@ class BotService : Service() {
             // 留痕放这边（IO 线程）：logNote 走 python，失败路径上它也可能触发一次 Python.start
             if (!ok) runCatching { BotHost.logNote("前台服务：初始化失败（" + detail + "）") }
             main.post {
-                // 这期间服务被停掉了（用户点停止 / onDestroy）：别去动一个已经销毁的服务，
-                // 顺手把可能起了一半的 python 再停一遍，不留半死连接
-                if (!alive) BotHost.stopAll() else if (ok) onStarted() else onStartFailed(detail)
+                // 这期间服务被停掉了或已被新实例替换：别去动已经销毁的旧实例，
+                // 顺手把可能起了一半的 python 异步收尾，避免主线程抢 GIL
+                if (activeService !== this@BotService) BotHost.stopAllAsync()
+                else if (ok) onStarted()
+                else onStartFailed(detail)
             }
         }
     }
@@ -184,19 +233,13 @@ class BotService : Service() {
         val why = reason.replace("\n", " ").trim().ifBlank { "未知原因" }
         Log.w(TAG, "初始化失败：" + why)
         runCatching {
-            startForeground(
-                NOTIF_ID,
+            promoteForeground(
                 buildNotification(TITLE, TEXT_FAILED + why.take(80), RunNotification.CHANNEL_ON, ongoing = false),
             )
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                stopForeground(STOP_FOREGROUND_DETACH)
-            } else {
-                @Suppress("DEPRECATION")
-                stopForeground(false)
-            }
+            demoteForeground(remove = false)
         }
-        // python 可能起了半截：真停一遍，别留「服务退了但连接还在」的半死状态
-        BotHost.stopAll()
+        // python 可能起了半截：后台线程真停一遍，别阻塞主线程也不留半死连接
+        BotHost.stopAllAsync()
         stopSelf()
     }
 
@@ -212,28 +255,24 @@ class BotService : Service() {
         val on = RunNotification.enabled(this)
         if (on) {
             RunNotification.ensureOnChannel(this)
-            startForeground(NOTIF_ID, buildNotification(TITLE, text, RunNotification.CHANNEL_ON))
+            promoteForeground(buildNotification(TITLE, text, RunNotification.CHANNEL_ON))
             Log.i(TAG, "运行通知：开（前台服务+通知）")
         } else {
-            startForeground(NOTIF_ID, buildNotification(TITLE, text, RunNotification.CHANNEL_ON))
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                stopForeground(STOP_FOREGROUND_REMOVE)
-            } else {
-                @Suppress("DEPRECATION")
-                stopForeground(true)
-            }
+            promoteForeground(buildNotification(TITLE, text, RunNotification.CHANNEL_ON))
+            demoteForeground(remove = true)
             RunNotification.cancel(this)
             Log.i(TAG, "运行通知：关（已退出前台，通知已移除）")
         }
     }
 
     override fun onDestroy() {
-        alive = false
+        if (activeService === this) activeService = null
+        inForeground = false
         runCatching { initJob?.cancel() }
         runCatching { initScope.cancel() }
         runCatching { dailyJob?.cancel() }
         runCatching { dailyScope.cancel() }
-        BotHost.stopAll()
+        BotHost.stopAllAsync()
         // 顺手把 Shizuku 的 UserService 解绑：只靠 binder 断开去回收并不可靠（实测 Shizuku 13.7
         // 在客户端进程消失后会把 `<包名>:shell` 的 app_process 留成 PPID=1 的孤儿），
         // 这里有 onDestroy 就有机会显式退掉；force-stop 之类叫不到 onDestroy 的情况交给 ShellJanitor 兜底
@@ -263,10 +302,13 @@ class BotService : Service() {
     companion object {
         private const val TAG = "BotService"
 
-        /** 服务活着就是 true。冷启动时先用它把「运行中」显示出来，不用等 Python 起来。 */
+        /** 当前存活的服务实例引用，避免旧实例 onDestroy 覆盖新实例 onCreate 的状态。 */
         @Volatile
-        var alive: Boolean = false
-            private set
+        private var activeService: BotService? = null
+
+        /** 服务活着就是 true。冷启动时先用它把「运行中」显示出来，不用等 Python 起来。 */
+        val alive: Boolean
+            get() = activeService != null
 
         const val CHANNEL_ID = RunNotification.CHANNEL_ON
         const val NOTIF_ID = 4711
@@ -315,7 +357,7 @@ class BotService : Service() {
          * 所以界面里后面再补一次 BotHost.stopAll() 也不会有第二次动作。
          */
         fun stop(context: Context) {
-            BotHost.stopAll()
+            BotHost.stopAllAsync()
             context.stopService(Intent(context, BotService::class.java))
         }
 
@@ -382,6 +424,11 @@ object BotHost {
             Thread(r, "bot-log").apply { isDaemon = true }
         }.asCoroutineDispatcher()
     )
+
+    /** 串行控制线程：把主线程触发的 stopAll 挪到后台，避免在 UI 线程抢 Python GIL。 */
+    private val controlExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "bot-ctrl").apply { isDaemon = true }
+    }
 
     val pythonReady: Boolean get() = Python.isStarted()
 
@@ -452,9 +499,11 @@ object BotHost {
         }
     }
 
-    /** 往「日志」页写一行（Python 侧的 log()）：统一派发到后台串行协程，绝不在主线程拉起 Python。 */
+    /** 往「日志」页写一行（Python 侧的 log()）：仅在解释器已启动时派发，避免停服态冷启 Python。 */
     fun logNote(msg: String) {
+        if (!Python.isStarted()) return
         logScope.launch {
+            if (!Python.isStarted()) return@launch
             try {
                 ensure()?.callAttr("log", msg)
             } catch (_: Throwable) {
@@ -681,6 +730,9 @@ object BotHost {
      */
     fun archiveStats(context: Context): Pair<Long, Int> {
         val dirs = botDirs(context)
+        if (!Python.isStarted()) {
+            return dirs.sumOf { fileBytes(File(it, "messages.db")) } to -1
+        }
         val m = try { ensure() } catch (e: Throwable) { null }
             ?: return dirs.sumOf { fileBytes(File(it, "messages.db")) } to -1
         var bytes = 0L
@@ -705,7 +757,7 @@ object BotHost {
 
     /** 清空所有 bot 的存档（DELETE + VACUUM）→ (删掉的条数, 清完的字节数)。 */
     fun archiveClear(context: Context): Pair<Int, Long> {
-        val m = try { ensure() } catch (e: Throwable) { null }
+        val m = if (Python.isStarted()) try { ensure() } catch (e: Throwable) { null } else null
         var rows = 0
         var bytes = 0L
         botDirs(context).forEach { d ->
@@ -759,6 +811,70 @@ object BotHost {
             ensure()?.callAttr("python_version")?.toString()?.trim().orEmpty()
         } catch (e: Throwable) {
             ""
+        }
+    }
+
+    fun stopAllAsync() {
+        controlExecutor.execute { stopAll() }
+    }
+
+    /** 查询指定 bot 当前是否在运行（仅在 Python 已启动时查询，不触发冷启）。 */
+    fun isBotRunning(appid: String): Boolean {
+        if (!Python.isStarted()) return false
+        val m = module ?: return false
+        return try {
+            m.callAttr("is_running", appid).toBoolean()
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /**
+     * 在 Python 侧 `_gm_lock` 保护下执行群违规清零：
+     * 同步读取内存 `_gm_names` 补齐群名，并清理内存兜底表 `_gm_mem`，消除跨语言无锁写与漏清表。
+     * Python 未启动时不冷启解释器，直接执行回调。
+     */
+    fun <T> withGroupAdminResetLock(
+        context: Context,
+        appid: String,
+        gid: String,
+        groupNameHint: String,
+        block: (resolvedGroupName: String) -> T,
+    ): T {
+        val m = if (Python.isStarted()) module else null
+        if (m == null) return block(groupNameHint.trim())
+        val lock = runCatching { m.get("_gm_lock") }.getOrNull()
+            ?: return block(groupNameHint.trim())
+        var acquired = false
+        try {
+            lock.callAttr("acquire")
+            acquired = true
+            val bdir = botDir(context, appid)
+            val pyName = runCatching {
+                m.callAttr("_group_name_fast", bdir, gid).toString().trim()
+            }.getOrDefault("")
+            val resolved = groupNameHint.trim().ifBlank { pyName }
+            // 同步清理 Python 内存兜底计数表 _gm_mem，避免文件清零后仍残留内存阶梯
+            runCatching {
+                val gmMem = m.get("_gm_mem")
+                if (gmMem != null) {
+                    val builtins = Python.getInstance().getModule("builtins")
+                    val keys = builtins.callAttr("list", gmMem.callAttr("keys")).asList()
+                    val slug = if (resolved.isNotBlank()) GroupAdmin.groupSlug(resolved) else ""
+                    val localTag = "bot:$bdir"
+                    for (k in keys) {
+                        val tag = runCatching { k.callAttr("__getitem__", 0).toString() }.getOrDefault("")
+                        val hit = tag == localTag ||
+                            (resolved.isNotBlank() && tag == resolved) ||
+                            (pyName.isNotBlank() && tag == pyName) ||
+                            (slug.isNotBlank() && GroupAdmin.groupSlug(tag) == slug)
+                        if (hit) gmMem.callAttr("pop", k, null)
+                    }
+                }
+            }
+            return block(resolved)
+        } finally {
+            if (acquired) runCatching { lock.callAttr("release") }
         }
     }
 

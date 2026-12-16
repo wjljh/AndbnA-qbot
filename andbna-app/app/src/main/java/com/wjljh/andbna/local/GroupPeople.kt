@@ -88,6 +88,13 @@ object GroupPeople {
         )
     }
 
+    /** org.json 的 optString 会把 JSONObject.NULL 读成字面量 "null"，统一在此拦截。 */
+    internal fun optCleanString(o: JSONObject, key: String): String {
+        if (o.isNull(key)) return ""
+        val v = o.optString(key, "").trim()
+        return if (v.equals("null", ignoreCase = true)) "" else v
+    }
+
     /** 主人 openid：群级 groups/<gid>.json 的 owner_member_openid 优先，否则 owner.json 的 user_openid。 */
     fun ownerOpenid(ctx: Context, appid: String, gid: String): String {
         val dir = File(BotHost.dataDir(ctx), appid.trim())
@@ -98,13 +105,13 @@ object GroupPeople {
             val f = File(File(dir, "groups"), name + ".json")
             if (!f.isFile) continue
             val o = runCatching { JSONObject(f.readText(Charsets.UTF_8)) }.getOrNull() ?: continue
-            val v = o.optString("owner_member_openid", "").trim()
+            val v = optCleanString(o, "owner_member_openid")
             if (v.isNotEmpty()) return v.uppercase(Locale.ROOT)
         }
         val f = File(dir, "owner.json")
         if (!f.isFile) return ""
         val o = runCatching { JSONObject(f.readText(Charsets.UTF_8)) }.getOrNull() ?: return ""
-        return o.optString("user_openid", "").trim().uppercase(Locale.ROOT)
+        return optCleanString(o, "user_openid").uppercase(Locale.ROOT)
     }
 
     /** bot 编辑页那两栏：phrases.json 的 aliases.master / aliases.others（没配 → 空串）。 */
