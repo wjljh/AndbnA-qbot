@@ -641,12 +641,426 @@ def test_bounded_tables():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+class _JsonResp(object):
+    def __init__(self, obj):
+        self.b = json.dumps(obj).encode("utf-8")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def read(self, n=None):
+        return self.b[:n] if n else self.b
+
+
+# ── 第三批尾巴：WBI 缓存 / 视频预算 / LLM 错误 JSON / GIF 上限 /
+#    _arc_lock 不跨 SQLite I/O / _turn_collect 日志出锁 / 内存凭据 / 识图用量 ──
+def test_tail_fixes():
+    print("[tail] 视频/LLM/GIF/存档锁/内存凭据/识图用量")
+
+    # ① WBI 签名：同一个 cookie 缓存 nav 的 wbi_img，不再每个视频都打一次
+    nav_calls = []
+    real_vj = br._video_json
+
+    def fake_vj(url, appid="", headers=None):
+        if br._VIDEO_NAV_API in url:
+            nav_calls.append(url)
+            return {"code": 0, "data": {"wbi_img": {
+                "img_url": "https://i0.hdslb.com/bfs/wbi/" + "a" * 32 + ".png",
+                "sub_url": "https://i0.hdslb.com/bfs/wbi/" + "b" * 32 + ".png"}}}
+        return {}
+
+    with br._video_lock:
+        br._wbi_cache.clear()
+    br._video_json = fake_vj
+    try:
+        q1 = br._wbi_sign({"bvid": "BV1xx"}, "SESSDATA=wbi", "bW")
+        q2 = br._wbi_sign({"bvid": "BV1yy"}, "SESSDATA=wbi", "bW")
+        first = len(nav_calls)
+        with br._video_lock:
+            ck = list(br._wbi_cache.keys())[0]
+            ts, mx = br._wbi_cache[ck]
+            br._wbi_cache[ck] = (ts - br._WBI_TTL - 1, mx)
+        br._wbi_sign({"bvid": "BV1xx"}, "SESSDATA=wbi", "bW")
+        second = len(nav_calls)
+    finally:
+        br._video_json = real_vj
+        with br._video_lock:
+            br._wbi_cache.clear()
+    check("T1a 同一 cookie 两次 _wbi_sign 只打一次 nav，签名仍带 w_rid/wts",
+          first == 1 and bool(q1) and bool(q2) and "w_rid=" in q2 and "wts=" in q2,
+          (first, q1, q2))
+    check("T1b WBI 缓存过期后会重新取 nav", second == 2, second)
+
+    # ② _video_points 受 12 秒视频预算约束：超时不再为后段字幕调模型
+    tmp, base = fresh_base()
+    bd = os.path.join(base, "bVp")
+    os.makedirs(bd, exist_ok=True)
+    old_base = br._base_dir
+    old_llm = dict(br._llm)
+    old_llm_fn = br._call_llm_sync
+    old_deadline = getattr(br._video_budget, "deadline", 0.0)
+    try:
+        write_json(os.path.join(base, "llm.json"), {
+            "api": "http://127.0.0.1:1/chat/completions", "key": "test-key",
+            "model": "m", "summary_model": "sm", "web_search_enabled": False})
+        br._base_dir = base
+        br.set_llm("", "", "")
+        calls = {"n": 0}
+
+        def fake_sum(*a, **kw):
+            calls["n"] += 1
+            return "要点"
+
+        br._call_llm_sync = fake_sum
+        br._video_budget.deadline = time.time() - 1
+        out_over = br._video_points("bVp", ["段一", "段二"])
+        n_over = calls["n"]
+        br._video_budget.deadline = time.time() + 60
+        out_ok = br._video_points("bVp", ["段一", "段二"])
+        n_ok = calls["n"]
+        check("T2a 视频预算耗尽 → 后段字幕不再调摘要模型",
+              out_over == [] and n_over == 0, (out_over, n_over))
+        check("T2b 预算内照常逐段摘要", n_ok == 2 and len(out_ok) == 2, (n_ok, out_ok))
+    finally:
+        br._call_llm_sync = old_llm_fn
+        br._video_budget.deadline = old_deadline
+        br._llm.update(old_llm)
+        br._base_dir = old_base
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # ③ _call_llm_sync：HTTP 200 但返回错误 JSON → 友好 RuntimeError（不是 KeyError）
+    tmp, base = fresh_base()
+    bd = os.path.join(base, "bErrJson")
+    os.makedirs(bd, exist_ok=True)
+    old_base = br._base_dir
+    old_http = br._http_open
+    old_llm = dict(br._llm)
+    tok_ua = br._usage_appid.set("bErrJson")
+    try:
+        write_json(os.path.join(base, "llm.json"), {
+            "api": "http://127.0.0.1:1/chat/completions", "key": "test-key",
+            "model": "m", "web_search_enabled": False})
+        write_json(os.path.join(bd, "balance.json"), {"ts": time.time()})
+        br._base_dir = base
+        br.set_llm("", "", "")
+        conf = br._conf_for("reply")
+        msgs = [{"role": "user", "content": "hi"}]
+        got = []
+        for body in (
+            {"error": {"message": "Invalid API key sk-err9988776655", "type": "invalid"}},
+            {"code": 12345, "message": "no choices here"},
+            [1, 2, 3],
+        ):
+            br._http_open = lambda req, timeout=None, _b=body: _JsonResp(_b)
+            try:
+                br._call_llm_sync(conf, msgs)
+                got.append(("", ""))
+            except Exception as e:
+                got.append((type(e).__name__, str(e)))
+        check("T3a HTTP 200 错误 JSON → RuntimeError 且带上游原因",
+              all(t == "RuntimeError" for t, _ in got)
+              and "模型接口返回错误" in got[0][1] and "Invalid API key" in got[0][1],
+              got)
+        check("T3b 错误文本里的 Key 已脱敏",
+              "sk-err9988776655" not in got[0][1], got[0][1])
+        check("T3c 缺 choices 的普通 JSON / 非对象 JSON 也是友好报错",
+              "no choices here" in got[1][1] and "JSON 对象" in got[2][1],
+              got[1:])
+    finally:
+        br._http_open = old_http
+        br._usage_appid.reset(tok_ua)
+        br._llm.update(old_llm)
+        br._base_dir = old_base
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # ④ 纯 Python GIF 兜底：4M 像素上限，超限在解码前就拒绝
+    import struct
+
+    def _gif(w, h, fw=0, fh=0):
+        out = (b"GIF89a" + struct.pack("<HHBBB", w, h, 0x80, 0, 0)
+               + b"\x00\x00\x00\xff\xff\xff")
+        if fw:
+            out += b"\x2c" + struct.pack("<HHHHB", 0, 0, fw, fh, 0) + b"\x02\x00"
+        return out
+
+    seen_need = []
+    real_lzw = br._gif_lzw_decode
+    br._gif_lzw_decode = lambda raw, mc, need: (seen_need.append(need), b"")[1]
+    try:
+        over_s = br._gif_first_frame_to_png(_gif(2001, 2001, 8, 8))
+        over_f = br._gif_first_frame_to_png(_gif(8, 8, 2001, 2001))
+        under_s = br._gif_first_frame_to_png(_gif(2000, 2000, 8, 8))
+        under_f = br._gif_first_frame_to_png(_gif(8, 8, 2000, 2000))
+    finally:
+        br._gif_lzw_decode = real_lzw
+    check("T4a 画布或帧超过 4M 像素（旧上限 16M）→ 解码前直接拒绝",
+          over_s is None and over_f is None and len(seen_need) == 2,
+          (over_s, over_f, seen_need))
+    check("T4b 4M 像素以内照常进入 LZW 解码",
+          seen_need == [64, 4000000] and under_s is None and under_f is None,
+          seen_need)
+
+    # ⑤ bili_cookie / search_auth 内存接口 + 读盘回退
+    tmp, base = fresh_base()
+    with open(os.path.join(tmp, "bili_cookie.txt"), "w", encoding="utf-8") as f:
+        f.write("SESSDATA=DISK")
+    old_base = br._base_dir
+    old_llm = dict(br._llm)
+    try:
+        br.set_bili_cookie(None)
+        disk_ck = br._bili_cookie(base)
+        br.set_bili_cookie("SESSDATA=MEM")
+        mem_ck = br._bili_cookie(base)
+        br.set_bili_cookie("")
+        out_ck = br._bili_cookie(base)
+        check("T5a bili_cookie 内存覆盖 / 未设置读盘回退 / 空串=登出",
+              disk_ck == "SESSDATA=DISK" and mem_ck == "SESSDATA=MEM" and out_ck == "",
+              (disk_ck, mem_ck, out_ck))
+
+        write_json(os.path.join(base, "llm.json"), {
+            "api": "http://127.0.0.1:1/chat/completions", "key": "test-key",
+            "model": "m", "search_provider": "custom", "search_base": "http://x/s",
+            "search_auth": "header:X-Disk=1"})
+        br._base_dir = base
+        br.set_llm("", "", "")
+        br.set_search_auth(None)
+        disk_auth = br._llm_conf(base)["search_auth"]
+        br.set_search_auth("header:X-Mem=2")
+        mem_conf = br._llm_conf(base)
+        hdr = br._search_headers(mem_conf)
+        check("T5b search_auth 内存覆盖 + 未设置读盘回退",
+              disk_auth == "header:X-Disk=1" and mem_conf["search_auth"] == "header:X-Mem=2"
+              and hdr.get("X-Mem") == "2" and "X-Disk" not in hdr,
+              (disk_auth, mem_conf["search_auth"],
+               {k: v for k, v in hdr.items() if k.startswith("X-")}))
+    finally:
+        br.set_bili_cookie(None)
+        br.set_search_auth(None)
+        br._llm.update(old_llm)
+        br._base_dir = old_base
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # ⑥ _turn_collect 的 log() 不得在 _turn_lock 内（log 里还有 _log_file_lock 与文件 I/O）
+    tmp, base = fresh_base()
+    old_base = br._base_dir
+    br._base_dir = base
+    real_log = br.log
+    seen_lock = []
+
+    async def _scenario():
+        bkey = ("bTurn", "gT", "sT")
+        batch = {"first_ts": time.monotonic(), "last_ts": time.monotonic(),
+                 "items": [{"body": "a", "text": "a"}], "ev": asyncio.Event(),
+                 "loop": asyncio.get_running_loop(), "done": False}
+        br._turn_batches[bkey] = batch
+
+        def spy(*a, **kw):
+            got = br._turn_lock.acquire(blocking=False)
+            seen_lock.append(got)
+            if got:
+                br._turn_lock.release()
+            return real_log(*a, **kw)
+
+        br.log = spy
+        try:
+            items, owner = await br._turn_collect(
+                "bTurn", "gT", "sT", {"body": "b", "text": "b", "message": "b"}, {})
+        finally:
+            br.log = real_log
+            br._turn_batches.pop(bkey, None)
+        return items, owner
+
+    try:
+        items, owner = asyncio.run(_scenario())
+    finally:
+        br.log = real_log
+        br._base_dir = old_base
+        shutil.rmtree(tmp, ignore_errors=True)
+    check("T6 _turn_collect 调 log() 时 _turn_lock 是空闲的",
+          items == [] and owner is False and seen_lock and seen_lock[0] is True,
+          (items, owner, seen_lock))
+
+    # ⑦ _arc_lock 只护内存账本：SQLite I/O 期间它必须可被别的线程拿到
+    tmp, base = fresh_base()
+    old_base = br._base_dir
+    br._base_dir = base
+
+    def _held_during(fn):
+        entered, release = threading.Event(), threading.Event()
+        box = {"err": None}
+
+        def gate():
+            entered.set()
+            release.wait(5.0)
+
+        def run():
+            try:
+                fn(gate)
+            except BaseException as e:
+                box["err"] = repr(e)
+
+        th = threading.Thread(target=run, daemon=True)
+        th.start()
+        if not entered.wait(5.0):
+            release.set()
+            th.join(2.0)
+            return None, box["err"] or "gate 未触发"
+        held = not br._arc_lock.acquire(timeout=0.25)
+        if not held:
+            br._arc_lock.release()
+        release.set()
+        th.join(5.0)
+        return held, box["err"]
+
+    class _GateConn(object):
+        def __init__(self, conn, gate_if):
+            self._c, self._gate_if = conn, gate_if
+            self._gate = None
+            self._fired = False
+
+        def execute(self, sql, *a, **kw):
+            if not self._fired and self._gate_if(str(sql)):
+                self._fired = True
+                self._gate()
+            return self._c.execute(sql, *a, **kw)
+
+        def commit(self):
+            return self._c.commit()
+
+        def rollback(self):
+            return self._c.rollback()
+
+        def close(self):
+            return self._c.close()
+
+        def __getattr__(self, name):
+            return getattr(self._c, name)
+
+    try:
+        with br._arc_lock:
+            del br._arc_buf[:]
+        d1 = os.path.join(base, "bArcLock")
+        os.makedirs(d1, exist_ok=True)
+        info = br._arc_connect(d1)
+        if info is None:
+            check("T7a 存档 SQLite I/O 不持 _arc_lock", False, "sqlite 不可用")
+        else:
+            real_conn = info["conn"]
+            g1 = _GateConn(real_conn, lambda s: "DELETE" in s.upper())
+            info["conn"] = g1
+            held1, err1 = _held_during(
+                lambda gate: (setattr(g1, "_gate", gate), br._arc_trim(d1))[1])
+            info["conn"] = real_conn
+
+            br._arc_put(d1, "group", "g1", "u1", "hello lock scope")
+            br._arc_flush(force=True)
+            g2 = _GateConn(real_conn, lambda s: s.strip().upper().startswith("SELECT"))
+            info["conn"] = g2
+            held2, err2 = _held_during(
+                lambda gate: (setattr(g2, "_gate", gate), br.archive_search(d1, "hello"))[1])
+            info["conn"] = real_conn
+
+            g3 = _GateConn(real_conn, lambda s: "VACUUM" in s.upper())
+            info["conn"] = g3
+            held3, err3 = _held_during(
+                lambda gate: (setattr(g3, "_gate", gate), br.archive_clear(d1))[1])
+            info["conn"] = real_conn
+            check("T7a _arc_trim / archive_search / archive_clear(VACUUM) 期间 _arc_lock 空闲",
+                  held1 is False and held2 is False and held3 is False,
+                  (held1, held2, held3, err1, err2, err3))
+
+        d2 = os.path.join(base, "bArcBoot")
+        os.makedirs(d2, exist_ok=True)
+        real_probe = br._arc_probe_fts5
+        entered, release = threading.Event(), threading.Event()
+
+        def probe_gate(conn):
+            entered.set()
+            release.wait(5.0)
+            return real_probe(conn)
+
+        br._arc_probe_fts5 = probe_gate
+        box = {}
+
+        def run_boot():
+            try:
+                box["info"] = br._arc_connect(d2)
+            except BaseException as e:
+                box["err"] = repr(e)
+
+        th = threading.Thread(target=run_boot, daemon=True)
+        th.start()
+        ok_entered = entered.wait(5.0)
+        held4 = None
+        if ok_entered:
+            held4 = not br._arc_lock.acquire(timeout=0.25)
+            if not held4:
+                br._arc_lock.release()
+        release.set()
+        th.join(5.0)
+        br._arc_probe_fts5 = real_probe
+        check("T7b _arc_connect 的建库 / FTS 初始化不持 _arc_lock",
+              ok_entered and held4 is False and "info" in box,
+              (ok_entered, held4, box.get("err")))
+    finally:
+        for k in [k for k in list(br._arc_db.keys()) if str(k).startswith(tmp)]:
+            inf = br._arc_db.pop(k, None)
+            if inf is not None:
+                try:
+                    inf["conn"].close()
+                except Exception:
+                    pass
+        br._base_dir = old_base
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # ⑧ _describe_image 的用量记进 usage.json 的 vision 槽位
+    tmp, base = fresh_base()
+    bd = os.path.join(base, "bVis")
+    os.makedirs(bd, exist_ok=True)
+    old_base = br._base_dir
+    old_http = br._http_open
+    old_llm = dict(br._llm)
+    tok_ua = br._usage_appid.set("bVis")
+    try:
+        write_json(os.path.join(base, "llm.json"), {
+            "api": "http://127.0.0.1:1/chat/completions", "key": "test-key",
+            "model": "m", "vision_model": "vm", "web_search_enabled": False})
+        write_json(os.path.join(bd, "balance.json"), {"ts": time.time()})
+        br._base_dir = base
+        br.set_llm("", "", "")
+        conf = br._conf_for("vision")
+        br._http_open = lambda req, timeout=None: _JsonResp({
+            "choices": [{"message": {"content": "一只猫"}}],
+            "usage": {"prompt_tokens": 11, "completion_tokens": 7}})
+        desc = br._describe_image(conf, "data:image/png;base64,AAAA", "bVis", "x.png", 10)
+        used = {}
+        try:
+            with open(os.path.join(bd, "usage.json"), encoding="utf-8") as f:
+                used = json.load(f)
+        except Exception:
+            pass
+        slot = (used.get(br._day_str()) or {}).get("vision") or {}
+        check("T8 _describe_image 记入 usage.json 的 vision 槽位",
+              desc == "一只猫" and slot.get("calls") == 1 and slot.get("in") == 11
+              and slot.get("out") == 7, (desc, used))
+    finally:
+        br._http_open = old_http
+        br._usage_appid.reset(tok_ua)
+        br._llm.update(old_llm)
+        br._base_dir = old_base
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     test_redaction()
     test_http_safety()
     test_idx_and_compress()
     test_power_and_io()
     test_group_send_and_tables()
+    test_tail_fixes()
     bad = [r for r in RESULTS if not r[1]]
     print("")
     print("通过 %d / %d" % (len(RESULTS) - len(bad), len(RESULTS)))

@@ -1221,6 +1221,18 @@ def set_llm(key, api, model, vision_model="", judge_model="", summary_model="",
     return "OK"
 
 
+# search_auth 的内存覆盖（Kotlin 侧将来可经 set_search_auth 传进来，避免明文落盘）；
+# None = 没设置，照旧读 llm.json。
+_search_auth_mem = None
+
+
+def set_search_auth(auth):
+    """内存覆盖 search_auth；传 None 恢复读盘回退，传空串表示显式清空。"""
+    global _search_auth_mem
+    _search_auth_mem = None if auth is None else str(auth).strip()
+    return "OK"
+
+
 def set_reply_judge(judge, prob):
     """设置页「回复判定」：llm=让模型判要不要插话，random=按闲聊概率掷骰子。"""
     _judge["mode"] = "random" if str(judge or "").strip() == "random" else "llm"
@@ -1274,8 +1286,9 @@ def _llm_conf(base_dir):
     if provider not in ("deepseek", "searxng", "custom", "off"):
         provider = "deepseek"        # 旧配置没这个键 → 仍按 DeepSeek 官方
     s_base = str(c.get("search_base") or "").strip()
-    s_auth = str(c.get("search_auth") or "").strip() or (
-        "bearer" if provider == "deepseek" else "none")
+    raw_auth = (_search_auth_mem if _search_auth_mem is not None
+                else str(c.get("search_auth") or ""))
+    s_auth = str(raw_auth).strip() or ("bearer" if provider == "deepseek" else "none")
     s_fields = str(c.get("search_fields") or "").strip() or "results[].title,url,summary"
     # 余额接口地址只在特殊场景手填（中转站 / 验收时造坏地址）；留空按 api 推导
     balance_api = str(c.get("balance_api") or "").strip()
@@ -1654,7 +1667,23 @@ def _call_llm_sync(conf, messages, max_tokens=400, temperature=0.9):
     with _http_open(req, 30) as r:
         d = json.loads(r.read(_HTTP_LLM_MAX).decode("utf-8", "replace"))
     _usage_from_response(conf, d)
-    return _extract_text(d["choices"][0]["message"])
+    if not isinstance(d, dict):
+        raise RuntimeError("模型接口返回的不是 JSON 对象")
+    choices = d.get("choices")
+    if (not isinstance(choices, list) or not choices
+            or not isinstance(choices[0], dict)
+            or not isinstance(choices[0].get("message"), dict)):
+        # HTTP 200 也可能是中转站/平台的错误 JSON：直接下标会抛 KeyError，
+        # 调用方日志看不出是接口拒绝；把上游那句人话（脱敏后）带出来。
+        err = d.get("error")
+        if isinstance(err, dict):
+            detail = str(err.get("message") or err.get("msg") or err.get("code")
+                         or err.get("type") or "")
+        else:
+            detail = str(err or d.get("message") or d.get("msg") or "")
+        detail = _redact_secrets(" ".join(detail.split()))[:160]
+        raise RuntimeError("模型接口返回错误：%s" % (detail or "响应里没有 choices"))
+    return _extract_text(choices[0]["message"])
 
 
 # ── 回复判定（非 @ 消息要不要插话）──────────────────────────
@@ -2011,21 +2040,27 @@ async def _turn_collect(appid, gid, sender_key, item, conf):
             cur["items"].append(item)
             cur["last_ts"] = now
             _turn_signal(cur)
-            log("攒批：同人补充第 %d 条，重置静默窗口（%s｜%s）"
-                % (len(cur["items"]),
-                   _group_label(_botdir_ro(appid), gid),
-                   _person_label(_botdir_ro(appid), sender_key, message=item.get("message"), gid=gid)),
-                appid, cat="判定", lv="detail")
-            return [], False
-        batch = {
-            "first_ts": now,
-            "last_ts": now,
-            "items": [item],
-            "ev": asyncio.Event(),
-            "loop": asyncio.get_running_loop(),
-            "done": False,
-        }
-        _turn_batches[bkey] = batch
+            cur_len = len(cur["items"])
+        else:
+            cur = None
+            cur_len = 0
+            batch = {
+                "first_ts": now,
+                "last_ts": now,
+                "items": [item],
+                "ev": asyncio.Event(),
+                "loop": asyncio.get_running_loop(),
+                "done": False,
+            }
+            _turn_batches[bkey] = batch
+    if cur is not None:
+        # log() 会读盘、拿 _log_file_lock 并 flush，不能放在 _turn_lock 里
+        log("攒批：同人补充第 %d 条，重置静默窗口（%s｜%s）"
+            % (cur_len,
+               _group_label(_botdir_ro(appid), gid),
+               _person_label(_botdir_ro(appid), sender_key, message=item.get("message"), gid=gid)),
+            appid, cat="判定", lv="detail")
+        return [], False
 
     judged_count = 0
     try:
@@ -2697,13 +2732,18 @@ def _gif_lzw_decode(raw, min_code_size, need_pixels):
     return out
 
 
+# 纯 Python 兜底每像素要 4 字节画布 + 4 字节 PNG 行缓冲 + 1 字节索引，外加 LZW 表：
+# 16M 像素峰值 >150MB 会把整个 App OOM 掉；4M 像素足够聊天表情首帧，峰值 <30MB。
+_GIF_MAX_PIXELS = 4_000_000
+
+
 def _gif_first_frame_to_png(data):
     """纯 Python 提取 GIF 首帧并编码为 PNG（无 PIL/Android 时的零依赖兜底）。"""
     import struct
     if not data or len(data) < 14 or data[:6] not in (b"GIF87a", b"GIF89a"):
         return None
     sw, sh, packed, _bg, _aspect = struct.unpack_from("<HHBBB", data, 6)
-    if sw <= 0 or sh <= 0 or sw * sh > 16000000:
+    if sw <= 0 or sh <= 0 or sw * sh > _GIF_MAX_PIXELS:
         return None
     pos = 13
     gct = None
@@ -2742,7 +2782,7 @@ def _gif_first_frame_to_png(data):
                 return None
             left, top, iw, ih, iflags = struct.unpack_from("<HHHHB", data, pos)
             pos += 9
-            if iw <= 0 or ih <= 0 or iw * ih > 16000000:
+            if iw <= 0 or ih <= 0 or iw * ih > _GIF_MAX_PIXELS:
                 return None
             palette = gct
             if iflags & 0x80:
@@ -3081,6 +3121,7 @@ def _describe_image(conf, data_url, appid="", name="图片", nbytes=0):
         except Exception as e:
             log("识图失败：%r（模型 %s）" % (e, model), appid, cat="错误")
             return ""
+        _usage_from_response(conf, d)     # 识图也吃 token：记进 usage.json（槽位 vision）
         try:
             desc = _extract_text((d.get("choices") or [{}])[0].get("message") or {})
         except Exception:
@@ -4619,10 +4660,11 @@ _ARC_RECALL_N = 8              # 召回取最近 8 条
 _ARC_HIT_CHARS = 200           # 召回单条截断
 _ARC_EXPORT_MAX = 100000       # 导出口数上限（够用又不会把内存撑爆）
 
-_arc_lock = threading.RLock()
+_arc_lock = threading.RLock()   # 只护内存账本（缓冲 / 映射 / 连接表），绝不跨 SQLite I/O 持它
 _arc_buf = []                  # 待写缓冲：[{botdir, chat_type, chat_id, …, done}]
 _arc_last = {}                 # (botdir, chat_type, chat_id) -> 已落盘那条请求行的 id
-_arc_db = {}                   # botdir -> {"conn": …, "mode": "FTS5"|"LIKE"}
+_arc_db = {}                   # botdir -> {"conn": …, "mode": "FTS5"|"LIKE", "lock": 该连接的锁}
+_arc_db_connecting = {}        # botdir -> Event：并发首次建库只让一个线程做，其余等结果
 _arc_trim_ts = {}              # botdir -> 上次滚动清理的时间
 _arc_off = ""                  # 非空 = sqlite3 用不了，整块功能静默关闭（不影响收发消息）
 _arc_worker = {"on": False}
@@ -4785,11 +4827,25 @@ def _arc_connect(botdir):
         got = _arc_db.get(botdir)
         if got is not None:
             return got
-        appid = _arc_appid(botdir)
+        wait_ev = _arc_db_connecting.get(botdir)
+        founder = wait_ev is None
+        if founder:
+            wait_ev = threading.Event()
+            _arc_db_connecting[botdir] = wait_ev
+    if not founder:
+        # 另一个线程正在建这个库：等它发布结果，别重复打开/升级同一份 SQLite
+        wait_ev.wait(15.0)
+        with _arc_lock:
+            return _arc_db.get(botdir)
+
+    appid = _arc_appid(botdir)
+    conn = None
+    try:
         try:
             import sqlite3
         except Exception as e:
-            _arc_off = "sqlite3 不可用：%r" % e
+            with _arc_lock:
+                _arc_off = "sqlite3 不可用：%r" % e
             log("消息存档关闭：%s（收发消息照常，只是不落库）" % _arc_off, appid, cat="系统")
             return None
         try:
@@ -4804,6 +4860,11 @@ def _arc_connect(botdir):
                 " text TEXT, reply_text TEXT)")
         except Exception as e:
             log("存档：打开 messages.db 失败（%r）→ 本次不落库" % e, appid, cat="错误")
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
             return None
         try:
             mode = _arc_setup_fts(conn, botdir)
@@ -4818,9 +4879,14 @@ def _arc_connect(botdir):
                 conn.commit()
             except Exception:
                 pass
-        info = {"conn": conn, "mode": mode}
-        _arc_db[botdir] = info
+        info = {"conn": conn, "mode": mode, "lock": threading.RLock()}
+        with _arc_lock:
+            _arc_db[botdir] = info
         return info
+    finally:
+        with _arc_lock:
+            _arc_db_connecting.pop(botdir, None)
+        wait_ev.set()
 
 
 def _arc_start_worker():
@@ -4871,18 +4937,28 @@ def _arc_daily(now=None):
     """每天滚动清理一次（启动时已经清过一次，见 _arc_boot）；删掉的 bot 顺手关库。"""
     now = time.time() if now is None else now
     with _arc_lock:
-        gone = [bd for bd in list(_arc_db.keys()) if not os.path.isdir(str(bd or ""))]
-        for bd in gone:
+        snapshot = list(_arc_db.keys())
+    gone_info = []
+    for bd in snapshot:
+        if os.path.isdir(str(bd or "")):      # stat 在锁外做
+            continue
+        with _arc_lock:
             info = _arc_db.pop(bd, None)
             _arc_trim_ts.pop(bd, None)
-            if info is not None:
-                try:
-                    info["conn"].close()
-                except Exception:
-                    pass
-    for botdir in list(_arc_db.keys()):
-        if now - float(_arc_trim_ts.get(botdir) or 0.0) < 86400:
-            continue
+        if info is not None:
+            gone_info.append(info)
+    for info in gone_info:
+        try:
+            with info["lock"]:
+                info["conn"].close()
+        except Exception:
+            pass
+    due = []
+    with _arc_lock:
+        for botdir in list(_arc_db.keys()):
+            if now - float(_arc_trim_ts.get(botdir) or 0.0) >= 86400:
+                due.append(botdir)
+    for botdir in due:
         _arc_trim(botdir)
 
 
@@ -4901,7 +4977,8 @@ def _arc_trim(botdir, days=0, per_chat=0):
     cutoff = int(time.time()) - days * 86400
     n_old = 0
     n_over = 0
-    with _arc_lock:
+    err = None
+    with info["lock"]:
         try:
             n_old = int(conn.execute("DELETE FROM msg WHERE ts < ?", (cutoff,)).rowcount or 0)
             rows = conn.execute(
@@ -4913,10 +4990,17 @@ def _arc_trim(botdir, days=0, per_chat=0):
                     " AND chat_id = ? ORDER BY ts ASC, id ASC LIMIT ?)",
                     (ct, cid, int(cnt) - per_chat)).rowcount or 0)
             conn.commit()
-            _arc_trim_ts[str(botdir)] = time.time()
         except Exception as e:
-            log("存档：滚动清理失败（忽略）：%r" % e, _arc_appid(botdir), cat="错误")
-            return 0, 0
+            err = e
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+    if err is not None:
+        log("存档：滚动清理失败（忽略）：%r" % err, _arc_appid(botdir), cat="错误")
+        return 0, 0
+    with _arc_lock:
+        _arc_trim_ts[str(botdir)] = time.time()
     if n_old or n_over:
         log("存档清理：保留 %d 天 / 每会话 %d 条 → 删掉 %d 条（超期 %d + 超量 %d）"
             % (days, per_chat, n_old + n_over, n_old, n_over),
@@ -4986,27 +5070,32 @@ def _arc_flush(force=False):
             continue            # 库打不开：这批留在缓冲里，下一跳再试
         conn = info["conn"]
         last_updates = []
-        try:
-            for r in br_rows:
-                cur = conn.execute(
-                    "INSERT INTO msg(chat_type, chat_id, author_openid, author_name, ts,"
-                    " text, reply_text) VALUES(?,?,?,?,?,?,?)",
-                    (r["chat_type"], r["chat_id"], r["author_openid"], r["author_name"],
-                     r["ts"], r["text"], r["reply_text"]))
-                rid = int(cur.lastrowid or 0)
-                if rid and not r["reply_text"]:
-                    # 只有「还没补过回复」的请求行才记下来，回复到了 UPDATE 它
-                    last_updates.append(((r["botdir"], r["chat_type"], r["chat_id"]), rid))
-            conn.commit()
-        except Exception as e:
-            log("存档：写入失败，保留缓冲稍后重试：%r" % e, _arc_appid(bd), cat="错误")
+        err = None
+        with info["lock"]:
             try:
-                conn.rollback()
-            except Exception:
-                pass
+                for r in br_rows:
+                    cur = conn.execute(
+                        "INSERT INTO msg(chat_type, chat_id, author_openid, author_name, ts,"
+                        " text, reply_text) VALUES(?,?,?,?,?,?,?)",
+                        (r["chat_type"], r["chat_id"], r["author_openid"], r["author_name"],
+                         r["ts"], r["text"], r["reply_text"]))
+                    rid = int(cur.lastrowid or 0)
+                    if rid and not r["reply_text"]:
+                        # 只有「还没补过回复」的请求行才记下来，回复到了 UPDATE 它
+                        last_updates.append(((r["botdir"], r["chat_type"], r["chat_id"]), rid))
+                conn.commit()
+            except Exception as e:
+                err = e
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+        if err is not None:
+            log("存档：写入失败，保留缓冲稍后重试：%r" % err, _arc_appid(bd), cat="错误")
             continue
-        for key, rid in last_updates:
-            _arc_last[key] = rid
+        with _arc_lock:
+            for key, rid in last_updates:
+                _arc_last[key] = rid
         for r in br_rows:
             done_ids.add(id(r))
         n += len(br_rows)
@@ -5037,16 +5126,25 @@ def _arc_reply(botdir, chat_type, chat_id, reply_text):
                 r["done"] = True
                 return True
         rid = _arc_last.get(key)
-        info = _arc_connect(key[0])
-        if not rid or info is None:
-            return False
+    if not rid:
+        return False
+    info = _arc_connect(key[0])
+    if info is None:
+        return False
+    err = None
+    with info["lock"]:
         try:
             info["conn"].execute("UPDATE msg SET reply_text = ? WHERE id = ?", (one, rid))
             info["conn"].commit()
             return True
         except Exception as e:
-            log("存档：补 reply_text 失败（忽略）：%r" % e, _arc_appid(key[0]), cat="错误")
-            return False
+            err = e
+            try:
+                info["conn"].rollback()
+            except Exception:
+                pass
+    log("存档：补 reply_text 失败（忽略）：%r" % err, _arc_appid(key[0]), cat="错误")
+    return False
 
 
 def _arc_reply_by_key(botdir, key, reply_text):
@@ -5071,18 +5169,25 @@ def _arc_reply_clear(botdir, key):
                 r["done"] = False
                 return True
         rid = _arc_last.get(kk)
-        if not rid:
-            return False
-        info = _arc_connect(str(botdir))
-        if info is None:
-            return False
+    if not rid:
+        return False
+    info = _arc_connect(str(botdir))
+    if info is None:
+        return False
+    err = None
+    with info["lock"]:
         try:
             info["conn"].execute("UPDATE msg SET reply_text = '' WHERE id = ?", (rid,))
             info["conn"].commit()
             return True
         except Exception as e:
-            log("存档：回滚 reply_text 失败（忽略）：%r" % e, _arc_appid(str(botdir)), cat="错误")
-            return False
+            err = e
+            try:
+                info["conn"].rollback()
+            except Exception:
+                pass
+    log("存档：回滚 reply_text 失败（忽略）：%r" % err, _arc_appid(str(botdir)), cat="错误")
+    return False
 
 
 def _memory_drop_last_assistant(botdir, key, text):
@@ -5122,14 +5227,16 @@ def _arc_fts_query(q):
     return " OR ".join(['"' + t.replace('"', "") + '"' for t in toks if t])
 
 
-def _arc_like(conn, q, n):
+def _arc_like(conn, q, n, lock=None):
     """LIKE 兜底检索：整库没有 FTS5，或关键词短于 3 个字喂不动 trigram 时用它。"""
     like = "%" + str(q) + "%"
-    with _arc_lock:
-        return conn.execute(
-            "SELECT ts, author_openid, author_name, text, reply_text FROM msg"
-            " WHERE text LIKE ? OR reply_text LIKE ? ORDER BY ts DESC, id DESC LIMIT ?",
-            (like, like, int(n))).fetchall()
+    sql = ("SELECT ts, author_openid, author_name, text, reply_text FROM msg"
+           " WHERE text LIKE ? OR reply_text LIKE ? ORDER BY ts DESC, id DESC LIMIT ?")
+    args = (like, like, int(n))
+    if lock is None:
+        return conn.execute(sql, args).fetchall()
+    with lock:
+        return conn.execute(sql, args).fetchall()
 
 
 def archive_search(botdir, query, n=0):
@@ -5152,7 +5259,7 @@ def archive_search(botdir, query, n=0):
         mq = _arc_fts_query(q)
         if mq:
             try:
-                with _arc_lock:
+                with info["lock"]:
                     rows = conn.execute(
                         "SELECT m.ts, m.author_openid, m.author_name, m.text, m.reply_text"
                         " FROM msg_fts JOIN msg m ON m.id = msg_fts.rowid"
@@ -5165,9 +5272,9 @@ def archive_search(botdir, query, n=0):
             if rows:
                 return mode, list(reversed(rows))
             # trigram 要求关键词 ≥3 个字符：短词（「张伟」）MATCH 必然 0 条，补一次 LIKE
-            extra = _arc_like(conn, q, n)
+            extra = _arc_like(conn, q, n, info["lock"])
             return ((mode + "→LIKE") if extra else mode), list(reversed(extra))
-    return "LIKE", list(reversed(_arc_like(conn, q, n)))
+    return "LIKE", list(reversed(_arc_like(conn, q, n, info["lock"])))
 
 
 def _recall_line(r):
@@ -5222,7 +5329,7 @@ def archive_stats(botdir):
     if info is not None:
         mode = info["mode"]
         try:
-            with _arc_lock:
+            with info["lock"]:
                 rows = int(info["conn"].execute("SELECT COUNT(*) FROM msg").fetchone()[0] or 0)
         except Exception:
             rows = -1
@@ -5246,14 +5353,16 @@ def archive_clear(botdir):
     conn = info["conn"]
     n = 0
     with _arc_lock:
+        # 缓冲里还没落盘的也算「清空」：一起丢掉，否则清完又冒出来几条
+        keep = [r for r in _arc_buf if r["botdir"] != botdir]
+        n = len(_arc_buf) - len(keep)
+        del _arc_buf[:]
+        _arc_buf.extend(keep)
+        for k in [k for k in list(_arc_last.keys()) if k[0] == botdir]:
+            del _arc_last[k]
+    err = None
+    with info["lock"]:
         try:
-            # 缓冲里还没落盘的也算「清空」：一起丢掉，否则清完又冒出来几条
-            keep = [r for r in _arc_buf if r["botdir"] != botdir]
-            n = len(_arc_buf) - len(keep)
-            del _arc_buf[:]
-            _arc_buf.extend(keep)
-            for k in [k for k in list(_arc_last.keys()) if k[0] == botdir]:
-                del _arc_last[k]
             n += int(conn.execute("DELETE FROM msg").rowcount or 0)
             conn.commit()
             try:
@@ -5261,8 +5370,14 @@ def archive_clear(botdir):
             except Exception:
                 pass
         except Exception as e:
-            log("存档：清空失败：%r" % e, _arc_appid(botdir), cat="错误")
-            return json.dumps({"rows": 0, "bytes": _arc_bytes(_arc_path(botdir))})
+            err = e
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+    if err is not None:
+        log("存档：清空失败：%r" % err, _arc_appid(botdir), cat="错误")
+        return json.dumps({"rows": 0, "bytes": _arc_bytes(_arc_path(botdir))})
     log("存档已清空：删掉 %d 条，文件现在 %d 字节（%s）"
         % (n, _arc_bytes(_arc_path(botdir)), _arc_path(botdir)), _arc_appid(botdir), cat="系统")
     return json.dumps({"rows": n, "bytes": _arc_bytes(_arc_path(botdir))}, ensure_ascii=False)
@@ -5280,7 +5395,7 @@ def archive_export_text(botdir, max_rows=0):
         return ""
     limit = int(max_rows or _ARC_EXPORT_MAX)
     try:
-        with _arc_lock:
+        with info["lock"]:
             rows = info["conn"].execute(
                 "SELECT chat_type, author_openid, author_name, ts, text, reply_text FROM msg"
                 " ORDER BY ts ASC, id ASC LIMIT ?", (limit,)).fetchall()
@@ -6808,12 +6923,26 @@ def _video_links(text):
     return out
 
 
+# bili_cookie 的内存覆盖（Kotlin 侧将来可经 set_bili_cookie 传进来，避免明文落盘）；
+# None = 没设置，照旧读 bili_cookie.txt。
+_bili_cookie_mem = None
+
+
+def set_bili_cookie(cookie):
+    """内存覆盖 B 站 cookie；传 None 恢复读盘回退，传空串表示已登出。"""
+    global _bili_cookie_mem
+    _bili_cookie_mem = None if cookie is None else str(cookie).strip()
+    return "OK"
+
+
 def _bili_cookie(base=""):
     """B 站 cookie：<filesDir>/bili_cookie.txt（Kotlin 侧写进去的登录态）。
 
     base 就是 <filesDir>/localbot，所以先看它的上一级。**任何日志都不打印内容**
     （只报有没有），有登录态才可能从 WBI 端点取到字幕列表。
     """
+    if _bili_cookie_mem is not None:
+        return _bili_cookie_mem
     root = str(base if base is not None else (_base_dir or ""))
     cands = []
     if root:
@@ -6895,21 +7024,41 @@ def _wbi_key(url):
     return str(url or "").rsplit("/", 1)[-1].split(".")[0]
 
 
+_WBI_TTL = 6 * 3600        # nav 的 wbi_img 一天一换：缓存 6 小时，别每个视频都打一次 nav
+_WBI_CACHE_MAX = 8
+_wbi_cache = {}            # cookie 摘要 -> (取到的时间戳, mixin key)；只用内存，重启清零
+
+
 def _wbi_sign(params, cookie, appid=""):
     """WBI 签名：wts + 按 mixin 表重排过的 key 做 md5，返回 query 串（失败 None）。
 
-    需要登录态的接口（player/wbi/v2）就靠它：keys 从 /x/web-interface/nav 现取。
+    需要登录态的接口（player/wbi/v2）就靠它：keys 从 /x/web-interface/nav 取；
+    取到后缓存 _WBI_TTL 秒，省掉每个视频都打一次 nav（慢且易被 -412）。
     """
     import hashlib
     import urllib.parse
-    nav = _video_json(_VIDEO_NAV_API, appid, headers={"Cookie": cookie} if cookie else None)
-    img = _video_data(nav).get("wbi_img")
-    if not isinstance(img, dict):
-        return None
-    raw = _wbi_key(img.get("img_url")) + _wbi_key(img.get("sub_url"))
-    if len(raw) < 64:
-        return None
-    mixin = "".join(raw[i] for i in _WBI_MIXIN if i < len(raw))[:32]
+    ck = hashlib.md5(str(cookie or "").encode("utf-8")).hexdigest()
+    now = time.time()
+    mixin = ""
+    with _video_lock:
+        hit = _wbi_cache.get(ck)
+        if hit is not None and now - float(hit[0]) < _WBI_TTL:
+            mixin = hit[1]
+    if not mixin:
+        nav = _video_json(_VIDEO_NAV_API, appid, headers={"Cookie": cookie} if cookie else None)
+        img = _video_data(nav).get("wbi_img")
+        if not isinstance(img, dict):
+            return None
+        raw = _wbi_key(img.get("img_url")) + _wbi_key(img.get("sub_url"))
+        if len(raw) < 64:
+            return None
+        mixin = "".join(raw[i] for i in _WBI_MIXIN if i < len(raw))[:32]
+        with _video_lock:
+            _wbi_cache[ck] = (now, mixin)
+            if len(_wbi_cache) > _WBI_CACHE_MAX:
+                old = sorted(_wbi_cache.items(), key=lambda r: r[1][0])
+                for k, _v in old[:len(old) - _WBI_CACHE_MAX]:
+                    _wbi_cache.pop(k, None)
     q = dict(params or {})
     q["wts"] = int(time.time())
     base_q = urllib.parse.urlencode(sorted(q.items()))
@@ -7137,7 +7286,13 @@ def _video_points(appid, chunks):
             % _VIDEO_HEAD, appid, cat="判定")
         return []
     out = []
+    dead = getattr(_video_budget, "deadline", 0.0)
     for i, c in enumerate(chunks):
+        # 一条消息给视频的 12 秒预算也包括摘要：超了就不再为后段字幕调模型
+        if dead and time.time() >= dead:
+            log("视频：字幕摘要超过 %.0f 秒预算，后 %d 段不再调用模型"
+                % (_VIDEO_BUDGET, len(chunks) - i), appid, cat="判定", lv="detail")
+            break
         try:
             say = _call_llm_sync(conf, [{"role": "system", "content": _VIDEO_SUM_PROMPT},
                                         {"role": "user", "content": c}],
