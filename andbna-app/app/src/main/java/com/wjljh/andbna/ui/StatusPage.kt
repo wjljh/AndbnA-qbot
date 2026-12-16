@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.DeveloperBoard
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Forum
@@ -76,6 +77,7 @@ import com.wjljh.andbna.ui.component.PanelSecondaryButton
 import com.wjljh.andbna.ui.component.PanelStatCard
 import com.wjljh.andbna.ui.component.PanelTertiaryButton
 import com.wjljh.andbna.ui.component.PanelTokens
+import com.wjljh.andbna.ui.component.PrefArrowRow
 import com.wjljh.andbna.ui.component.PrefBasicRow
 import com.wjljh.andbna.ui.component.PrefCardContent
 import com.wjljh.andbna.ui.component.PrefDivider
@@ -522,14 +524,21 @@ private fun LocalStatusContent(
             }
         }
 
-        // 加入 QQ 群聊：单独一张卡，紧跟数据目录
+        // 社区与源码：加入 QQ 群聊 + 在 GitHub 查看源码，合并成一张卡，紧跟数据目录
         item(key = "qq_group") {
             PrefSection {
-                PrefBasicRow(
+                PrefArrowRow(
                     title = "加入 QQ 群聊",
                     summary = "点击加入 AndbnA 官方 QQ 群",
                     icon = Icons.Filled.Forum,
                     onClick = { openQqGroup(ctx) },
+                )
+                PrefDivider()
+                PrefArrowRow(
+                    title = "在 GitHub 查看源码",
+                    summary = "点击打开项目仓库",
+                    icon = Icons.Filled.Code,
+                    onClick = { openGitHub(ctx) },
                 )
             }
         }

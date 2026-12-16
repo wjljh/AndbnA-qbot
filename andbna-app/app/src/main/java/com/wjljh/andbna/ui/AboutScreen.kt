@@ -20,6 +20,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Code
+import androidx.compose.material.icons.filled.Forum
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -157,7 +159,24 @@ fun AboutScreen(metrics: Metrics, onBack: () -> Unit) {
             )
         }
 
-        // ③ 这是什么 App
+        // ③ 加入 QQ 群聊 + 在 GitHub 查看源码
+        PrefSection {
+            PrefArrowRow(
+                title = "加入 QQ 群聊",
+                summary = "点击打开 QQ 加群链接",
+                icon = Icons.Filled.Forum,
+                onClick = { openQqGroup(ctx) },
+            )
+            PrefDivider()
+            PrefArrowRow(
+                title = "在 GitHub 查看源码",
+                summary = "点击打开项目仓库",
+                icon = Icons.Filled.Code,
+                onClick = { openGitHub(ctx) },
+            )
+        }
+
+        // ④ 这是什么 App
         PrefSection {
             PrefCardContent(gap = 6.dp) {
                 Text(
@@ -175,7 +194,7 @@ fun AboutScreen(metrics: Metrics, onBack: () -> Unit) {
             }
         }
 
-        // ③ 技术信息
+        // ⑤ 技术信息
         PrefSection(title = "技术信息") {
             PrefBasicRow(title = "Android 版本", endText = about.android)
             PrefBasicRow(title = "设备型号", endText = about.device)
@@ -183,11 +202,6 @@ fun AboutScreen(metrics: Metrics, onBack: () -> Unit) {
             PrefBasicRow(title = "构建时间", endText = about.buildTime)
             PrefBasicRow(title = "Python", endText = about.python)
             PrefBasicRow(title = "Chaquopy", endText = about.chaquopy)
-            PrefBasicRow(
-                title = "加入 QQ 群聊",
-                summary = "点击打开 QQ 加群链接",
-                onClick = { openQqGroup(ctx) },
-            )
         }
 
         // ④ 开源致谢（许可证说明在下一段）
@@ -231,9 +245,12 @@ internal const val COST_NOTE = "金额按上游余额差值估算，含其它端
 /** 官方 QQ 群加群链接。 */
 internal const val QQ_GROUP_URL = "https://qm.qq.com/q/6G2Qxf7E5O"
 
-/** 用系统应用打开官方 QQ 群加群链接；无可用应用或异常时弹提示不崩。 */
-internal fun openQqGroup(ctx: Context) {
-    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(QQ_GROUP_URL)).apply {
+/** 项目 GitHub 仓库链接。 */
+internal const val GITHUB_REPO_URL = "https://github.com/wjljh/AndbnA-qbot"
+
+/** 用系统应用打开外部链接；无可用应用或异常时弹提示不崩。 */
+internal fun openExternal(ctx: Context, url: String) {
+    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
         if (ctx !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     }
     try {
@@ -244,6 +261,12 @@ internal fun openQqGroup(ctx: Context) {
         AppToast.show("没有可打开链接的应用")
     }
 }
+
+/** 用系统应用打开官方 QQ 群加群链接。 */
+internal fun openQqGroup(ctx: Context) = openExternal(ctx, QQ_GROUP_URL)
+
+/** 用系统应用打开项目 GitHub 仓库链接。 */
+internal fun openGitHub(ctx: Context) = openExternal(ctx, GITHUB_REPO_URL)
 
 /** 应用图标：直接取 mipmap/ic_launcher（自适应图标 XML 也画得出来），画不出来就退回字母块。 */
 @Composable
