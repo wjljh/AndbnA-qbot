@@ -106,6 +106,11 @@ fun BiliLoginScreen(onBack: () -> Unit) {
         qr = withContext(Dispatchers.IO) {
             runCatching { BiliAuth.qrBitmap(code.url).asImageBitmap() }.getOrNull()
         }
+        // 二维码位图生成失败时直接停止，避免无码空转轮询 3 分钟
+        if (qr == null) {
+            status = BILI_FAILED
+            return@LaunchedEffect
+        }
         // 只在前台 STARTED 时轮询扫码状态：切去 B 站扫码期间不空轮询，切回后沿用同一个二维码继续轮询
         var pollsLeft = BILI_POLL_MAX
         var finished = false

@@ -194,11 +194,11 @@ object UpdateInstaller {
                 Build.SUPPORTED_ABIS.joinToString("/"))
         }
 
-        // ④ 签名
-        val mine = installedSignature(pm, ctx.packageName)
-        val theirs = archiveSignature(arch)
+        // ④ 签名（支持多签名全集合比对与 APK v3 证书轮转链校验）
+        val mine = installedSigningProfile(pm, ctx.packageName)
+        val theirs = archiveSigningProfile(arch)
         if (mine == null || theirs == null) return Check(false, "读不出签名（无法确认是自己的包）")
-        if (!mine.contentEquals(theirs)) return Check(false, "签名与已安装版本不一致")
+        if (!signaturesCompatible(mine, theirs)) return Check(false, "签名与已安装版本不一致")
 
         return Check(true)
     }
@@ -412,28 +412,57 @@ object UpdateInstaller {
         }
     }.getOrDefault(emptyList())
 
-    private fun installedSignature(pm: PackageManager, pkg: String): ByteArray? = runCatching {
+    /** 签名证书指纹轮廓：区分多签名全集合与单签名证书轮转历史（history 按旧→新排列，末项为当前签名）。 */
+    internal data class SigningProfile(
+        val multipleSigners: Boolean,
+        val certDigests: List<String>,
+    )
+
+    private fun certSha256Hex(sig: Signature): String =
+        MessageDigest.getInstance("SHA-256").digest(sig.toByteArray()).joinToString("") { "%02x".format(it) }
+
+    private fun installedSigningProfile(pm: PackageManager, pkg: String): SigningProfile? = runCatching {
         val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             PackageManager.GET_SIGNING_CERTIFICATES
         } else {
             @Suppress("DEPRECATION")
             PackageManager.GET_SIGNATURES
         }
-        firstSignature(pm.getPackageInfo(pkg, flags))
+        extractSigningProfile(pm.getPackageInfo(pkg, flags))
     }.getOrNull()
 
-    private fun archiveSignature(info: PackageInfo): ByteArray? = runCatching { firstSignature(info) }.getOrNull()
+    private fun archiveSigningProfile(info: PackageInfo): SigningProfile? =
+        runCatching { extractSigningProfile(info) }.getOrNull()
 
-    private fun firstSignature(info: PackageInfo): ByteArray? {
-        val sigs: Array<Signature>? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            info.signingInfo?.let { si ->
-                if (si.hasMultipleSigners()) si.apkContentsSigners else si.signingCertificateHistory
-            }
-        } else {
-            @Suppress("DEPRECATION")
-            info.signatures
+    private fun extractSigningProfile(info: PackageInfo): SigningProfile? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val si = info.signingInfo ?: return null
+            val multi = si.hasMultipleSigners()
+            val raw = if (multi) si.apkContentsSigners else si.signingCertificateHistory
+            val digests = raw?.map { certSha256Hex(it) }.orEmpty()
+            return if (digests.isEmpty()) null else SigningProfile(multi, digests)
         }
-        return sigs?.firstOrNull()?.toByteArray()
+        @Suppress("DEPRECATION")
+        val raw = info.signatures
+        val digests = raw?.map { certSha256Hex(it) }.orEmpty()
+        if (digests.isEmpty()) return null
+        return SigningProfile(multipleSigners = digests.size > 1, certDigests = digests)
+    }
+
+    /**
+     * 校验安装包签名与已安装版本兼容：
+     *  · 多签名：双方签名者证书全集合必须完全一致（忽略顺序）；
+     *  · 单签名/轮转：新包的签名历史（经 PackageManager 校验的 v3 轮转链）必须包含已安装版本的当前签名（history 末项）。
+     *    既支持常规同证书升级，也支持 [A] → [A, B] 密钥轮转，同时拒绝回退到旧证书 [A, B] → [A] 或无关证书 [C]。
+     */
+    internal fun signaturesCompatible(installed: SigningProfile, archive: SigningProfile): Boolean {
+        if (installed.certDigests.isEmpty() || archive.certDigests.isEmpty()) return false
+        if (installed.multipleSigners || archive.multipleSigners) {
+            return installed.multipleSigners == archive.multipleSigners &&
+                installed.certDigests.toSet() == archive.certDigests.toSet()
+        }
+        val currentInstalled = installed.certDigests.last()
+        return currentInstalled in archive.certDigests
     }
 
     // ── 通知 ────────────────────────────────────────────────────────────────

@@ -978,10 +978,10 @@ object BotStore {
             .put("web_search_enabled", ctx.webSearchEnabled)
             .put("search_persona_style", ctx.searchPersonaStyle)
             .put("search_auto_decide", ctx.searchAutoDecide)
-            // 搜索后端：换后端不影响上层（统一 [{title,url,summary}]）
+            // 搜索后端：换后端不影响上层（统一 [{title,url,summary}]）；
+            // search_auth 含鉴权密钥不再明文落盘 llm.json，由 BotHost.pushRuntimeConfig 经 set_search_auth 推入 Python 内存
             .put("search_provider", ctx.searchProvider)
             .put("search_base", ctx.searchBase)
-            .put("search_auth", ctx.searchAuth)
             .put("search_fields", ctx.searchFields)
             // Bot 互聊（1.0.8）：多 bot 谁回 / 连续发言上限 / 静默分钟 / 真人每小时上限 / 回复延迟
             .put("gate_enabled", ctx.botGateEnabled)

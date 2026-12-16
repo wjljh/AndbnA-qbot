@@ -13,7 +13,7 @@ import java.util.Locale
  * 那些 `:shell` 是 Shizuku 的 UserService 进程（app_process64 + framework + 本 App 的 APK，
  * 每个几十上百 MB）。只要客户端进程先死，Shizuku 13.7 不会立刻回收它，它就挂成 PPID=1 的孤儿。
  * 源头堵在别处（root 模式不 bind、按需绑定、切出 ADB 时 unbind、BotService 销毁时 unbind），
- * 这里负责把「真没人管」的收掉：App 起一次 + 之后每 2 分钟一次，阈值 300 秒。
+ * 这里负责把「真没人管」的收掉：App 起一次 + 之后每 10 分钟一次，阈值 300 秒。
  *
  * 认人三条同时成立才动手，宁漏不错：
  *  ① ARGS 里出现 `<包名>:shell`（看门狗脚本的 argv 是 `sh /…/autopull/watchdog.sh`，不含它）；
@@ -28,7 +28,7 @@ object ShellJanitor {
     private const val TAG = "AndbnA"
     private const val PREFIX = "清理残留 shell："
     private const val STALE_SEC = 300
-    private const val PERIOD_MS = 2 * 60 * 1000L
+    private const val PERIOD_MS = 10 * 60 * 1000L
     private const val LOGDIR = "autopull"
     private const val LOGFILE = "autopull.log"
 

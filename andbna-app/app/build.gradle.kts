@@ -16,8 +16,11 @@ android {
         applicationId = "com.wjljh.andbna.qbot"
         minSdk = 26
         targetSdk = 37
-        versionCode = 2701
-        versionName = "2.7.1-pre1"
+        // 6 位 versionCode 方案（与 local/Updater.kt 的 versionCodeOf 同步）：
+        // 正式版 = major*100000 + minor*10000 + patch*1000（如 2.8.0 → 280000）
+        // 预发布 = 该正式版基值 - (10 - n)（如 2.8.0-pre1 → 279991）
+        versionCode = 280000
+        versionName = "2.8.0"
 
         // Chaquopy 版本：插件版本就是运行时依赖（com.chaquo.python.runtime:chaquopy_java）的版本，
         // 从根构建脚本的插件声明里读，避免在源码里再抄一份常量。
@@ -57,8 +60,10 @@ android {
         }
         release {
             signingConfig = signingConfigs.getByName("andbna")
-            // R8 需在真机实测 Chaquopy 反射、Shizuku UserService (Class.forName) 与 miuix 反射后再开启
-            isMinifyEnabled = false
+            // 开启 R8 裁剪（尤其裁掉 material-icons-extended 未引用图标）与资源压缩；
+            // Chaquopy / Shizuku UserService / AIDL / ripple / miuix 反射保留规则见 proguard-rules.pro
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

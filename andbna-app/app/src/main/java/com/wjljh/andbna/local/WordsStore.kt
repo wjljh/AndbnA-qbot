@@ -6,69 +6,20 @@ import org.json.JSONObject
 import java.io.File
 
 /**
- * 口癖 / 称呼 / 问候语：**全局一份**（不按 bot），落在应用私有目录：
+ * 每个 bot 独立的称呼 / 问候语存储（运行期由 Python 侧现读）：
  *
- *  · files/phrases.json    {"tics": ["…"], "aliases": {"对谁": "怎么叫"}}
- *  · files/greetings.json  ["早上好呀", …]
+ *  · <botdir>/phrases.json    {"aliases": {"master": "怎么叫主人", "others": "怎么叫其他人"}}
+ *  · <botdir>/greetings.json  {"preset": true|false, "enabled": true|false, "targets": {...},
+ *                              "slots": [{"name": "早上", "at": "08:00", "window_min": 30,
+ *                                         "disabled": false, "lines": ["…"]}]}
  *
- * 这两份**全局**文件已被「每个 bot 一份」取代（见本文件末尾 botDir / loadBot 那段）：
- * bot_runner 运行时只读 <botdir>/phrases.json 与 <botdir>/greetings.json，全局这两份
- * 只在 bot 启动时被 _migrate_words 迁移一次。上半部分的全局读写留给旧「文案」页，
- * 下一轮改 UI 时换成 loadBot / saveBotAliases / saveBotSlots。读取一律容错：
- * 文件缺失 / 解析失败 → 当空，不抛给页面。
- * 写入是 tmp + rename 原子替换，避免进程被杀时留下半截 JSON。
+ * 读取一律容错：文件缺失 / 解析失败 → 当空，不抛给页面。
+ * 写入走 AtomicFile 原子替换，避免进程被杀时留下半截 JSON。
  */
 object WordsStore {
 
     const val PHRASES = "phrases.json"
     const val GREETINGS = "greetings.json"
-
-    /**
-     * 三份内容；aliases 用有序对，保住页面上的行顺序（JSONObject 的键序就是写入序）。
-     *
-     * 只有旧「人格 / 文案」页用过它，那张页已经拆掉（口癖下线、称呼 / 问候搬到 bot 编辑页），
-     * 所以整套全局读写都标 Deprecated：留着只为不删文件、不破坏旧版本升级过来的数据，
-     * 现在没有任何调用点（新的入口一律走下面的 loadBot / saveBot*）。
-     */
-    @Deprecated("全局文案已下线：称呼/问候改成每个 bot 一份，用 loadBot / saveBot*")
-    class Words(
-        val tics: List<String> = emptyList(),
-        val aliases: List<Pair<String, String>> = emptyList(),
-        val greetings: List<String> = emptyList(),
-    )
-
-    fun phrasesFile(ctx: Context): File = File(ctx.filesDir, PHRASES)
-
-    fun greetingsFile(ctx: Context): File = File(ctx.filesDir, GREETINGS)
-
-    @Deprecated("全局文案已下线：改用 loadBot(ctx, appid)")
-    @Suppress("DEPRECATION") // 这个函数自己就是旧的：里面构造 Words 也算「用旧 API」
-    fun load(ctx: Context): Words {
-        val p = try {
-            val o = JSONObject(phrasesFile(ctx).readText())
-            val tics = trimAll(o.optJSONArray("tics"))
-            val aliasObj = o.optJSONObject("aliases")
-            val aliases = ArrayList<Pair<String, String>>()
-            if (aliasObj != null) {
-                val it = aliasObj.keys()
-                while (it.hasNext()) {
-                    val k = it.next().trim()
-                    val v = aliasObj.optString(k, "").trim()
-                    if (k.isNotEmpty() && v.isNotEmpty()) aliases.add(k to v)
-                }
-            }
-            tics to aliases
-        } catch (e: Exception) {
-            emptyList<String>() to emptyList<Pair<String, String>>()
-        }
-        return Words(p.first, p.second, loadGreetings(ctx))
-    }
-
-    private fun loadGreetings(ctx: Context): List<String> = try {
-        trimAll(JSONArray(greetingsFile(ctx).readText()))
-    } catch (e: Exception) {
-        emptyList()
-    }
 
     private fun trimAll(arr: JSONArray?): List<String> {
         if (arr == null) return emptyList()
@@ -80,46 +31,7 @@ object WordsStore {
         return out
     }
 
-    /** 写三份；返回 true = 都写成功。空行在这里再滤一遍，页面传什么都不会落空串。 */
-    @Deprecated("全局文案已下线：改用 saveBotAliases / saveBotSlots / saveBotEnabled / saveBotTargets")
-    fun save(ctx: Context, tics: List<String>, aliases: List<Pair<String, String>>, greetings: List<String>): Boolean {
-        val t = tics.map { it.trim() }.filter { it.isNotEmpty() }
-        val g = greetings.map { it.trim() }.filter { it.isNotEmpty() }
-        val phrases = try {
-            val o = JSONObject()
-            val ta = JSONArray()
-            t.forEach { ta.put(it) }
-            o.put("tics", ta)
-            val al = JSONObject()
-            aliases.forEach { (k, v) ->
-                val kk = k.trim()
-                val vv = v.trim()
-                if (kk.isNotEmpty() && vv.isNotEmpty()) al.put(kk, vv)
-            }
-            o.put("aliases", al)
-            o.toString(1)
-        } catch (e: Exception) {
-            return false
-        }
-        val greet = try {
-            val a = JSONArray()
-            g.forEach { a.put(it) }
-            a.toString(1)
-        } catch (e: Exception) {
-            return false
-        }
-        val ok1 = AtomicFile.write(phrasesFile(ctx), phrases)
-        val ok2 = AtomicFile.write(greetingsFile(ctx), greet)
-        return ok1 && ok2
-    }
-
-    // ── 每个 bot 一份（新格式，运行期在 Python 侧）────────────────────────
-    //
-    // <botdir>/phrases.json    {"aliases": {"master": "怎么叫主人", "others": "怎么叫其他人"}}
-    // <botdir>/greetings.json  {"preset": true|false,
-    //                           "slots": [{"name": "早上", "at": "08:00", "window_min": 30,
-    //                                      "disabled": false, "lines": ["…"]}]}
-    // 口癖（tics）已下线，这里不再有 tics 字段；旧全局两份文件只由 Python 侧迁移一次。
+    // ── 每个 bot 一份（运行期在 Python 侧）────────────────────────────────
     // 内置人格的时段内容由 bot_runner._PRESET_GREETINGS 定死（页面只读文案），
     // 但「什么时候发 / 关不关」由文件说了算：disabled=true 的时段留着不调度。
 

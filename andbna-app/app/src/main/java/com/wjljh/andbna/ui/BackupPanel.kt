@@ -10,6 +10,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Upload
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -49,7 +50,11 @@ import top.yukonga.miuix.kmp.window.WindowDialog
  * 自己不写 /sdcard，也不需要任何存储权限；真正的读写与校验在 [BackupIO] 里。
  */
 @Composable
-fun BackupPanel(show: Boolean, onDismiss: () -> Unit) {
+fun BackupPanel(
+    show: Boolean,
+    onDismiss: () -> Unit,
+    onRestored: () -> Unit = {},
+) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var msg by remember { mutableStateOf("") }
@@ -58,17 +63,33 @@ fun BackupPanel(show: Boolean, onDismiss: () -> Unit) {
     var summary by remember { mutableStateOf("") }
     var askReplace by remember { mutableStateOf(false) }
 
+    fun resetState() {
+        plan = null
+        summary = ""
+        askReplace = false
+        msg = ""
+    }
+
+    fun closePanel() {
+        if (busy) return
+        resetState()
+        onDismiss()
+    }
+
+    // 面板关闭（无论点关闭、点遮罩或系统返回）统一复位待导入计划与「确定替换」二次确认态
+    LaunchedEffect(show) {
+        if (!show) resetState()
+    }
+
     fun apply(replace: Boolean) {
         val p = plan ?: return
         scope.launch {
             busy = true
             val r = withContext(Dispatchers.IO) { BackupIO.applyPlan(ctx, p, replace) }
             busy = false
-            plan = null
-            summary = ""
-            askReplace = false
+            resetState()
+            if (r.ok) onRestored()
             // 结果交给全局提示条：面板先关，条浮在底栏上方，看得见
-            msg = ""
             onDismiss()
             AppToast.show(r.text)
         }
@@ -110,9 +131,9 @@ fun BackupPanel(show: Boolean, onDismiss: () -> Unit) {
                 askReplace = false
                 msg = ""
             } else {
-                msg = ""
+                resetState()
                 onDismiss()
-                AppToast.show("未导入：" + c.error + "，现有数据已恢复")
+                AppToast.show("未导入：" + c.error + "，现有数据未改动")
             }
         }
     }
@@ -120,7 +141,7 @@ fun BackupPanel(show: Boolean, onDismiss: () -> Unit) {
     WindowDialog(
         show = show,
         title = "备份与恢复",
-        onDismissRequest = onDismiss,
+        onDismissRequest = { closePanel() },
         motion = DialogMotion.Glass,
         content = {
             Column(
@@ -241,7 +262,8 @@ fun BackupPanel(show: Boolean, onDismiss: () -> Unit) {
                 }
                 PanelSecondaryButton(
                     text = "关闭",
-                    onClick = onDismiss,
+                    enabled = !busy,
+                    onClick = { closePanel() },
                     modifier = Modifier.fillMaxWidth(),
                 )
             }

@@ -344,9 +344,38 @@ fun OnboardingScreen(onFinish: () -> Unit) {
         if (step == 3) detect()
     }
 
+    // 防连点：记录上次步进时间与完成标志，避免动画期间连点重复压栈或多次触发 onFinish
+    var lastNavAt by remember { mutableStateOf(0L) }
+    var finished by remember { mutableStateOf(false) }
+
+    fun finishOnce() {
+        if (finished) return
+        finished = true
+        onFinish()
+    }
+
+    fun pushStep(target: OnboardStep) {
+        val now = android.os.SystemClock.uptimeMillis()
+        if (now - lastNavAt < 350L) return
+        if (stepStack.lastOrNull() === target || stepStack.contains(target)) return
+        lastNavAt = now
+        stepStack.add(target)
+    }
+
     fun next() {
+        val now = android.os.SystemClock.uptimeMillis()
+        if (now - lastNavAt < 350L) return
         if (step == 4) vm.save(ctx)
-        if (step < STEPS - 1) stepStack.add(ONBOARD_STEPS[step + 1]) else onFinish()
+        if (step < STEPS - 1) {
+            val target = ONBOARD_STEPS[step + 1]
+            if (stepStack.lastOrNull() !== target && !stepStack.contains(target)) {
+                lastNavAt = now
+                stepStack.add(target)
+            }
+        } else {
+            lastNavAt = now
+            finishOnce()
+        }
     }
 
     // 第 ② 步（@ 规则）这页没别的动作，底部那颗主按钮就直接说「知道了」，点了照常下一页
@@ -358,7 +387,7 @@ fun OnboardingScreen(onFinish: () -> Unit) {
 
     Scaffold(
         containerColor = PanelColors.surface,
-        topBar = { OnboardHeader(step = step, onSkip = onFinish) },
+        topBar = { OnboardHeader(step = step, onSkip = { finishOnce() }) },
         bottomBar = {
             // 这里用 Row 而不是 PanelPillRow：Arrangement.spacedBy 的间隔不会跟着「上一步」一起收起，
             // 第 1 步主按钮就不是满宽了。间距改由按钮外侧的 padding 给，跟 AnimatedVisibility 一起消失。
@@ -392,7 +421,7 @@ fun OnboardingScreen(onFinish: () -> Unit) {
             backStack = stepStack,
             effects = NavDisplayEffects(cornerClipRadius = rememberNavSystemCornerRadius()),
             // 第一步再返回没有上一层可预览：等同于「跳过引导」，与顶栏那颗跳过同一条路
-            onBack = { if (stepStack.size > 1) popStep() else onFinish() },
+            onBack = { if (stepStack.size > 1) popStep() else finishOnce() },
         ) {
         entry<OnboardStep.Welcome>(swipeDismiss = NavSwipeDirection.LeftToRight) {
             PredictiveBackGate(canPop = stepStack.size > 1) { popStep() }
@@ -453,14 +482,19 @@ fun OnboardingScreen(onFinish: () -> Unit) {
                         metrics = metrics,
                         vm = vm,
                         scope = scope,
-                        onSkip = { stepStack.add(ONBOARD_STEPS[STEPS - 1]) },
+                        onSkip = { pushStep(ONBOARD_STEPS[STEPS - 1]) },
                     )
             }
         }
         entry<OnboardStep.Done>(swipeDismiss = NavSwipeDirection.LeftToRight) {
             PredictiveBackGate(canPop = stepStack.size > 1) { popStep() }
             OnboardStepFrame {
-                    DoneStep(mode = mode, probe = probe, modelConfigured = vm.configured)
+                    DoneStep(
+                        mode = mode,
+                        persistedMode = ModeStore.get(ctx),
+                        probe = probe,
+                        modelConfigured = vm.configured,
+                    )
             }
         }
         }
@@ -1211,7 +1245,14 @@ private fun SummaryRow(
 }
 
 @Composable
-private fun ColumnScope.DoneStep(mode: RunMode, probe: ProbeResult, modelConfigured: Boolean) {
+private fun ColumnScope.DoneStep(
+    mode: RunMode,
+    persistedMode: RunMode?,
+    probe: ProbeResult,
+    modelConfigured: Boolean,
+) {
+    val adbUnauth = mode == RunMode.ADB && persistedMode != RunMode.ADB
+    val effectiveMode = persistedMode ?: RunMode.NORMAL
     StepHero(icon = OnboardIcons.Done, title = "可以开始了", body = "")
     PanelGroupCard {
         Text(
@@ -1221,10 +1262,14 @@ private fun ColumnScope.DoneStep(mode: RunMode, probe: ProbeResult, modelConfigu
             color = PanelColors.onBackground,
         )
         SummaryRow(
-            icon = OnboardIcons.Pass,
-            tint = PanelColors.primary,
+            icon = if (adbUnauth) OnboardIcons.Unknown else OnboardIcons.Pass,
+            tint = if (adbUnauth) PanelColors.onSurfaceVariantSummary else PanelColors.primary,
             label = "保活方式",
-            value = mode.label + "（" + mode.summary + "）",
+            value = if (adbUnauth) {
+                "ADB 未授权，当前仍为 " + effectiveMode.label + "（设置 → 运行模式可重选）"
+            } else {
+                mode.label + "（" + mode.summary + "）"
+            },
             topGap = PanelTokens.ContentGap,
         )
         val whitelistPass = probe.state == ProbeState.PASS
@@ -1350,7 +1395,7 @@ private object OnboardModelPrefs {
             .putString("llm_api", api.trim())
             .putString("llm_model", model.trim())
             .apply()
-        SecureStore.writePref(sp(ctx), "llm_key", key)
+        SecureStore.writePref(sp(ctx), "llm_key", key.trim())
         BotStore.writeLlmJson(ctx)
     }
 }

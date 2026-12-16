@@ -65,10 +65,18 @@ object BiliAuth {
     /** 已登录 = 文件在且里面有 SESSDATA（缺这个就等于没登录）。 */
     fun isLoggedIn(ctx: Context): Boolean = readCookies(ctx).containsKey("SESSDATA")
 
-    /** 退出登录：登录态 + 昵称一起删。 */
+    /** 退出登录：登录态 + 昵称一起删，并清空 Python 进程内存中的 Cookie。 */
     fun logout(ctx: Context) {
         runCatching { cookieFile(ctx).delete() }
         runCatching { userFile(ctx).delete() }
+        BotHost.pushBiliCookie("")
+    }
+
+    /** 仅限内存传递给请求头或 Python 内存接口；未登录返回空串，绝不打印进日志。 */
+    fun cookieHeader(ctx: Context): String {
+        val jar = readCookies(ctx)
+        if (!jar.containsKey("SESSDATA")) return ""
+        return KEEP.mapNotNull { k -> jar[k]?.let { k + "=" + it } }.joinToString("; ")
     }
 
     fun userFile(ctx: Context): File = File(ctx.filesDir, USER_FILE)
@@ -129,11 +137,19 @@ object BiliAuth {
     /** 原子写昵称（单行）。 */
     private fun saveName(ctx: Context, name: String): Boolean = AtomicFile.write(userFile(ctx), name)
 
-    /** 读回登录态（键 → 值），只在内存用，不给界面显示。 */
+    /** 读回登录态（键 → 值），只在内存用，不给界面显示；兼容旧版明文并自动原位加密迁移。 */
     private fun readCookies(ctx: Context): Map<String, String> {
         val f = cookieFile(ctx)
         if (!f.isFile) return emptyMap()
-        val text = runCatching { f.readText() }.getOrDefault("")
+        val raw = runCatching { f.readText() }.getOrDefault("").trim()
+        if (raw.isEmpty()) return emptyMap()
+        val text = if (SecureStore.isEncrypted(raw)) {
+            SecureStore.decryptOrNull(raw) ?: return emptyMap()
+        } else {
+            // 旧版明文文件：读出后原位升级为 Keystore 密文（加密失败时保留原值不破坏）
+            SecureStore.encryptOrNull(raw)?.let { enc -> AtomicFile.write(f, enc) }
+            raw
+        }
         return text.split(";").mapNotNull { part ->
             val i = part.indexOf('=')
             if (i <= 0) null else part.substring(0, i).trim() to part.substring(i + 1).trim()
@@ -178,7 +194,7 @@ object BiliAuth {
         }
     }
 
-    /** 从 Set-Cookie 头里挑出那三个键，原子写进 bili_cookie.txt；一个都没挑到就是失败。 */
+    /** 从 Set-Cookie 头里挑出那三个键，经 SecureStore 加密后原子写进 bili_cookie.txt 并推入 Python 内存。 */
     private fun saveCookies(ctx: Context, setCookies: List<String>): Boolean {
         val picked = LinkedHashMap<String, String>()
         for (line in setCookies) {
@@ -191,7 +207,14 @@ object BiliAuth {
         }
         if (!picked.containsKey("SESSDATA")) return false
         val text = picked.entries.joinToString("; ") { it.key + "=" + it.value }
-        return AtomicFile.write(cookieFile(ctx), text)
+        val enc = SecureStore.encryptOrNull(text)
+        if (enc == null) {
+            Log.w(TAG, "B站登录：密钥库加密失败，拒绝明文落盘 Cookie")
+            return false
+        }
+        if (!AtomicFile.write(cookieFile(ctx), enc)) return false
+        BotHost.pushBiliCookie(text)
+        return true
     }
 
     /** 二维码位图：zxing 出 BitMatrix，再自己画成 Bitmap（不做缩放，尺寸给 512 够扫）。 */

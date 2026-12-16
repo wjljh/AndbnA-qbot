@@ -390,15 +390,6 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                     )
                 }
                 val refreshedBot = BotStore.load(ctx).firstOrNull { it.appid == appid }
-                // 启用开关在这一页也走同一套「立刻生效」：落盘之后直接起停这一个 bot，
-                // 不再等重启 App（Bot 页那个开关走的是同一个 BotHost.startOne/stopOne）
-                if (old != null && old.enabled != enabled) {
-                    if (enabled) {
-                        BotHost.startOne(ctx, appid, "编辑保存")
-                    } else {
-                        BotHost.stopOne(ctx, appid, "编辑保存")
-                    }
-                }
                 if (!inherit) {
                     // 没有 per-bot 模型存储：沿用现有的全局三件套（与 Bot 页「模型配置」同一份接口）
                     ctx.llmKey = llmK
@@ -443,13 +434,21 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                 if (welcomeErr != null && wordsErr.isBlank()) {
                     wordsErr = "进群欢迎没写进 group_admin/_default.json"
                 }
+                // 启用开关在这一页也走同一套「立刻生效」：所有配置文件写完后再起停，避免新配置还没落盘就启动
+                val justStarted = old != null && !old.enabled && enabled
+                if (old != null && old.enabled != enabled) {
+                    if (enabled) {
+                        BotHost.startOne(ctx, appid, "编辑保存")
+                    } else {
+                        BotHost.stopOne(ctx, appid, "编辑保存")
+                    }
+                }
                 // 运行时只在启动时建调度循环、配置是每轮现读的，所以改动要重连一次才生效；
-                // 但只有「值确实变了」才重连（人格 / 称呼 / 问候 / 模型三件套 / 启用 / 名字都算）。
+                // 但只有「当前启用、并非刚新启动、且值确实变了」才重连（关闭启用或已禁用绝不触发重启）。
                 val slotChanged = normalized != slotsBaseline
                 val changed = slotChanged || old != null && old.let { o ->
                     o.persona != persona ||
                         o.name.trim() != name.trim() ||
-                        o.enabled != enabled ||
                         o.useGlobalLlm != inherit ||
                         o.secret != secret.trim().ifBlank { o.secret } ||
                         (!inherit && (prevKey != llmK.trim() || prevApi != llmA.trim() ||
@@ -463,7 +462,9 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                         prevWords.ownerTarget != greetOwner ||
                         prevWords.groupsTarget != greetGroups
                 }
-                val note = if (!changed || !BotRestarts.requestOne(ctx, appid, "编辑保存")) "" else {
+                val note = if (!enabled || justStarted || !changed || !BotRestarts.requestOne(ctx, appid, "编辑保存")) {
+                    ""
+                } else {
                     "重启中「" + name.trim().ifBlank { appid } + "」…"
                 }
                 SavedNote(
@@ -734,11 +735,6 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                             },
                             fontSize = PanelTokens.SummarySize,
                             color = if (preset) PanelColors.onSurfaceVariantSummary else PanelColors.primary,
-                        )
-                        Text(
-                            text = "已关闭",
-                            fontSize = PanelTokens.SummarySize,
-                            color = PanelColors.onSurfaceVariantSummary,
                         )
                         if (slots.isEmpty()) {
                             Text(

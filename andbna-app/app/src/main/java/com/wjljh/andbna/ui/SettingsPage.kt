@@ -117,6 +117,8 @@ fun SettingsPage(
     biliRev: Int = 0,
     /** 当前运行模式由 App 统一持有：切换后立即重组，「自动拉回」那行该显示/隐藏不用重启 */
     mode: RunMode? = null,
+    /** 备份恢复成功回调：通知上层同步刷新 Bot 列表与运行模式 */
+    onBackupRestored: () -> Unit = {},
 ) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -189,7 +191,14 @@ fun SettingsPage(
         )
     }
 
-    BackupPanel(show = showBackup, onDismiss = { showBackup = false })
+    BackupPanel(
+        show = showBackup,
+        onDismiss = { showBackup = false },
+        onRestored = {
+            vm.refreshAfterRestore()
+            onBackupRestored()
+        },
+    )
 
     // 全局回复延迟「自定义…」：填「多少秒之内随机等一会儿」，落盘仍是 _ms 两个整数键
     DelayCustomDialog(
@@ -296,6 +305,16 @@ private class SettingsVm(val ctx: Context, val scope: CoroutineScope) {
             curVision = snap.second
             keyConfigured = snap.third
         }
+    }
+
+    /** 备份导入成功后同步刷新本页所有由备份覆盖的设置项，避免界面残留恢复前旧值。 */
+    fun refreshAfterRestore() {
+        runNotif = RunNotification.enabled(ctx)
+        autoPull = PullBack.autoEnabled(ctx)
+        judgeLevel = ctx.llmJudgeLevel
+        nameHit = ctx.nameHitAsCall
+        refreshModelSummary()
+        refreshArchive()
     }
 
     /** 改闲聊概率：防抖落盘并推送到 Python 内存（_judge.prob），避免修改对运行中 bot 不生效。 */

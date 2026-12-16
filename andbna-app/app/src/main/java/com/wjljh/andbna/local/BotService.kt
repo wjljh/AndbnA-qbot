@@ -28,6 +28,7 @@ import com.wjljh.andbna.local.BotStore.llmSearchModel
 import com.wjljh.andbna.local.BotStore.llmSummaryModel
 import com.wjljh.andbna.local.BotStore.llmVisionModel
 import com.wjljh.andbna.local.BotStore.replyJudge
+import com.wjljh.andbna.local.BotStore.searchAuth
 import java.io.File
 import java.util.concurrent.Executors
 import kotlinx.coroutines.CoroutineScope
@@ -482,12 +483,14 @@ object BotHost {
         return try {
             // 模型配置先落到数据目录，Python 侧读得到
             BotStore.writeLlmJson(c)
-            // Key 不落盘：明文只经这一行进 Python 进程内存（llm.json 里只有地址和四个槽位的模型名）
+            // Key / search_auth / B 站 Cookie 均不明文落盘，仅经内存接口推入 Python 进程
             // 四个槽位（识图/判定/摘要/搜索）留空 = 沿用主模型，由 Python 侧 _conf_for 回退
             m.callAttr(
                 "set_llm", c.llmKey, c.llmApi, c.llmModel, c.llmVisionModel,
                 c.llmJudgeModel, c.llmSummaryModel, c.llmSearchModel,
             )
+            m.callAttr("set_search_auth", c.searchAuth)
+            m.callAttr("set_bili_cookie", BiliAuth.cookieHeader(c))
             // 「回复判定」：非 @ 消息由模型判要不要插话（random 则按「闲聊概率」掷骰子）
             m.callAttr("set_reply_judge", c.replyJudge, c.chatProb)
             // 「群里自动接话」三层：先交全局开关，再交每个 bot 的覆盖（"" = 跟随全局）
@@ -496,6 +499,15 @@ object BotHost {
         } catch (e: Throwable) {
             lastError = "推送运行时配置失败：${e.message}"
             false
+        }
+    }
+
+    /** 将 B 站 Cookie（或登出时的空串）同步到已启动的 Python 进程内存，绝不拉起未启动的 Python。 */
+    fun pushBiliCookie(cookie: String) {
+        if (!Python.isStarted()) return
+        try {
+            ensure()?.callAttr("set_bili_cookie", cookie)
+        } catch (_: Throwable) {
         }
     }
 

@@ -412,6 +412,8 @@ object BackupIO {
                 }
             }
         }
+        // 导入成功后裁剪旧自动备份，仅保留最近 MAX_AUTO_BACKUPS 份，避免内部存储无界膨胀
+        pruneAutoBackups(ctx, keepDir = auto)
         val note = if (notes.isEmpty()) "无需重启（受影响的 bot 都没在跑）" else notes.joinToString(" · ")
         val summary = plan.bots.size.toString() + " 个 bot / " + plan.memories + " 条对话 / " +
             plan.sessions + " 个会话 / " + plan.personaCount + " 个人格"
@@ -620,6 +622,26 @@ object BackupIO {
                 .toString(2),
         )
         return dir
+    }
+
+    /** 仅保留最近 5 份 files/backup-auto-* 目录，避免长期多次导入造成内部存储无界增长。 */
+    private const val MAX_AUTO_BACKUPS = 5
+
+    private fun pruneAutoBackups(ctx: Context, keepDir: File? = null) {
+        val keepCanon = keepDir?.let { runCatching { it.canonicalFile }.getOrNull() }
+        val dirs = ctx.filesDir.listFiles()
+            ?.filter { it.isDirectory && it.name.startsWith(AUTO_PREFIX) }
+            ?.sortedWith(compareByDescending<File> { it.lastModified() }.thenByDescending { it.name })
+            ?: return
+        var kept = 0
+        for (d in dirs) {
+            val isProtected = keepCanon != null && runCatching { d.canonicalFile }.getOrNull() == keepCanon
+            if (isProtected || kept < MAX_AUTO_BACKUPS) {
+                kept++
+                continue
+            }
+            runCatching { d.deleteRecursively() }
+        }
     }
 
     /** 从自动备份回滚：备份里有就拷回去，备份里本来没有（导入新建的）就删掉，同时恢复 prefs 快照 */

@@ -783,8 +783,8 @@ private object ModelPrefs {
     )
 
     fun snapshot(ctx: Context): String = SAVED_KEYS.joinToString("\u0000") { k ->
-        if (k == "llm_key") {
-            val st = readKeyState(ctx)
+        if (k == "llm_key" || k == "search_auth") {
+            val st = SecureStore.readPrefState(sp(ctx), k)
             "${st.plain}|${st.broken}"
         } else {
             read(ctx, k)
@@ -835,10 +835,9 @@ private object ModelPrefs {
             .putString("web_search_enabled", if (web) "1" else "0")
             .putString("search_persona_style", if (personaStyle) "1" else "0")
             .putString("search_auto_decide", if (autoDecide) "1" else "0")
-            // 搜索后端：换后端不动上层（统一 [{title,url,summary}]）
+            // 搜索后端：换后端不动上层（统一 [{title,url,summary}]）；search_auth 走 SecureStore 加密写入口
             .putString("search_provider", searchProvider.trim().ifBlank { "deepseek" })
             .putString("search_base", searchBase.trim())
-            .putString("search_auth", searchAuth.trim())
             .putString("search_fields", searchFields.trim()
                 .ifBlank { "results[].title,url,summary" })
             // 思考强度留空也存空串：Python 侧按「空 = 请求体不带 reasoning_effort」
@@ -847,6 +846,7 @@ private object ModelPrefs {
             .remove("vision_model")
             .apply()
         SecureStore.writePref(sp(ctx), "llm_key", key.trim())
+        SecureStore.writePref(sp(ctx), "search_auth", searchAuth.trim())
         BotStore.writeLlmJson(ctx)
     }
 }

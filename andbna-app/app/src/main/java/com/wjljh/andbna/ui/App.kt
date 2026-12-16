@@ -93,7 +93,6 @@ sealed interface Route : NavKey {
 
     /** 设置页「模型配置」进来的二级页：地址 / Key / 主模型 / 识图模型 + 读取模型 + 保存。 */
     data object ModelConfig : Route
-    data class Tasks(val appid: String) : Route
     data class MemDetail(val appid: String) : Route
 
     /** 记忆页群会话进来的「群友」二级页：查看本 bot 认得的群友并改称呼。 */
@@ -272,12 +271,15 @@ private fun PanelAppContent(anchors: ToastAnchors) {
                     pagerState = pagerState,
                     anchors = anchors,
                     onOpenDetail = { push(Route.HeroDetail) },
-                    onOpenTasks = { push(Route.Tasks(it)) },
                     onOpenMemDetail = { push(Route.MemDetail(it)) },
                     onOpenGroupPeople = { appid, gid, name -> push(Route.GroupPeople(appid, gid, name)) },
                     onOpenBotEdit = { push(Route.BotEdit(it)) },
                     onOpenBotAdd = { push(Route.BotAdd) },
                     botsRev = botsRev,
+                    onBackupRestored = {
+                        botsRev++
+                        ModeStore.get(ctx)?.let { mode = it }
+                    },
                     onOpenMode = { push(Route.ModePick) },
                     onOpenLog = { push(Route.Log) },
                     onOpenTheme = { push(Route.ThemePalette) },
@@ -361,11 +363,6 @@ private fun PanelAppContent(anchors: ToastAnchors) {
                 PredictiveBackGate(canPop = backStack.size > 1) { pop() }
                 // 顶栏由 TextsPage 自己给（细线 MiuixIcons.Back + 标题，与关于页同款）
                 TextsPage(bottomInset = 0.dp) { pop() }
-            }
-            entry<Route.Tasks>(transition = expand, swipeDismiss = NavSwipeDirection.LeftToRight) {
-                route ->
-                PredictiveBackGate(canPop = backStack.size > 1) { pop() }
-                TasksScreen(metrics, route.appid) { pop() }
             }
             // Bot 详细配置：外壳由 BotEditScreen 自己给（顶栏 = 细线 Back + bot 名，与主题页同款）
             entry<Route.BotEdit>(
@@ -459,12 +456,12 @@ private fun MainTabs(
     pagerState: androidx.compose.foundation.pager.PagerState,
     anchors: ToastAnchors,
     onOpenDetail: () -> Unit,
-    onOpenTasks: (String) -> Unit,
     onOpenMemDetail: (String) -> Unit,
     onOpenGroupPeople: (appid: String, gid: String, groupName: String) -> Unit,
     onOpenBotEdit: (String) -> Unit,
     onOpenBotAdd: () -> Unit,
     botsRev: Int,
+    onBackupRestored: () -> Unit,
     onOpenMode: () -> Unit,
     onOpenLog: () -> Unit,
     onOpenTheme: () -> Unit,
@@ -579,7 +576,6 @@ private fun MainTabs(
                             visible = isMainTop && cur == 2,
                             bottomInset = pageInset,
                             revision = botsRev,
-                            onOpenTasks = onOpenTasks,
                             onOpenBotEdit = onOpenBotEdit,
                             onOpenBotAdd = onOpenBotAdd,
                         )
@@ -590,6 +586,7 @@ private fun MainTabs(
                             bottomInset = pageInset,
                             // 当前模式传进去：「自动拉回」那行只在 ADB / root 显示，切完立刻刷新
                             mode = mode,
+                            onBackupRestored = onBackupRestored,
                             onReselectMode = onOpenMode,
                             onOpenLog = onOpenLog,
                             onOpenTheme = onOpenTheme,
