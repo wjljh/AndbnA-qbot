@@ -1,9 +1,13 @@
 package com.wjljh.andbna.ui
 
+import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.Context
+import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.net.Uri
 import android.os.Build
 import android.widget.Toast
 import androidx.compose.foundation.Image
@@ -37,6 +41,7 @@ import com.wjljh.andbna.BuildConfig
 import com.wjljh.andbna.R
 import com.wjljh.andbna.local.BotHost
 import com.wjljh.andbna.local.Updater
+import com.wjljh.andbna.ui.component.AppToast
 import com.wjljh.andbna.ui.component.PrefArrowRow
 import com.wjljh.andbna.ui.component.PrefBasicRow
 import com.wjljh.andbna.ui.component.PrefCardContent
@@ -178,6 +183,11 @@ fun AboutScreen(metrics: Metrics, onBack: () -> Unit) {
             PrefBasicRow(title = "构建时间", endText = about.buildTime)
             PrefBasicRow(title = "Python", endText = about.python)
             PrefBasicRow(title = "Chaquopy", endText = about.chaquopy)
+            PrefBasicRow(
+                title = "加入 QQ 群聊",
+                summary = "点击打开 QQ 加群链接",
+                onClick = { openQqGroup(ctx) },
+            )
         }
 
         // ④ 开源致谢（许可证说明在下一段）
@@ -217,6 +227,23 @@ fun AboutScreen(metrics: Metrics, onBack: () -> Unit) {
 
 /** 成本金额的口径说明：hero 只写「约 ¥x.xx（余额差值估算）」，完整一句挂在这里。 */
 internal const val COST_NOTE = "金额按上游余额差值估算，含其它端消耗"
+
+/** 官方 QQ 群加群链接。 */
+internal const val QQ_GROUP_URL = "https://qm.qq.com/q/6G2Qxf7E5O"
+
+/** 用系统应用打开官方 QQ 群加群链接；无可用应用或异常时弹提示不崩。 */
+internal fun openQqGroup(ctx: Context) {
+    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(QQ_GROUP_URL)).apply {
+        if (ctx !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    try {
+        ctx.startActivity(intent)
+    } catch (_: ActivityNotFoundException) {
+        AppToast.show("没有可打开链接的应用")
+    } catch (_: Exception) {
+        AppToast.show("没有可打开链接的应用")
+    }
+}
 
 /** 应用图标：直接取 mipmap/ic_launcher（自适应图标 XML 也画得出来），画不出来就退回字母块。 */
 @Composable

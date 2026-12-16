@@ -20,6 +20,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.DeveloperBoard
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.Forum
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Security
@@ -510,13 +511,25 @@ private fun LocalStatusContent(
             }
         }
 
-        // 首屏之后：数据目录（接着是 root / ADB 托管卡）
+        // 首屏之后：数据目录（接着是官方 QQ 群与 root / ADB 托管卡）
         item(key = "info") {
             PrefSection {
                 PrefBasicRow(
                     title = "数据目录",
                     summary = BotHost.dataDir(ctx).absolutePath,
                     icon = Icons.Filled.Folder,
+                )
+            }
+        }
+
+        // 加入 QQ 群聊：单独一张卡，紧跟数据目录
+        item(key = "qq_group") {
+            PrefSection {
+                PrefBasicRow(
+                    title = "加入 QQ 群聊",
+                    summary = "点击加入 AndbnA 官方 QQ 群",
+                    icon = Icons.Filled.Forum,
+                    onClick = { openQqGroup(ctx) },
                 )
             }
         }
