@@ -333,7 +333,7 @@ def main():
     last = text.splitlines()[-1] if text else ""
     check("导出1 格式 [时间] 群/私聊 作者：消息",
           bool(re.match(r"^\[\d{4}-\d\d-\d\d \d\d:\d\d\] (群|私聊) \S+：.+", first)), first)
-    check("导出2 有过回复的行带 ⇢ 回复", " ⇢ " in last or " ⇢ " in text, last)
+    check("导出2 最后一行（刚回复的那条）带 ⇢ 回复", " ⇢ " in last, last)
     before = st["bytes"]
     cleared = json.loads(br.archive_clear(botdir))
     check("清空1 条数归零", count(botdir) == 0 and cleared["rows"] >= 2, cleared)

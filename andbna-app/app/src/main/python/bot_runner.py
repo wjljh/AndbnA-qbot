@@ -146,6 +146,136 @@ def _log_clean_simple(msg):
     return s
 
 
+_SECRET_URL_QUERY_RE = re.compile(r"(https?://[^\s?#]+)\?[^\s]*", re.I)
+_SECRET_TEXTS = (
+    (re.compile(r"sk-[A-Za-z0-9_\-]{6,}"), "sk-***"),
+    (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._\-]{6,}"), r"\1***"),
+    (re.compile(r"(?i)([?&](?:key|api_key|access_token|token)=)[^&\s]+"), r"\1***"),
+    (re.compile(r"(?i)(SESSDATA=)[^;\s&]+"), r"\1***"),
+    (re.compile(r"(?i)((?:Authorization|Cookie)\s*[:=]\s*)[^\r\n]+"), r"\1***"),
+)
+
+
+def _redact_secrets(text):
+    """日志与外显文本统一脱敏：URL query、sk- Key、Bearer、SESSDATA 不许原样出去。
+
+    中转站的 401 响应体经常回显提交的 Key，异常文本里也可能带 ?key=；这里在
+    唯一的日志入口做兜底，调用方漏一处也不会泄露。
+    """
+    s = str(text or "")
+    if not s:
+        return s
+    s = _SECRET_URL_QUERY_RE.sub(r"\1?***", s)
+    for rx, rep in _SECRET_TEXTS:
+        s = rx.sub(rep, s)
+    return s
+
+
+def _bound_map_set(d, key, val, cap=512):
+    """有界内存表写入：刷新键的插入序，超上限时丢最旧的（调用方持锁）。"""
+    d.pop(key, None)
+    d[key] = val
+    while len(d) > cap:
+        d.pop(next(iter(d)), None)
+
+
+def _prune_ts_map(d, max_age, cap):
+    """时间戳缓存裁剪：过期项删掉，仍超上限就丢最旧的（调用方持锁）。"""
+    now = time.time()
+    for k in [k for k, v in list(d.items()) if now - float(v or 0) > max_age]:
+        d.pop(k, None)
+    while len(d) > cap:
+        d.pop(next(iter(d)), None)
+
+
+def _http_scheme_ok(url):
+    from urllib.parse import urlsplit
+    try:
+        return urlsplit(str(url or "")).scheme.lower() in ("http", "https")
+    except Exception:
+        return False
+
+
+def _url_public_http(url):
+    """群消息来源的链接只允许公网 http/https：挡掉 file:// 读取与内网/回环 SSRF。"""
+    import ipaddress
+    from urllib.parse import urlsplit
+    try:
+        sp = urlsplit(str(url or ""))
+    except Exception:
+        return False, "地址解析失败"
+    if sp.scheme.lower() not in ("http", "https"):
+        return False, "协议不允许（%s）" % (sp.scheme or "无")
+    host = (sp.hostname or "").strip().strip("[]").lower().rstrip(".")
+    if not host:
+        return False, "没有主机名"
+    if host == "localhost" or host.endswith(".localhost") or host.endswith(".local"):
+        return False, "回环/内网地址"
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return True, ""
+    return (True, "") if ip.is_global else (False, "回环/内网地址")
+
+
+def _make_safe_redirect_handler():
+    """造一个 3xx 处理器：跨源或降级到 http 时剥掉 Authorization / Cookie。
+
+    urllib 默认的 HTTPRedirectHandler 会把原请求头原样带到新主机，
+    API Key 或 B 站 SESSDATA 会被中转站/短链的 302 直接送到第三方。
+    """
+    import urllib.request
+
+    class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            from urllib.parse import urlsplit
+            target = str(newurl or "")
+            if not _http_scheme_ok(target):
+                return None
+            new = urllib.request.HTTPRedirectHandler.redirect_request(
+                self, req, fp, code, msg, headers, newurl)
+            if new is None:
+                return None
+            try:
+                a, b = urlsplit(req.full_url), urlsplit(new.full_url)
+                same = ((a.scheme.lower(), (a.hostname or "").lower(), a.port)
+                        == (b.scheme.lower(), (b.hostname or "").lower(), b.port))
+            except Exception:
+                same = False
+            if not same:
+                for name in ("Authorization", "Cookie", "Proxy-Authorization"):
+                    for store in (new.headers, new.unredirected_hdrs):
+                        for k in [k for k in list(store.keys()) if k.lower() == name.lower()]:
+                            store.pop(k, None)
+            return new
+
+    return _SafeRedirectHandler
+
+
+_http_opener = None
+_http_opener_lock = threading.Lock()
+
+
+def _http_open(req, timeout):
+    """全模块唯一的 HTTP 出口：校验协议，并用带回退脱敏的重定向处理器。"""
+    import urllib.request
+    global _http_opener
+    url = req.full_url if isinstance(req, urllib.request.Request) else str(req or "")
+    if not _http_scheme_ok(url):
+        raise ValueError("只允许 http/https 链接")
+    with _http_opener_lock:
+        if _http_opener is None:
+            _http_opener = urllib.request.build_opener(_make_safe_redirect_handler()())
+    return _http_opener.open(req, timeout=timeout)
+
+
+_HTTP_SMALL_MAX = 1024 * 1024        # 余额 / 群资料 / token 这类小 JSON
+_HTTP_WEB_MAX = 4 * 1024 * 1024      # 联网搜索 / 抓取响应
+_HTTP_LLM_MAX = 8 * 1024 * 1024      # 模型响应（含思考 / 长文）
+_VIDEO_BODY_MAX = 4 * 1024 * 1024    # 视频接口 JSON / 字幕
+_VIDEO_LANDING_MAX = 64 * 1024       # 短链落地页只需要最终 URL
+
+
 def _cut_natural(prefix, body, suffix="", limit=_LOG_SIMPLE_MAX):
     """简洁档自然截断：整行（含 prefix + body + suffix）严格 ≤ limit 字。"""
     avail = limit - len(prefix) - len(suffix)
@@ -644,15 +774,15 @@ def log(msg, appid="", cat="系统", lv="simple", detail=None):
     bot_disp = _bot_display(appid) if appid else ""
     tag = ("[%s] " % bot_disp) if bot_disp else ""
 
-    # ── 轨 2：详细档（每条事件必写，没有 detail= 就写同一句）──
-    detail_body = str(detail if detail is not None else msg)
+    # ── 轨 2：详细档（没有 detail= 就写同一句；技术轨只在详细视角落盘）──
+    detail_body = _redact_secrets(str(detail if detail is not None else msg))
     detail_line = "[%s] %s%s · %s" % (stamp, tag, cat, detail_body)
 
     # ── 轨 1：简洁档（白话 + 100 字自然截断 + 5 秒多 bot 合并）──
     simple_line = ""
     merged_pair = None
     if want_simple:
-        body = _log_clean_simple(msg)
+        body = _log_clean_simple(_redact_secrets(msg))
         prefix = "[%s] %s%s · " % (stamp, tag, cat)
         simple_line = _cut_natural(prefix, body, "", _LOG_SIMPLE_MAX)
         now = time.time()
@@ -723,9 +853,10 @@ def log(msg, appid="", cat="系统", lv="simple", detail=None):
         print(simple_line)
         sys.stdout.flush()
 
-    # 两份文件各自独立落盘与轮转，任一失败绝不影响另一份
+    # 两份文件各自独立落盘与轮转，任一失败绝不影响另一份。
+    # 简洁视角默认不写 detail.log（每条都开/flush 一份没人看的文件是闪存写放大）。
     dpath = _detail_log_path()
-    if dpath:
+    if dpath and is_detail_view:
         _log_append_file(dpath, detail_line)
     if want_simple and _log_path:
         if merged_pair is not None:
@@ -1051,6 +1182,8 @@ def _remember_many(botdir, key, entries):
             rows.append([role, text, now, uid])
         if len(rows) > 400:
             del rows[:100]
+            # 摘要的 covered 是行下标：裁掉最旧 100 条后必须同量左移，否则永久跳过历史
+            _summary_shift(botdir, key, 100)
         h[key] = rows
         _backup_memory(botdir)
         return _save_json(_memory_path(botdir), h, compact=True, cache_obj=True)
@@ -1383,8 +1516,8 @@ def _balance_query(conf):
             "Authorization": "Bearer " + conf["key"],
             "Accept": "application/json",
         })
-        with urllib.request.urlopen(req, timeout=8) as r:
-            d = json.loads(r.read().decode("utf-8", "replace"))
+        with _http_open(req, 8) as r:
+            d = json.loads(r.read(_HTTP_SMALL_MAX).decode("utf-8", "replace"))
         infos = d.get("balance_infos") if isinstance(d, dict) else None
         for it in infos or []:
             if str((it or {}).get("currency") or "").upper() == "CNY":
@@ -1518,8 +1651,8 @@ def _call_llm_sync(conf, messages, max_tokens=400, temperature=0.9):
         "Content-Type": "application/json",
         "Authorization": "Bearer " + conf["key"],
     })
-    with urllib.request.urlopen(req, timeout=30) as r:
-        d = json.loads(r.read().decode("utf-8", "replace"))
+    with _http_open(req, 30) as r:
+        d = json.loads(r.read(_HTTP_LLM_MAX).decode("utf-8", "replace"))
     _usage_from_response(conf, d)
     return _extract_text(d["choices"][0]["message"])
 
@@ -2852,8 +2985,14 @@ def _image_data_url(url, appid="", filename=""):
     if not url:
         return None
     name = filename or "图片"
+    ok_url, why_url = _url_public_http(url)
+    if not ok_url:
+        # file:// 或内网地址一律不碰：附件 URL 来自群消息，不能读本机文件/探内网
+        _vision_meta_set(url, err="链接不允许（%s）" % why_url)
+        log("识图跳过：%s 链接不允许（%s）" % (name, why_url), appid, cat="错误")
+        return None
     try:
-        with urllib.request.urlopen(url, timeout=20) as r:
+        with _http_open(url, 20) as r:
             ctype = (r.headers.get("Content-Type") or "").split(";")[0].strip().lower()
             try:
                 declared = int(r.headers.get("Content-Length") or 0)
@@ -2922,13 +3061,13 @@ def _describe_image(conf, data_url, appid="", name="图片", nbytes=0):
             "Authorization": "Bearer " + conf["key"],
         })
         try:
-            with urllib.request.urlopen(req, timeout=40) as r:
-                d = json.loads(r.read().decode("utf-8", "replace"))
+            with _http_open(req, 40) as r:
+                d = json.loads(r.read(_HTTP_LLM_MAX).decode("utf-8", "replace"))
         except urllib.error.HTTPError as e:
             code = int(getattr(e, "code", 0) or 0)
             detail = ""
             try:
-                detail = e.read().decode("utf-8", "replace")[:300]
+                detail = _redact_secrets(e.read(32768).decode("utf-8", "replace")[:300])
             except Exception:
                 detail = repr(e)
             low = detail.lower()
@@ -3010,13 +3149,13 @@ def verify_reasoning_effort(api, key, model, effort, base_dir=""):
     code = 0
     raw = ""
     try:
-        with urllib.request.urlopen(req, timeout=20) as r:
+        with _http_open(req, 20) as r:
             code = int(getattr(r, "status", 200) or 200)
-            raw = r.read().decode("utf-8", "replace")
+            raw = r.read(_HTTP_SMALL_MAX).decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
         code = int(getattr(e, "code", 0) or 0)
         try:
-            raw = e.read().decode("utf-8", "replace")
+            raw = e.read(65536).decode("utf-8", "replace")
         except Exception:
             raw = repr(e)
     except Exception as e:
@@ -3024,6 +3163,7 @@ def verify_reasoning_effort(api, key, model, effort, base_dir=""):
         why = ("%s：%s" % (type(e).__name__, reason)) if reason is not None else str(e)
         return _out("fail", "失败：%s" % (why or type(e).__name__), body)
 
+    raw = _redact_secrets(raw)
     log("思考强度验证：HTTP %d 响应 %s" % (code, raw.replace(chr(10), " ")[:2000]), cat="系统", lv="detail")
     head = raw.replace(chr(10), " ").strip()[:120] or "服务端没给原因"
     detail = "请求体：%s\n\nHTTP %d\n响应：%s" % (body, code, raw.strip()[:3000])
@@ -3862,19 +4002,34 @@ def _window_label(slot):
     return "%s-%02d:%02d" % (slot["at"], end // 60, end % 60)
 
 
+def _slot_logical_date(date_s, slot, minutes):
+    """时段窗口跨零点时，凌晨那段仍属于「前一天」那个时段（否则日期一变就再发一次）。"""
+    start = _slot_minutes(slot)
+    if start is None:
+        return date_s
+    if minutes < start and ((minutes - start) % 1440) < slot["window_min"]:
+        try:
+            return (datetime.date.fromisoformat(date_s) - datetime.timedelta(days=1)).isoformat()
+        except Exception:
+            return date_s
+    return date_s
+
+
 def _slot_plan(botdir, date_s, slot, appid=""):
-    """这个时段今天的随机触发时刻（epoch 秒）+ 当天取词的随机源。
+    """这个时段（逻辑日期 date_s）的随机触发时刻（epoch 秒）+ 当天取词的随机源。
 
     在 [at, at+window_min) 里挑一个随机（分钟+秒）；种子是 (appid, 日期, 时段名)：
     同一天同一 bot 重启还是同一刻，不同 bot 之间天然错开。
+    用「当天零点 epoch + start*60 + offset」直接加：窗口跨零点时计划自然落到次日凌晨，
+    不能把分钟数 % 1440 折回当天 00:xx（那样 22 点就会立刻触发、过 0 点又发一遍）。
     """
     start = _slot_minutes(slot)
     seed = "%s|%s|%s" % (appid or os.path.basename(_bot_root(botdir)), date_s, slot["name"])
     rng = random.Random(seed)
     offset = rng.randrange(0, slot["window_min"] * 60)
     y, m, d = [int(x) for x in date_s.split("-")]
-    minute = (start + offset // 60) % 1440
-    plan = time.mktime((y, m, d, minute // 60, minute % 60, offset % 60, 0, 0, -1))
+    day0 = time.mktime((y, m, d, 0, 0, 0, 0, 0, -1))
+    plan = day0 + start * 60 + offset
     return plan, rng
 
 
@@ -3970,16 +4125,19 @@ async def _maybe_greet(client, appid, botdir, now=None):
     if not tgt.get("owner") and not tgt.get("groups"):
         _greet_skip_once(botdir, date_s, "notarget", "随机问候跳过：没有配置发送目标", appid)
         return ""
-    sent = _greet_sent(botdir, date_s)
+    today_s = date_s
     owner = _owner_openid(botdir) if tgt.get("owner") else ""
     for slot in cfg["slots"]:
         if slot.get("disabled"):
             # 页面行首开关关掉的时段：留在配置里（随时能开回来），但今天不调度
-            _greet_skip_once(botdir, date_s, "off:" + slot["name"],
+            _greet_skip_once(botdir, today_s, "off:" + slot["name"],
                              "随机问候跳过：时段 %s 已关闭" % slot["name"], appid)
             continue
         if not _in_slot(slot, minutes):
             continue
+        # 跨零点窗口：凌晨这段按前一天的逻辑日期调度 / 去重 / 落盘
+        date_s = _slot_logical_date(today_s, slot, minutes)
+        sent = _greet_sent(botdir, date_s)
         label = _window_label(slot)
         plan, rng = _slot_plan(botdir, date_s, slot, appid)
         if ts < plan:
@@ -3987,7 +4145,8 @@ async def _maybe_greet(client, appid, botdir, now=None):
                              "随机问候：触发时刻 %s（时段 %s｜窗口 %s）" % (
                                  time.strftime("%H:%M", time.localtime(plan)),
                                  slot["name"], label), appid)
-            return ""
+            # 这个时段还没到点，不代表后面的时段没到点
+            continue
         line = slot["lines"][rng.randrange(0, len(slot["lines"]))]
         _greet_skip_once(
             botdir, date_s, "start:" + slot["name"],
@@ -4286,6 +4445,23 @@ def _summary_of(botdir, key):
     return d if isinstance(d, dict) else {}
 
 
+def _summary_shift(botdir, key, dropped):
+    """记忆行裁掉最旧 dropped 条后把摘要 covered 同步左移（下标水位不漂移）。"""
+    path = _summary_path(botdir, key)
+    if not dropped or not os.path.exists(path):
+        return
+    d = _load_json(path, {})
+    if not isinstance(d, dict) or not d:
+        return
+    try:
+        covered = int(d.get("covered") or 0)
+    except (TypeError, ValueError):
+        return
+    out = dict(d)
+    out["covered"] = max(0, covered - int(dropped))
+    _save_json(path, out)
+
+
 def _rows_text(rows):
     """记忆行 → 摘要器的输入文本（只取角色和正文，时间戳/uid 不喂模型）。"""
     out = []
@@ -4365,10 +4541,12 @@ async def _maybe_compress(botdir, key, appid=""):
                 _call_llm_sync, sconf, [{"role": "user", "content": prompt}], 900, 0.2,
             )
         except Exception as e:
+            _bound_map_set(_compress_try, (botdir, key), time.time())
             log("上下文压缩失败：%r（按原逻辑继续，不压缩）" % e, appid, cat="错误")
             return False
         new_sum = str(new_sum or "").strip().replace(chr(10), " ")
         if not new_sum:
+            _bound_map_set(_compress_try, (botdir, key), time.time())
             log("上下文压缩失败：摘要模型 %s 没返回内容（按原逻辑继续）" % sconf["model"], appid, cat="错误")
             return False
         new_sum = new_sum[:_SUMMARY_MAX_CHARS]
@@ -4386,7 +4564,7 @@ async def _maybe_compress(botdir, key, appid=""):
                  + _est_tokens(_rows_text(keep)))
         if after >= int(before * _ACCEPT_RATIO):
             # 放弃才记 last_try：采纳的那次由「成本闸 ②」自然节流，不必封 10 分钟
-            _compress_try[(botdir, key)] = time.time()
+            _bound_map_set(_compress_try, (botdir, key), time.time())
             log("上下文压缩无效：压缩后 %d tokens >= 压缩前 %d tokens 的 %d%%，本次放弃"
                 "（不落盘摘要、不写 state，%d 分钟内不再重试）"
                 % (after, before, int(_ACCEPT_RATIO * 100), _RETRY_GAP // 60), appid, cat="系统", lv="detail")
@@ -4408,6 +4586,7 @@ async def _maybe_compress(botdir, key, appid=""):
             appid, cat="系统", lv="detail")
         return True
     except Exception as e:
+        _bound_map_set(_compress_try, (botdir, key), time.time())
         log("上下文压缩异常：%r（按原逻辑继续）" % e, appid, cat="错误")
         return False
 
@@ -4447,6 +4626,7 @@ _arc_db = {}                   # botdir -> {"conn": …, "mode": "FTS5"|"LIKE"}
 _arc_trim_ts = {}              # botdir -> 上次滚动清理的时间
 _arc_off = ""                  # 非空 = sqlite3 用不了，整块功能静默关闭（不影响收发消息）
 _arc_worker = {"on": False}
+_arc_ev = threading.Event()     # 缓冲有变化就唤醒 flush 线程（不再 0.5 秒空转）
 
 _ARC_TRIGGERS = (
     ("msg_ai", "AFTER INSERT ON msg BEGIN"
@@ -4657,9 +4837,26 @@ def _arc_start_worker():
 
 
 def _arc_loop():
-    """后台：每 0.5 秒看一次缓冲 —— 够 20 条或最旧那条满 5 秒就 flush；顺带每天清理一次。"""
+    """后台：阻塞等到「够 20 条 / 最旧满 5 秒」再去 flush，空闲时最多 60 秒醒一次做每日清理。
+
+    旧实现 0.5 秒轮询一次，一天空转 17 万次、还按不住 Doze 的睡眠。
+    """
     while True:
-        time.sleep(0.5)
+        _arc_ev.clear()
+        wait = 60.0
+        try:
+            with _arc_lock:
+                if _arc_buf:
+                    now = time.time()
+                    age = now - float(_arc_buf[0].get("ts") or now)
+                    if len(_arc_buf) >= _ARC_FLUSH_N or age >= _ARC_FLUSH_SEC:
+                        wait = 0.0
+                    else:
+                        wait = min(max(0.05, _ARC_FLUSH_SEC - age), 60.0)
+        except Exception:
+            wait = 5.0
+        if wait > 0:
+            _arc_ev.wait(wait)
         try:
             _arc_flush()
         except Exception as e:
@@ -4671,8 +4868,18 @@ def _arc_loop():
 
 
 def _arc_daily(now=None):
-    """每天滚动清理一次（启动时已经清过一次，见 _arc_boot）。"""
+    """每天滚动清理一次（启动时已经清过一次，见 _arc_boot）；删掉的 bot 顺手关库。"""
     now = time.time() if now is None else now
+    with _arc_lock:
+        gone = [bd for bd in list(_arc_db.keys()) if not os.path.isdir(str(bd or ""))]
+        for bd in gone:
+            info = _arc_db.pop(bd, None)
+            _arc_trim_ts.pop(bd, None)
+            if info is not None:
+                try:
+                    info["conn"].close()
+                except Exception:
+                    pass
     for botdir in list(_arc_db.keys()):
         if now - float(_arc_trim_ts.get(botdir) or 0.0) < 86400:
             continue
@@ -4742,6 +4949,7 @@ def _arc_put(botdir, chat_type, chat_id, author_openid, text, author_name=""):
         _arc_buf.append(row)
         if len(_arc_buf) > _ARC_BUF_MAX:
             del _arc_buf[:-_ARC_BUF_MAX]
+    _arc_ev.set()
     _arc_start_worker()
     if not _arc_worker["on"]:
         # 线程没起来就真的同步落盘，不能只打日志说「改为每条直接落盘」
@@ -4847,6 +5055,65 @@ def _arc_reply_by_key(botdir, key, reply_text):
     if len(k) < 2:
         return False
     return _arc_reply(botdir, "group" if k[0] == "g" else "c2c", k[1:], reply_text)
+
+
+def _arc_reply_clear(botdir, key):
+    """发送避让/失败回滚：把刚补到「刚收到那条」上的 reply_text 清掉。"""
+    k = str(key or "")
+    if len(k) < 2 or not botdir:
+        return False
+    chat_type = "group" if k[0] == "g" else "c2c"
+    kk = (str(botdir), chat_type, k[1:])
+    with _arc_lock:
+        for r in reversed(_arc_buf):
+            if (r["botdir"], r["chat_type"], r["chat_id"]) == kk and r.get("reply_text"):
+                r["reply_text"] = ""
+                r["done"] = False
+                return True
+        rid = _arc_last.get(kk)
+        if not rid:
+            return False
+        info = _arc_connect(str(botdir))
+        if info is None:
+            return False
+        try:
+            info["conn"].execute("UPDATE msg SET reply_text = '' WHERE id = ?", (rid,))
+            info["conn"].commit()
+            return True
+        except Exception as e:
+            log("存档：回滚 reply_text 失败（忽略）：%r" % e, _arc_appid(str(botdir)), cat="错误")
+            return False
+
+
+def _memory_drop_last_assistant(botdir, key, text):
+    """撤掉 _reply 预写的最后一条 assistant 记忆（发送避让/失败时用）。
+
+    只删「最后一条且正文完全对得上」的：若并发下已经有别的发言，放弃删除，免得误删。
+    """
+    with _mem_lock(botdir):
+        h = _memory(botdir)
+        rows = h.get(key)
+        if not isinstance(rows, list) or not rows:
+            return False
+        last = rows[-1]
+        try:
+            if last[0] != "assistant" or str(last[1]) != str(text):
+                return False
+        except Exception:
+            return False
+        h[key] = list(rows[:-1])
+        return _save_json(_memory_path(botdir), h, compact=True, cache_obj=True)
+
+
+def _reply_memory_rollback(botdir, key, text="", had_sticker=False):
+    """回滚 _reply 预写的 assistant 记忆与存档：没发出去的话不该留在上下文里。"""
+    dropped = False
+    if text and _memory_drop_last_assistant(botdir, key, text):
+        dropped = True
+    if had_sticker and _memory_drop_last_assistant(botdir, key, "（发了个表情）"):
+        dropped = True
+    _arc_reply_clear(botdir, key)
+    return dropped
 
 
 def _arc_fts_query(q):
@@ -5464,14 +5731,14 @@ def _web_post(conf, path, body, appid="", tag="", provider="deepseek"):
     )
     code = 0
     try:
-        with urllib.request.urlopen(req, timeout=_WEB_TIMEOUT) as r:
+        with _http_open(req, _WEB_TIMEOUT) as r:
             code = int(getattr(r, "status", 200) or 200)
-            raw = r.read().decode("utf-8", "replace")
+            raw = r.read(_HTTP_WEB_MAX).decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
         code = int(getattr(e, "code", 0) or 0)
         detail = ""
         try:
-            detail = e.read().decode("utf-8", "replace")[:200]
+            detail = _redact_secrets(e.read(16384).decode("utf-8", "replace")[:200])
         except Exception:
             detail = repr(e)
         log("联网(%s)：%s HTTP %d（%.1fs）%s"
@@ -5485,7 +5752,8 @@ def _web_post(conf, path, body, appid="", tag="", provider="deepseek"):
     try:
         d = json.loads(raw or "{}")
     except Exception:
-        log("联网(%s)：%s 响应不是 JSON（前 120 字）：%s" % (provider, tag, raw[:120]), appid, cat="系统", lv="detail")
+        log("联网(%s)：%s 响应不是 JSON（前 120 字）：%s"
+            % (provider, tag, _redact_secrets(raw[:120])), appid, cat="系统", lv="detail")
         return False, "响应格式错误"
     return (True, d) if isinstance(d, dict) else (False, "响应格式错误")
 
@@ -5537,13 +5805,13 @@ def _http_get_json(url, headers, appid="", tag="", provider="deepseek"):
     t0 = time.time()
     req = urllib.request.Request(url, method="GET", headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=_WEB_TIMEOUT) as r:
+        with _http_open(req, _WEB_TIMEOUT) as r:
             code = int(getattr(r, "status", 200) or 200)
-            raw = r.read().decode("utf-8", "replace")
+            raw = r.read(_HTTP_WEB_MAX).decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
         code = int(getattr(e, "code", 0) or 0)
         try:
-            detail = e.read().decode("utf-8", "replace")[:200]
+            detail = _redact_secrets(e.read(16384).decode("utf-8", "replace")[:200])
         except Exception:
             detail = repr(e)
         log("联网(%s)：%s HTTP %d（%.1fs）%s"
@@ -5557,7 +5825,8 @@ def _http_get_json(url, headers, appid="", tag="", provider="deepseek"):
     try:
         d = json.loads(raw or "{}")
     except Exception:
-        log("联网(%s)：%s 响应不是 JSON（前 120 字）：%s" % (provider, tag, raw[:120]), appid, cat="系统", lv="detail")
+        log("联网(%s)：%s 响应不是 JSON（前 120 字）：%s"
+            % (provider, tag, _redact_secrets(raw[:120])), appid, cat="系统", lv="detail")
         return False, "响应格式错误"
     return True, d
 
@@ -6304,7 +6573,7 @@ _BILI_HOSTS = ("bilibili.com", "b23.tv", "bili2233.cn", "bili22.cn", "bili33.cn"
 _DY_HOSTS = ("douyin.com", "iesdouyin.com")
 # 文案里的一条链接：scheme 可有可无，碰到空白 / 中日韩标点 / 全角标点就断
 # （分享文案后面常直接跟「，」「】」「。」或中文，不能吞进 host/path）
-_URL_RE = re.compile(
+_VIDEO_URL_RE = re.compile(
     r"(?:https?://)?(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,12}"
     r"(?::\d{1,5})?"
     r"(?:/[^\s\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef"
@@ -6521,7 +6790,7 @@ def _video_links(text):
         found.append((m.start(), {"kind": "bili", "bvid": m.group(0)}))
     for m in _AV_RE.finditer(t):
         found.append((m.start(), {"kind": "bili", "aid": m.group(1)}))
-    for m in _URL_RE.finditer(t):
+    for m in _VIDEO_URL_RE.finditer(t):
         it = _video_of_url(m.group(0))
         if it:
             found.append((m.start(), it))
@@ -6561,14 +6830,18 @@ def _bili_cookie(base=""):
     return ""
 
 
-def _video_open(url, headers=None, timeout=8.0):
+def _video_open(url, headers=None, timeout=8.0, max_bytes=_VIDEO_BODY_MAX):
     """GET 一次 → (最终 URL, 正文 bytes)，跟随重定向（b23.tv / v.douyin.com 短链靠它）。
 
     整条抓取链路唯一的出口，单测就打桩这一个函数。调用方一律 try/except：
-    抓不到只是少一段上下文，绝不能把异常抛进对话。
+    抓不到只是少一段上下文，绝不能把异常抛进对话。正文一律按 max_bytes 截断，
+    群友贴个指向大文件的短链不能把整个 App 读 OOM。
     """
     import urllib.request
     s = str(url or "")
+    ok_url, why_url = _url_public_http(s)
+    if not ok_url:
+        raise ValueError("链接不允许（%s）" % why_url)
     dl = getattr(_video_budget, "deadline", 0.0)
     if dl and time.time() > dl:
         # 一条消息最多为视频等 _VIDEO_BUDGET 秒：超了就别再发下一个请求，
@@ -6580,8 +6853,8 @@ def _video_open(url, headers=None, timeout=8.0):
         h["Referer"] = ref
     h.update(headers or {})
     req = urllib.request.Request(s, headers=h)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.geturl(), r.read()
+    with _http_open(req, timeout) as r:
+        return r.geturl(), r.read(max_bytes)
 
 
 def _video_body_json(url, appid="", headers=None):
@@ -6686,7 +6959,8 @@ def _video_cache_put(key, block):
 def _bili_landing(short_url, appid=""):
     """短链 → 落地 URL（跟随重定向后的最终地址）；失败 ""。"""
     try:
-        final, _body = _video_open(short_url)
+        # 短链落地只需要最终 URL：正文最多读 64KB，不整页下载
+        final, _body = _video_open(short_url, max_bytes=_VIDEO_LANDING_MAX)
     except Exception as e:
         log("视频：短链解析失败（%s）%r" % (_video_short(short_url), e), appid, cat="错误")
         return ""
@@ -7916,8 +8190,8 @@ def _app_access_token(appid, secret):
             method="POST",
             headers={"Content-Type": "application/json"},
         )
-        with urllib.request.urlopen(req, timeout=8) as r:
-            raw = json.loads(r.read().decode("utf-8", "replace"))
+        with _http_open(req, 8) as r:
+            raw = json.loads(r.read(_HTTP_SMALL_MAX).decode("utf-8", "replace"))
     except Exception as e:
         log("群资料：取 token 失败 %r" % e, cat="错误")
         return ""
@@ -7927,7 +8201,7 @@ def _app_access_token(appid, secret):
     except (TypeError, ValueError):
         ttl = 7200
     if not token:
-        log("群资料：token 响应里没有 access_token（%s）" % str(raw)[:120], cat="错误")
+        log("群资料：token 响应里没有 access_token（%s）" % _redact_secrets(str(raw)[:120]), cat="错误")
         return ""
     with _gc_token_lock:
         _gc_tokens[appid] = (token, now + max(60, ttl))
@@ -7946,16 +8220,19 @@ def group_info(appid, secret, gid):
     if not token:
         return json.dumps({"ok": False, "error": "取 token 失败"}, ensure_ascii=False)
     try:
+        import urllib.parse
         import urllib.request
-        req = urllib.request.Request(_QQ_GROUP_API % gid, method="GET", headers={
+        # gid 是外部输入：quote 后再拼，别让它往 URL 里注入 ?/&/# 
+        req = urllib.request.Request(_QQ_GROUP_API % urllib.parse.quote(gid, safe=""), method="GET", headers={
             "Authorization": "QQBot " + token,
             "X-Union-Appid": str(appid or "").strip(),
         })
-        with urllib.request.urlopen(req, timeout=8) as r:
-            raw = json.loads(r.read().decode("utf-8", "replace"))
+        with _http_open(req, 8) as r:
+            raw = json.loads(r.read(_HTTP_SMALL_MAX).decode("utf-8", "replace"))
     except Exception as e:
         log("群资料：%s 读取失败 %r" % (_oid8(gid), e), cat="错误")
-        return json.dumps({"ok": False, "error": "请求失败：%r" % e}, ensure_ascii=False)
+        return json.dumps({"ok": False, "error": "请求失败：%s" % _redact_secrets(repr(e))},
+                          ensure_ascii=False)
     name = str(raw.get("group_name") or "").strip()
     try:
         members = int(raw.get("group_member_num") or 0)
@@ -8569,6 +8846,7 @@ def _at_tag(appid, botdir, message):
 _AT_ANY_RE = re.compile(r"<@!?([^>]*)>")    # 正文里任意 <@…>（openid 不必是纯 hex）
 _AT_OUT_RE = re.compile(r"<at>(.*?)</at>", re.I | re.S)
 _AT_SLOT = "⟦AT%d⟧"
+_AT_SLOT_RE = re.compile(r"⟦AT\d+⟧")
 
 
 def _resolve_at_tags(text, mentions):
@@ -8776,6 +9054,19 @@ def _gate_rate(appid, gid):
     now = time.time()
     gid = str(gid or "")
     with _gate_lock:
+        if len(_rate) > 128 or len(_intent) > 128 or len(_mute) > 128:
+            for k in [k for k, v in list(_rate.items())
+                      if not any(now - t < _RATE_WINDOW for t in (v or []))]:
+                _rate.pop(k, None)
+            for k in [k for k, v in list(_intent.items())
+                      if not any(now - t < _RATE_WINDOW for t in (v or []))]:
+                _intent.pop(k, None)
+            for k in [k for k, v in list(_mute.items()) if float(v or 0) <= now]:
+                _mute.pop(k, None)
+            while len(_rate) >= 256:
+                _rate.pop(next(iter(_rate)), None)
+            while len(_intent) >= 256:
+                _intent.pop(next(iter(_intent)), None)
         until = _mute.get(gid) or 0
         if until > now:
             return False, "跳过：本群熔断静音中（剩 %d 秒）" % int(until - now)
@@ -9839,10 +10130,16 @@ def _gate_claim(appid, gid, text):
 
 
 async def _gate_wait(rec):
-    """等先到的那个 bot 把决定写进共享记录（轮询，不阻塞任何 loop）。"""
-    t0 = time.time()
-    while not rec["done"] and time.time() - t0 < _GATE_WAIT_MAX:
-        await asyncio.sleep(0.05)
+    """等先到的那个 bot 把决定写进共享记录（线程里等 Event，不再 50ms 轮询）。"""
+    if rec["done"]:
+        return rec["dec"]
+    ev = rec.get("ev")
+    if ev is None:
+        return None
+    try:
+        await asyncio.to_thread(ev.wait, _GATE_WAIT_MAX)
+    except Exception:
+        pass
     return rec["dec"] if rec["done"] else None
 
 
@@ -10423,6 +10720,8 @@ def _sticker_pick(appid, botdir, key, sid, direct=False):
     其它情形（总模型自动接话、bot 之间续聊）照旧受限；every_n ≤ 0（模型判断 / 不设门槛）
     时没有窗口这一关，id 与冷却照旧。
     放行时当场记账（窗口清零 + 冷却打点），发送失败由 _sticker_unmark 回滚冷却。
+    读判断与记账在同一把 _sticker_lock 内完成：否则同一轮两个发送方会同时看到
+    「窗口到了」而各发一张。
     → (条目, 没发的理由)；理由："" 放行 / off 开关关或空 id / id 不在候选 / window / cool。
     """
     sid = str(sid or "").strip()
@@ -10434,28 +10733,41 @@ def _sticker_pick(appid, botdir, key, sid, direct=False):
         log("表情：id 不在候选里（%s）" % sid, appid, cat="错误")
         return None, "id"
     every = int(conf["every_n"])               # ≤0 = 不做条数门槛
-    n = int(_sticker_state["replies"].get(str(key or ""), 0))
-    left = _sticker_cooldown_left(botdir, sid)
-    if direct:
-        blocked = []
-        if every > 0 and n < every:
-            blocked.append("窗口 %d/%d" % (n, every))
-        if left > 0:
-            blocked.append("冷却 %.1f 分钟" % left)
-        _sticker_note_sent(botdir, key, sid)
-        if blocked:
-            log("表情：用户点名 → 直接放行 %s（跳过%s）" % (sid, "、".join(blocked)),
-                appid, cat="判定")
-        return item, ""
-    if every > 0 and n < every:
+    window = float(conf["cooldown_min"]) * 60.0
+    now = time.time()
+    key_s = str(key or "")
+    botdir_s = str(botdir or "")
+    reason = ""
+    n = 0
+    left = 0.0
+    blocked = []
+    with _sticker_lock:
+        n = int(_sticker_state["replies"].get(key_s, 0))
+        hit = _sticker_state["sent"].get((botdir_s, sid))
+        left = max(0.0, window - (now - float(hit))) / 60.0 if hit else 0.0
+        if direct:
+            if every > 0 and n < every:
+                blocked.append("窗口 %d/%d" % (n, every))
+            if left > 0:
+                blocked.append("冷却 %.1f 分钟" % left)
+        elif every > 0 and n < every:
+            reason = "window"
+        elif left > 0:
+            reason = "cool"
+        if not reason:
+            _sticker_state["replies"][key_s] = 0
+            _sticker_state["sent"][(botdir_s, sid)] = now
+    if reason == "window":
         # 判定级：简洁模式下也得看得见「它这次为什么没发图」，否则就是无声地食言
         log("表情：跳过 %s（窗口 %d/%d 未到）" % (sid, n, every), appid, cat="判定")
         return None, "window"
-    if left > 0:
+    if reason == "cool":
         log("表情：跳过 %s（同一张图冷却中，还要 %.1f 分钟）" % (sid, left),
             appid, cat="判定")
         return None, "cool"
-    _sticker_note_sent(botdir, key, sid)
+    if blocked:
+        log("表情：用户点名 → 直接放行 %s（跳过%s）" % (sid, "、".join(blocked)),
+            appid, cat="判定")
     return item, ""
 
 
@@ -10685,10 +10997,10 @@ def _sticker_cmd_gate(key, oid):
     k = (str(key or ""), str(oid or ""))
     with _sticker_lock:
         if now - float(_sticker_cmd_state["last"].get(k, 0.0)) >= _STICKER_CMD_GAP_S:
-            _sticker_cmd_state["last"][k] = now
+            _bound_map_set(_sticker_cmd_state["last"], k, now, 512)
             return "ok"
         if now - float(_sticker_cmd_state["warned"].get(k, 0.0)) >= _STICKER_CMD_GAP_S:
-            _sticker_cmd_state["warned"][k] = now
+            _bound_map_set(_sticker_cmd_state["warned"], k, now, 512)
             return "deny"
         return "quiet"
 
@@ -10913,6 +11225,9 @@ async def _group_send(appid, botdir, message, gid, who, model_in, images=None,
     if not await _reply_delay(appid, skey, gconf, _my_entry(appid)):
         return ""
     t0 = time.time()          # 本轮开始生成：群级互斥只看这之后别的 bot 的发言
+    sent_plains = []
+    reply = ""
+    pend = None
     try:
         tok = _member_openid_ctx.set(_member_openid_of(message))
         try:
@@ -10947,6 +11262,8 @@ async def _group_send(appid, botdir, message, gid, who, model_in, images=None,
                 % (busy_name, busy_ago, _session_log(skey)))
             if pend:
                 _sticker_unmark(botdir, pend)     # 图没发出去，别白占冷却窗口
+            # _reply 已把这条写进记忆/存档；避让等于没发，必须回滚，否则就是记忆幻觉
+            _reply_memory_rollback(botdir, "g" + gid, reply, bool(pend))
             return ""
         mid = _unique_msg_id(message)[1]
         sent_plains = []
@@ -10971,7 +11288,10 @@ async def _group_send(appid, botdir, message, gid, who, model_in, images=None,
                                                markdown={"content": _at_markdown(seg_plain, seg_at)})
                 except Exception as e_at:
                     log("@ 消息发送失败（%r）→ 退回纯文本" % e_at, appid, cat="错误")
-                    seg_ok = await _post_group(message._api, appid, gid, mid, content=seg_plain)
+                    # 纯文本回退没有 markdown 渲染，⟦AT0⟧ 占位符绝不能露给群友
+                    plain_fb = _AT_SLOT_RE.sub("", seg_plain).strip()
+                    seg_ok = (await _post_group(message._api, appid, gid, mid, content=plain_fb)
+                              if plain_fb else False)
             else:
                 seg_ok = await _post_group(message._api, appid, gid, mid, content=seg_plain)
             if not seg_ok:
@@ -10986,6 +11306,7 @@ async def _group_send(appid, botdir, message, gid, who, model_in, images=None,
         if not ok:
             if pend:
                 _sticker_unmark(botdir, pend)
+            _reply_memory_rollback(botdir, "g" + gid, reply, bool(pend))
             return ""          # 发不出去就不算说过：不记「刚说过」，本轮到此为止
         # 顺序硬规则：文字已经发出去了，才轮到表情；表情失败绝不影响那条文字
         lost_why = ""
@@ -11002,6 +11323,8 @@ async def _group_send(appid, botdir, message, gid, who, model_in, images=None,
                                       reply_text=reply)
     except Exception as e:
         log("回群失败：%r" % e, appid, cat="错误")
+        if not sent_plains:
+            _reply_memory_rollback(botdir, "g" + gid, reply, bool(pend))
         return ""
     if plain:
         _speech_mark(skey, appid, _my_name(appid), plain)
@@ -11284,6 +11607,11 @@ _gm_msg_idx_ts = {}       # 同一路径 -> 上次落盘时间（合并窗口用
 _gm_msg_ts = {}           # 同一路径 -> OrderedDict{message id: 收到 / 发出的 epoch 秒}
 _gm_msg_idx_miss = set()  # 没有 msg_idx 的 payload 提示过哪些表（每 bot 只提示一次）
 _gm_welcome_mem = {}      # (appid, gid, member) -> ts：事件的 5 分钟去重
+_msg_idx_write_lock = threading.Lock()   # 串行化 msg_idx/msg_ts 的写盘（快照 vs 落盘）
+_msg_idx_flush_lock = threading.Lock()   # 保护 _msg_idx_dirty / worker 标志
+_msg_idx_dirty = {}       # msg_idx.json 路径 -> botdir：等待后台落盘
+_msg_idx_flush_ev = threading.Event()
+_msg_idx_worker = {"on": False}
 
 # ── bot 自主处置（禁言常开；踢人受 bot_kick_enabled 每群开关控制，默认关）──────
 _bot_punish_pending = contextvars.ContextVar("andbna_bot_punish_pending", default=None)
@@ -13167,6 +13495,65 @@ def _gm_msg_idx_table(botdir):
     return t
 
 
+def _msg_idx_save_now(botdir, path):
+    """把 msg_idx.json + msg_ts.json 落盘（写锁串行化；快照在表锁内取，fsync 在锁外）。
+
+    后台线程与 force 共用同一把写锁：不会拿更旧的快照覆盖刚写好的新快照。
+    """
+    with _msg_idx_write_lock:
+        with _gm_msg_idx_lock:
+            t = _gm_msg_idx.get(path)
+            if t is None:
+                return True
+            idx_snap = dict(t)
+            ts_snap = dict(_gm_msg_ts_table(botdir))
+            _gm_msg_idx_ts[path] = time.time()
+        ok = _save_json(path, idx_snap)
+        if not _save_json(_gm_msg_ts_path(botdir), ts_snap):
+            ok = False
+        return ok
+
+
+def _msg_idx_loop():
+    """后台落盘线程：只写被标记 due 的表，靠 Event 等待，不空轮询。"""
+    while True:
+        _msg_idx_flush_ev.wait()
+        _msg_idx_flush_ev.clear()
+        while True:
+            with _msg_idx_flush_lock:
+                if not _msg_idx_dirty:
+                    break
+                path, botdir = _msg_idx_dirty.popitem()
+            try:
+                _msg_idx_save_now(botdir, path)
+            except Exception as e:
+                log("群管理：msg_idx 后台落盘异常：%r" % e, cat="错误")
+
+
+def _msg_idx_start_worker():
+    with _msg_idx_flush_lock:
+        if _msg_idx_worker["on"]:
+            return True
+        _msg_idx_worker["on"] = True
+    try:
+        threading.Thread(target=_msg_idx_loop, name="msg-idx-flush", daemon=True).start()
+        return True
+    except Exception as e:
+        with _msg_idx_flush_lock:
+            _msg_idx_worker["on"] = False
+        log("群管理：msg_idx 后台落盘线程起不来（%r）→ 改为同步写" % e, cat="错误")
+        return False
+
+
+def _msg_idx_enqueue(botdir, path):
+    if not _msg_idx_worker["on"] and not _msg_idx_start_worker():
+        return _msg_idx_save_now(botdir, path)
+    with _msg_idx_flush_lock:
+        _msg_idx_dirty[path] = botdir
+    _msg_idx_flush_ev.set()
+    return True
+
+
 def _msg_idx_put(botdir, idx, mid, appid="", force=False, stamp=True):
     """往 msg_idx.json 放一条「平台序号 → message id」→ 进表成功?（没有 idx/mid 就是 False）。
 
@@ -13198,14 +13585,20 @@ def _msg_idx_put(botdir, idx, mid, appid="", force=False, stamp=True):
         if stamp:
             _msg_ts_put(botdir, mid, now)
         due = force or (now - float(_gm_msg_idx_ts.get(path) or 0)) >= _GM_MSG_IDX_FLUSH
-        ok = _save_json(path, dict(t)) if due else True
         if due:
             _gm_msg_idx_ts[path] = now
-            _msg_ts_flush(botdir)
         size = len(t)
+    ok = True
     if due:
+        if force:
+            # 回填是一次性写入：force 必须同步确认落盘
+            ok = _msg_idx_save_now(botdir, path)
+            state = "成功" if ok else "失败"
+        else:
+            ok = _msg_idx_enqueue(botdir, path)
+            state = "已排后台" if ok else "排队失败"
         log("群管理：记 msg_idx=%s → id=%s（本地表 %d 条｜落盘%s）"
-            % (idx[:16], mid[:12], size, "成功" if ok else "失败"),
+            % (idx[:16], mid[:12], size, state),
             appid, cat="判定", lv="detail")
     return ok
 
@@ -13267,8 +13660,10 @@ def _msg_ts_flush(botdir):
     botdir = str(botdir or "").strip()
     if not botdir:
         return False
-    with _gm_msg_idx_lock:
-        return _save_json(_gm_msg_ts_path(botdir), dict(_gm_msg_ts_table(botdir)))
+    with _msg_idx_write_lock:
+        with _gm_msg_idx_lock:
+            snap = dict(_gm_msg_ts_table(botdir))
+        return _save_json(_gm_msg_ts_path(botdir), snap)
 
 
 def _msg_ts_age(botdir, mid, now=None):
@@ -13406,10 +13801,20 @@ def _msg_idx_find(botdir, idx):
         if v:
             t.move_to_end(idx)
             return v
-        # 内存里没有：可能是上一次进程写的表 → 丢掉缓存重读一次再找
-        _gm_msg_idx.pop(path, None)
-        _gm_msg_idx_ts.pop(path, None)
-        return str(_gm_msg_idx_table(botdir).get(idx) or "")
+        # 内存里没有：可能是上一次进程 / 别的通道写的表 → 重读文件并并回内存。
+        # 绝不能 pop 内存表：里面还有没到 5 秒合并窗口、尚未落盘的映射（#撤回 会直接丢）。
+        raw = _load_json(path, {})
+        if isinstance(raw, dict):
+            for k, val in raw.items():
+                k, val = str(k or "").strip(), str(val or "").strip()
+                if k and val and k not in t:
+                    t[k] = val
+            while len(t) > _GM_MSG_IDX_LIMIT:
+                t.popitem(last=False)
+        v = str(t.get(idx) or "")
+        if v:
+            t.move_to_end(idx)
+        return v
 
 
 def _self_visible(appid, botdir, message):
@@ -13800,9 +14205,12 @@ async def _gm_role_of_member(api, appid, botdir, gid, oid):
     up = oid.upper()
     with _member_roles_lock:
         hit = _member_roles.get((gid, up), "")
+        if not hit:
+            _prune_ts_map(_GM_ROLE_MISS, 300.0, 512)
+            miss = float(_GM_ROLE_MISS.get((gid, up)) or 0.0)
     if hit:
         return hit
-    if (time.time() - float(_GM_ROLE_MISS.get((gid, up)) or 0.0)) < 300.0:
+    if (time.time() - miss) < 300.0:
         return ""
     cursor, seen = "", set()
     for _page in range(_GM_MEMBERS_MAX_PAGES):
@@ -13812,7 +14220,8 @@ async def _gm_role_of_member(api, appid, botdir, gid, oid):
         if not ok or not isinstance(data, dict):
             log("群管理：按 openid 查群身份失败（code=%s）→ 按无权限处理"
                 % ((info or {}).get("code") or "无"), appid, cat="系统", lv="detail")
-            _GM_ROLE_MISS[(gid, up)] = time.time()
+            with _member_roles_lock:
+                _bound_map_set(_GM_ROLE_MISS, (gid, up), time.time(), 512)
             return ""
         for m in (data.get("members") or []):
             if not isinstance(m, dict):
@@ -13831,7 +14240,8 @@ async def _gm_role_of_member(api, appid, botdir, gid, oid):
     if hit:
         log("群管理：成员列表查到身份 %s（%s）" % (hit, _oid8(oid)), appid, cat="判定", lv="detail")
         return hit
-    _GM_ROLE_MISS[(gid, up)] = time.time()
+    with _member_roles_lock:
+        _bound_map_set(_GM_ROLE_MISS, (gid, up), time.time(), 512)
     return ""
 
 
@@ -14638,7 +15048,8 @@ def _gm_members_note(botdir, gid, oid, nick, role=""):
         _gm_members_last[key] = now
         snap = dict(pend)
         _gm_members_pending[key] = {}
-    cur = _gm_members_load(b, gid)
+    # _load_json_cached 返回共享缓存对象：必须复制后再改，否则别的线程正在迭代同一份 dict
+    cur = dict(_gm_members_load(b, gid) or {})
     cur.update(snap)
     if len(cur) > _GM_MEMBERS_MAX:
         cur = dict(list(cur.items())[-_GM_MEMBERS_MAX:])
@@ -15448,6 +15859,101 @@ async def _handle_group(appid, botdir, message, tag):
     finally:
         _UNTRUSTED_CTX.reset(tok_ctx)
 
+async def _handle_c2c(appid, botdir, message):
+    """私聊入口的全部处理（抽成模块级函数：单测可直接走真入口，不必 grep 源码）。"""
+    # 同一条私聊消息有时会被两个事件回调各投一次：按 msg_id 去重，只处理一次
+    if _dedupe_message(appid, message, "私聊"):
+        return
+    # 私聊也记「本条 msg_idx → 本条 message id」：群聊 / 私聊同一个 botdir 一张表，
+    # 少记一半就是「回复那条 + #撤回」永远对不上 id 的另一半根因。
+    _msg_idx_note(appid, botdir, message, str(getattr(message, "id", "") or ""))
+    text = (getattr(message, "content", "") or "").strip()
+    images = _attachments_of(message)
+    if images:
+        log("私聊收到 %d 张图片附件" % len(images), appid, cat="消息", lv="detail")
+    log(_msg_line(_person_label(botdir, (_author_ids(message) or [""])[0], message=message),
+                  text, "", _my_id_set(appid, botdir), group="私聊"), appid, cat="消息")
+    # 存档：私聊收到的每一条都记（会话 id 就是对方的 user_openid）
+    _arc_put(botdir, "c2c", str(getattr(message.author, "user_openid", "") or ""),
+             (_author_ids(message) or [""])[0], text)
+    try:
+        # 采集：私聊对方的 user_openid；第一次私聊的人记成主人
+        for _id in _author_ids(message):
+            _note_chat(botdir, "c2c", _id)
+    except Exception as e:
+        log("采集 openid 失败（忽略）：%r" % e, appid, cat="错误")
+    # 本地指令（#时间 / 现在几点）：不经过模型，直接回本地时间
+    if await _local_time_reply(
+            appid, message, text,
+            key="p" + str(getattr(message.author, "user_openid", ""))):
+        return
+    # 联网指令（#搜 / #读）：私聊也认，同一套人设化加工
+    if await _local_web_cmd(
+            appid, message, text,
+            key="p" + str(getattr(message.author, "user_openid", "")),
+            botdir=botdir):
+        return
+    # 表情命令（#表情 / #表情列表）：私聊同样认，主人不限次、其他人限频
+    if await sticker_cmd(
+            appid, botdir, message,
+            "p" + str(getattr(message.author, "user_openid", "")), text,
+            mid=str(getattr(message, "id", "") or "")):
+        return
+    # 自然语言要表情（「发个表情」）：私聊说就算，不用 @ 也不用打 #
+    if await sticker_nl(
+            appid, botdir, message,
+            "p" + str(getattr(message.author, "user_openid", "")), text,
+            mid=str(getattr(message, "id", "") or "")):
+        return
+    pkey = "p" + str(message.author.user_openid)
+    say = ""
+    pend = None
+    sent_any = False
+    try:
+        # 私聊的会话键用 p + 对方 openid（之前误用了群的 g + group_openid，
+        # 而 C2CMessage 根本没有 group_openid 属性 → 回私聊必报 AttributeError）
+        say = await _reply(appid, botdir, pkey, "", text, images=images)
+        parts = _reply_parts_take()
+        pend = _sticker_take()
+        lost = "id 不在候选" if (not pend and _sticker_lost.get()) else ""
+        segs = parts if parts else ([say] if say else [])
+        if not segs and not pend:
+            if lost:
+                await _sticker_lost_say(appid, message._api, botdir, pkey, "",
+                                        str(message.id), lost)
+            return         # 出站清洗判空：这条不发（_reply 里已记「丢弃」日志）
+        gap_base = None
+        for idx, seg in enumerate(segs):
+            if idx > 0:
+                if gap_base is None:
+                    gap_base = float(_multi_rand(_MULTI_GAP_MIN, _MULTI_GAP_MAX))
+                gap = _multi_gap(idx + 1, base=gap_base)
+                log("多条连发：第 %d/%d 条等待 %.2f 秒" % (idx + 1, len(segs), gap),
+                    appid, cat="回复", lv="detail")
+                await _multi_wait(gap)
+            await message._api.post_c2c_message(
+                openid=message.author.user_openid, msg_type=0,
+                msg_id=message.id, msg_seq=_next_msg_seq(appid, str(message.id)),
+                content=seg,
+            )
+            sent_any = True
+        lost_why = ""
+        if pend:
+            if not await _sticker_send(appid, message._api, botdir, pkey, pend,
+                                       str(message.id)):
+                lost_why = _sticker_last_err.get() or "发送失败"
+        elif lost:
+            lost_why = lost
+        if lost_why:
+            await _sticker_lost_say(appid, message._api, botdir, pkey, "",
+                                    str(message.id), lost_why)
+    except Exception as e:
+        log("回私聊失败：%r" % e, appid, cat="错误")
+        if not sent_any:
+            # 发送失败：_reply 预写的记忆/存档要撤回，否则下轮会当它已经说过
+            _reply_memory_rollback(botdir, pkey, say, bool(pend))
+
+
 def _make_client(appid, secret, botdir, gen=None):
     """每个实例一套自己的 Client 类，避免事件回调串台。
 
@@ -15507,9 +16013,13 @@ def _make_client(appid, secret, botdir, gen=None):
                                    images=_attachments_of(message))
                 if not say:
                     return         # 出站清洗判空：这条不发（_reply 里已记「丢弃」日志）
-                await message._api.post_message(
-                    channel_id=message.channel_id, msg_id=message.id, content=say,
-                )
+                try:
+                    await message._api.post_message(
+                        channel_id=message.channel_id, msg_id=message.id, content=say,
+                    )
+                except Exception:
+                    _reply_memory_rollback(botdir, "c" + str(message.channel_id), say, False)
+                    raise
             except Exception as e:
                 log("回频道失败：%r" % e, appid, cat="错误")
 
@@ -15554,92 +16064,7 @@ def _make_client(appid, secret, botdir, gen=None):
         async def on_c2c_message_create(self, message):
             if _stale(appid, gen):
                 return
-            # 同一条私聊消息有时会被两个事件回调各投一次：按 msg_id 去重，只处理一次
-            if _dedupe_message(appid, message, "私聊"):
-                return
-            # 私聊也记「本条 msg_idx → 本条 message id」：群聊 / 私聊同一个 botdir 一张表，
-            # 少记一半就是「回复那条 + #撤回」永远对不上 id 的另一半根因。
-            _msg_idx_note(appid, botdir, message, str(getattr(message, "id", "") or ""))
-            text = (getattr(message, "content", "") or "").strip()
-            images = _attachments_of(message)
-            if images:
-                log("私聊收到 %d 张图片附件" % len(images), appid, cat="消息", lv="detail")
-            log(_msg_line(_person_label(botdir, (_author_ids(message) or [""])[0], message=message),
-                          text, "", _my_id_set(appid, botdir), group="私聊"), appid, cat="消息")
-            # 存档：私聊收到的每一条都记（会话 id 就是对方的 user_openid）
-            _arc_put(botdir, "c2c", str(getattr(message.author, "user_openid", "") or ""),
-                     (_author_ids(message) or [""])[0], text)
-            try:
-                # 采集：私聊对方的 user_openid；第一次私聊的人记成主人
-                for _id in _author_ids(message):
-                    _note_chat(botdir, "c2c", _id)
-            except Exception as e:
-                log("采集 openid 失败（忽略）：%r" % e, appid, cat="错误")
-            # 本地指令（#时间 / 现在几点）：不经过模型，直接回本地时间
-            if await _local_time_reply(
-                    appid, message, text,
-                    key="p" + str(getattr(message.author, "user_openid", ""))):
-                return
-            # 联网指令（#搜 / #读）：私聊也认，同一套人设化加工
-            if await _local_web_cmd(
-                    appid, message, text,
-                    key="p" + str(getattr(message.author, "user_openid", "")),
-                    botdir=botdir):
-                return
-            # 表情命令（#表情 / #表情列表）：私聊同样认，主人不限次、其他人限频
-            if await sticker_cmd(
-                    appid, botdir, message,
-                    "p" + str(getattr(message.author, "user_openid", "")), text,
-                    mid=str(getattr(message, "id", "") or "")):
-                return
-            # 自然语言要表情（「发个表情」）：私聊说就算，不用 @ 也不用打 #
-            if await sticker_nl(
-                    appid, botdir, message,
-                    "p" + str(getattr(message.author, "user_openid", "")), text,
-                    mid=str(getattr(message, "id", "") or "")):
-                return
-            try:
-                # 私聊的会话键用 p + 对方 openid（之前误用了群的 g + group_openid，
-                # 而 C2CMessage 根本没有 group_openid 属性 → 回私聊必报 AttributeError）
-                say = await _reply(appid, botdir,
-                                   "p" + str(message.author.user_openid), "", text,
-                                   images=images)
-                parts = _reply_parts_take()
-                pend = _sticker_take()
-                pkey = "p" + str(message.author.user_openid)
-                lost = "id 不在候选" if (not pend and _sticker_lost.get()) else ""
-                segs = parts if parts else ([say] if say else [])
-                if not segs and not pend:
-                    if lost:
-                        await _sticker_lost_say(appid, message._api, botdir, pkey, "",
-                                                str(message.id), lost)
-                    return         # 出站清洗判空：这条不发（_reply 里已记「丢弃」日志）
-                gap_base = None
-                for idx, seg in enumerate(segs):
-                    if idx > 0:
-                        if gap_base is None:
-                            gap_base = float(_multi_rand(_MULTI_GAP_MIN, _MULTI_GAP_MAX))
-                        gap = _multi_gap(idx + 1, base=gap_base)
-                        log("多条连发：第 %d/%d 条等待 %.2f 秒" % (idx + 1, len(segs), gap),
-                            appid, cat="回复", lv="detail")
-                        await _multi_wait(gap)
-                    await message._api.post_c2c_message(
-                        openid=message.author.user_openid, msg_type=0,
-                        msg_id=message.id, msg_seq=_next_msg_seq(appid, str(message.id)),
-                        content=seg,
-                    )
-                lost_why = ""
-                if pend:
-                    if not await _sticker_send(appid, message._api, botdir, pkey, pend,
-                                               str(message.id)):
-                        lost_why = _sticker_last_err.get() or "发送失败"
-                elif lost:
-                    lost_why = lost
-                if lost_why:
-                    await _sticker_lost_say(appid, message._api, botdir, pkey, "",
-                                            str(message.id), lost_why)
-            except Exception as e:
-                log("回私聊失败：%r" % e, appid, cat="错误")
+            await _handle_c2c(appid, botdir, message)
 
     return Bot(intents=_make_intents(botpy.Intents, appid))
 
@@ -15686,7 +16111,7 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
     user_entry = ("user", ("%s：%s" % (who, incoming)) if who else incoming, who) if incoming else None
     if conf is None:
         if user_entry:
-            _remember_many(botdir, key, [user_entry])
+            await asyncio.to_thread(_remember_many, botdir, key, [user_entry])
         return "（本机模式连通测试）收到：%s" % (incoming or "")[:40]
     user_saved = False
     try:
@@ -15862,8 +16287,11 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
             if not parts:
                 if pick:
                     _sticker_pending.set(pick)
-                    _remember_many(botdir, key, ([user_entry] if user_entry else []) + [("assistant", "（发了个表情）", "")])
-                    _arc_reply_by_key(botdir, key, "（发了个表情）")
+                    # JSON 落盘带 fsync：放到线程里做，别卡事件循环
+                    await asyncio.to_thread(
+                        _remember_many, botdir, key,
+                        ([user_entry] if user_entry else []) + [("assistant", "（发了个表情）", "")])
+                    await asyncio.to_thread(_arc_reply_by_key, botdir, key, "（发了个表情）")
                     user_saved = True
                     log("表情：正文只剩标记，只发图（%s）" % pick["id"], appid, cat="回复", lv="detail")
                     return ""
@@ -15904,8 +16332,10 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
                 if pick:
                     # 正文只剩标记：只发图。记忆里留一句占位，下一轮才知道它「说过话」。
                     _sticker_pending.set(pick)
-                    _remember_many(botdir, key, ([user_entry] if user_entry else []) + [("assistant", "（发了个表情）", "")])
-                    _arc_reply_by_key(botdir, key, "（发了个表情）")
+                    await asyncio.to_thread(
+                        _remember_many, botdir, key,
+                        ([user_entry] if user_entry else []) + [("assistant", "（发了个表情）", "")])
+                    await asyncio.to_thread(_arc_reply_by_key, botdir, key, "（发了个表情）")
                     user_saved = True
                     log("表情：正文只剩标记，只发图（%s）" % pick["id"], appid, cat="回复", lv="detail")
                     return ""
@@ -15956,17 +16386,20 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
                         text = fixed
         if pick:
             _sticker_pending.set(pick)      # 交给发送方：文字先发，图后发
-        _remember_many(botdir, key, ([user_entry] if user_entry else []) + [("assistant", text, "")])
+        await asyncio.to_thread(
+            _remember_many, botdir, key,
+            ([user_entry] if user_entry else []) + [("assistant", text, "")])
         user_saved = True
         # 存档：把这一轮发出去的话补到「刚收到那条」的 reply_text 上（一行 = 原文 ⇢ 回复）
-        _arc_reply_by_key(botdir, key, text)
+        await asyncio.to_thread(_arc_reply_by_key, botdir, key, text)
         return text
     except Exception as e:
         log("调模型失败：%r" % e, appid, cat="错误")
-        return "（模型调用失败：%s）" % str(e)[:60]
+        # 异常文本可能带 URL query / 响应体回显的 Key：对外只给固定文案
+        return "（模型调用失败，请稍后再试）"
     finally:
         if user_entry and not user_saved:
-            _remember_many(botdir, key, [user_entry])
+            await asyncio.to_thread(_remember_many, botdir, key, [user_entry])
 
 
 
@@ -15995,6 +16428,9 @@ def _stale(appid, gen):
     with _lock:
         first = key not in _stale_seen
         _stale_seen.add(key)
+        if len(_stale_seen) > 512:
+            _stale_seen.clear()
+            _stale_seen.add(key)
     if first:
         log("忽略：来自已停止实例的事件", appid, cat="系统")
     return True

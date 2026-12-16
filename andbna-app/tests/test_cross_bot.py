@@ -246,24 +246,35 @@ def test_b():
 # ── C · 会话键本身：与 gid 无关 ─────────────────────────────
 def test_c():
     print("[C] 会话键 = sha1(正文)[:16] + 30 秒桶（与 gid 无关）")
-    k = br._session_key("同一句")
+    k = br._session_key("同一句", now=1000.0)
     check("C1 键 = (sha1(正文) 前 16 位, 30 秒桶)",
-          k == (br._text_hash("同一句"), int(time.time() // br._SESSION_BUCKET_SEC)), k)
-    check("C2 正文不同 → 键不同", br._session_key("另一句")[0] != k[0])
+          k == (br._text_hash("同一句"), int(1000.0 // br._SESSION_BUCKET_SEC)), k)
+    check("C2 正文不同 → 键不同", br._session_key("另一句", now=1000.0)[0] != k[0])
     check("C3 30 秒一个桶：1000s→33，1029.9s→34",
           br._session_key("同一句", now=1000.0)[1] == 33
           and br._session_key("同一句", now=1029.9)[1] == 34)
-    check("C4 两个 bot 的 gid 不参与：同一正文两个 gid 只有一个键（函数根本没接 gid）",
-          br._session_key("同一句") == k)
     check("C5 @ 标记与空白先归一（mention 里带的是各 bot 自己的 openid）",
-          br._session_key("  <@!AAAA> 同一句 ") == k, br._session_key("  <@!AAAA> 同一句 "))
-    check("C6 跨桶兜底：_gate_claim 会在上一个桶里找回同一轮的记录",
-          "bucket - 1" in _src(), "见 bot_runner._gate_claim")
-
-
-def _src():
-    import inspect
-    return inspect.getsource(br._gate_claim)
+          br._session_key("  <@!AAAA> 同一句 ", now=1000.0) == k,
+          br._session_key("  <@!AAAA> 同一句 ", now=1000.0))
+    # C4/C6 走真实认领行为 + 注入固定时间戳（不再同参自比 / 不再 grep 源码）
+    real_time = br.time.time
+    try:
+        br._gate_rec.clear()
+        br.time.time = lambda: 1019.0        # 桶 33
+        rec_a, mine_a = br._gate_claim("botA", GID_A, "同一句")
+        rec_b, mine_b = br._gate_claim("botB", GID_B, "同一句")
+        check("C4 两个 bot 的 gid 不参与：不同 gid 认领到同一轮共享记录",
+              rec_a is rec_b and mine_a is True and mine_b is False, (mine_a, mine_b))
+        br._gate_rec.clear()
+        br.time.time = lambda: 1019.0        # 桶 33
+        rec1, mine1 = br._gate_claim("botC", "gC", "跨桶同一句")
+        br.time.time = lambda: 1020.5        # 桶 34（上一桶记录 TTL 内）
+        rec2, mine2 = br._gate_claim("botD", "gD", "跨桶同一句")
+        check("C6 跨桶兜底：_gate_claim 会在上一个桶里找回同一轮的记录",
+              mine1 is True and mine2 is False and rec2 is rec1, (mine1, mine2))
+    finally:
+        br.time.time = real_time
+        br._gate_rec.clear()
 
 
 # ── D · 认主：真 gid + 作者 openid ──────────────────────────

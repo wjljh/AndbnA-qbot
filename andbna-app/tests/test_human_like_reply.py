@@ -325,12 +325,13 @@ def main():
           hit_rand is True and not any("意愿抽签" in x for x in br._state["log_detail"]),
           hit_rand)
 
-    # 4f: 私聊直接走 _reply，不经过 _should_reply 二次抽签
+    # 4f: 走真实私聊入口 _handle_c2c，不经过 _should_reply 二次抽签
     reset()
     br._judge_willing_rand = lambda: 0.999
     br._call_llm_sync = lambda conf, msgs, mt=400, tp=0.9: "私聊收到了"
-    c2c_say = asyncio.run(br._reply(APPID, BOT, "pUSER_C2C_1", "", "晚上好"))
-    check("4f 私聊不受二次意愿抽签影响 → 100% 产出回复",
+    asyncio.run(br._handle_c2c(APPID, BOT, FakeMsg("c2c4f", "晚上好", oid="USER_C2C_1")))
+    c2c_say = API.c2c_sent[-1].get("content") if API.c2c_sent else ""
+    check("4f 私聊入口不受二次意愿抽签影响 → 100% 产出回复",
           c2c_say == "私聊收到了" and not any("意愿抽签" in x for x in br._state["log_detail"]),
           c2c_say)
 

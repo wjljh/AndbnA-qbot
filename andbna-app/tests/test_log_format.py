@@ -102,15 +102,12 @@ def setup(level="simple"):
         f.write("你是惜月。")
     br._base_dir = base
     br._register_self_id(APPID, MYID, None)
-    try:
-        br._seen_set.clear()
-        del br._seen_ids[:]
-        br._outbox.clear()
-        br._rate.clear()
-        br._intent.clear()
-        br._mute.clear()
-    except Exception:
-        pass
+    br._seen_set.clear()
+    del br._seen_ids[:]
+    br._outbox.clear()
+    br._rate.clear()
+    br._intent.clear()
+    br._mute.clear()
     API = FakeApi()
     clear()
     return base, botdir
@@ -488,6 +485,8 @@ def test_role_prefix():
 def test_dual_track_logs():
     print("[11] 双轨日志（同时写 / 轮转 / 失败隔离 / log_text 切档）")
     base, botdir = setup("simple")
+    # 双轨只在详细视角落盘 detail.log（简洁视角不写技术轨，省闪存）
+    write_level(base, "detail")
     write_bots(base, [
         {"appid": "b1", "name": "桑多涅", "enabled": True},
         {"appid": "b2", "name": "奥黛塔", "enabled": True},

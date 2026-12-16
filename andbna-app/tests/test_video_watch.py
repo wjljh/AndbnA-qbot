@@ -69,7 +69,7 @@ def route(sub, payload, final=""):
     NET["routes"].append((sub, payload, final))
 
 
-def fake_open(url, headers=None, timeout=8.0):
+def fake_open(url, headers=None, timeout=8.0, max_bytes=None):
     s = str(url)
     NET["calls"].append(s)
     for sub, payload, final in NET["routes"]:
@@ -225,25 +225,24 @@ class FakeResp(object):
     def geturl(self):
         return self.url
 
-    def read(self):
+    def read(self, limit=None):
         return b"{}"
 
 
 def referer_of(url):
-    """跑一遍**真的** _video_open（只把 urllib 出口换掉）→ 实际发出去的 Referer。"""
-    import urllib.request
+    """跑一遍**真的** _video_open（只把模块的 HTTP 出口换掉）→ 实际发出去的 Referer。"""
     cap = {}
-    real = urllib.request.urlopen
+    real = br._http_open
 
-    def fake_urlopen(req, timeout=None):
+    def fake_open(req, timeout=None):
         cap.update(dict(req.header_items()))
         return FakeResp(url)
 
-    urllib.request.urlopen = fake_urlopen
+    br._http_open = fake_open
     try:
         REAL_OPEN(url)
     finally:
-        urllib.request.urlopen = real
+        br._http_open = real
     return cap.get("Referer", "")
 
 

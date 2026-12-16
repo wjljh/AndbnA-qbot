@@ -105,6 +105,10 @@ class FakeApi(object):
         self.sent.append(kw)
         return {"id": "SENT_%d" % len(self.sent)}
 
+    async def post_c2c_message(self, **kw):
+        self.sent.append(kw)
+        return {"id": "C2C_%d" % len(self.sent)}
+
 
 class ForbiddenError(RuntimeError):
     """botpy 的 403（名字与真的一致：_gm_denied 只看类名）。
@@ -1084,6 +1088,20 @@ def _idx_msg(mid, idx):
     return m
 
 
+def wait_file_has(path, sub, timeout=2.0):
+    """msg_idx 已改后台落盘：轮询到文件出现目标内容（最多 timeout 秒）。"""
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        try:
+            with open(path, encoding="utf-8") as f:
+                if sub in f.read():
+                    return True
+        except OSError:
+            pass
+        time.sleep(0.01)
+    return False
+
+
 # ── N 命令的 @ 门禁 + 引用解析（5 只 bot 各回一句报错的回归）──────────
 
 def scene_raw(msg_idx="", ref_idx=""):
@@ -1257,18 +1275,28 @@ def case_gate_and_ref():
               and br._gm_recall_fail_text(info) == "撤回失败：平台拒绝（code 306004）",
               "ok=%s info=%s" % (ok, info))
 
-        # N6 私聊 #撤回：门禁不适用、私聊入口不经过群管理命令（行为与 2.0.0 一致）
+        # N6 私聊 #撤回：走真实私聊入口，群管理命令不被调用（行为验证，取代源码 grep）
+        reset()
         m = FakeMsg("n6", "#撤回", FakeAuthor(MASTER, "主人"), "")
         allowed, why = br._gm_called_me(BOT_A, d, m, "", "#撤回")
-        src = open(os.path.join(ROOT, "app", "src", "main", "python", "bot_runner.py"),
-                   encoding="utf-8").read()
-        tail = src[src.index("async def on_c2c_message_create"):]
-        cut = tail.find("\n        async def ", 20)
-        body = tail[:cut] if cut > 0 else tail
-        check("N9 私聊：#撤回 不被群门禁拦（私聊入口本来就不走 group_admin_cmd）",
-              allowed is True and "group_admin_cmd" not in body
-              and "_group_admin_tick" not in body and br._gm_cmd_of("#撤回") == ("撤回", ""),
-              "allowed=%s why=%s c2c_hit=%s" % (allowed, why, "group_admin_cmd" in body))
+        prev_reply, prev_gm = br._reply, br.group_admin_cmd
+        gm_called = []
+
+        async def deny_gm(*a, **kw):
+            gm_called.append(1)
+            return True
+
+        async def empty_reply(*a, **kw):
+            return ""
+
+        br._reply, br.group_admin_cmd = empty_reply, deny_gm
+        try:
+            asyncio.run(br._handle_c2c(BOT_A, d, m))
+        finally:
+            br._reply, br.group_admin_cmd = prev_reply, prev_gm
+        check("N9 私聊：#撤回 不被群门禁拦（私聊入口不调用 group_admin_cmd）",
+              allowed is True and not gm_called and br._gm_cmd_of("#撤回") == ("撤回", ""),
+              "allowed=%s why=%s gm_called=%s" % (allowed, why, gm_called))
     finally:
         br._reply = real_reply
 
@@ -1483,8 +1511,10 @@ def case_idx_hit_rate():
         write_admin(d, GID_A)
         asyncio.run(br._gm_say(API, BOT_A, GID_A, "", "本 bot 的通知"))
         idx = br._GM_MSG_IDX_SENT + GID_A
+        flushed = wait_file_has(os.path.join(d, "msg_idx.json"), "SENT_1")
         check("Q1 bot 自己发的消息也记 message_id（msg_idx.json 的 sent:<gid>）",
-              br._gm_last_sent(BOT_A, GID_A, d) == "SENT_1"
+              flushed
+              and br._gm_last_sent(BOT_A, GID_A, d) == "SENT_1"
               and br._msg_idx_find(d, idx) == "SENT_1"
               and os.path.exists(os.path.join(d, "msg_idx.json")),
               "last=%r find=%r" % (br._gm_last_sent(BOT_A, GID_A, d), br._msg_idx_find(d, idx)))
@@ -1507,19 +1537,18 @@ def case_idx_hit_rate():
         br._msg_idx_note(BOT_A, d, _idx_msg("c9", "REFIDX_C2C1"), "c9")
         check("Q3 私聊 / 群聊共用一个记录点（那条有 msg_idx 就进表）",
               br._msg_idx_find(d, "REFIDX_C2C1") == "c9", br._msg_idx_find(d, "REFIDX_C2C1"))
-        src = open(os.path.join(ROOT, "app", "src", "main", "python", "bot_runner.py"),
-                   encoding="utf-8").read()
-        tail = src[src.index("async def on_c2c_message_create"):]
-        cut = tail.find("\n        async def ", 20)
-        body = tail[:cut] if cut > 0 else tail
-        check("Q3b 私聊处理入口里真的调了 _msg_idx_note",
-              "_msg_idx_note(" in body, "in_c2c=%s" % ("_msg_idx_note(" in body))
+        reset()
+        write_owner(d)
+        asyncio.run(br._handle_c2c(BOT_A, d, _idx_msg("c9b", "REFIDX_C2C3")))
+        check("Q3b 私聊处理入口真的把 msg_idx 记进本地表",
+              br._msg_idx_find(d, "REFIDX_C2C3") == "c9b",
+              br._msg_idx_find(d, "REFIDX_C2C3"))
 
         # Q4 回填：真机 messages.db 的 msg 表就是这一套列（没有消息 id）→ 跳过 0 条 + 一条 detail
         br._arc_connect(d)
         n0 = br._msg_idx_backfill(d, BOT_A)
         check("Q4 存档里没有消息 id → 回填 0 条，并记一条 detail 说明原因",
-              n0 == 0 and (has("msg_idx 回填跳过") or has("msg_idx 回填")),
+              n0 == 0 and has("msg_idx 回填跳过"),
               "n=%d log=%s" % (n0, [x for x in logs() if "回填" in x][:1]))
 
         # Q5 存档里真有（msg_idx, message_id）两列 → 回填进表，引用重新能命中
@@ -3119,19 +3148,8 @@ def case_bot_punish():
               and any("自主踢出" in x and "成功" in x for x in slogs()),
               "sent=%d kicks=%s" % (len(API.sent), kicks8))
 
-        # BP9 Kotlin 侧契约：GroupAdmin.kt + GroupAdminScreen.kt
-        kt_admin = open(os.path.join(ROOT, "app", "src", "main", "java", "com", "wjljh",
-                                     "andbna", "local", "GroupAdmin.kt"), encoding="utf-8").read()
-        kt_ui = open(os.path.join(ROOT, "app", "src", "main", "java", "com", "wjljh",
-                                  "andbna", "ui", "GroupAdminScreen.kt"), encoding="utf-8").read()
-        check("BP10 Kotlin 契约：bot_kick_enabled + resetViolations + 界面文案与二次确认",
-              "bot_kick_enabled" in kt_admin and "fun resetViolations" in kt_admin
-              and "group_admin_shared" in kt_admin and "violations.json" in kt_admin
-              and "允许 bot 主动踢人" in kt_ui
-              and "注意：踢人具有不确定性，谨慎给予该权限" in kt_ui
-              and "重置次数" in kt_ui and "已重置本群违规次数" in kt_ui
-              and "PanelConfirmDialog" in kt_ui,
-              "kotlin contract")
+        # BP10 Kotlin 契约（GroupAdmin.kt / GroupAdminScreen.kt）已从 Python 套件移除：
+        # 源码子串检查证明不了行为，应归 Kotlin JVM 单测（不在本次 Python 边界内）。
     finally:
         br._call_llm_sync = real_llm
         br._reply_delay = real_delay
