@@ -52,17 +52,23 @@ android {
 
     buildTypes {
         debug {
-            signingConfig = signingConfigs.getByName("andbna")
+            // Debug 包改用 Android 默认调试签名，避免可调试构建复用正式版签名证书
             isMinifyEnabled = false
         }
         release {
             signingConfig = signingConfigs.getByName("andbna")
+            // R8 需在真机实测 Chaquopy 反射、Shizuku UserService (Class.forName) 与 miuix 反射后再开启
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
         }
+    }
+
+    androidResources {
+        // 排除未被引用的 assets/personas/originals/（6 个参考原稿约 106KB），不打进 APK
+        ignoreAssetsPattern = "!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~:!<dir>originals"
     }
 
     buildFeatures {
@@ -101,9 +107,14 @@ androidComponents {
 
 chaquopy {
     defaultConfig {
-        // 设备端是 3.13，Chaquopy 强制 buildPython 必须同版本
+        // 设备端是 3.13，Chaquopy 强制 buildPython 必须同版本；支持通过属性/环境变量覆盖以适配不同机器与 CI
         version = "3.13"
-        buildPython("/home/wjljh/toolchain/python313/python/bin/python3")
+        val pyBin = providers.gradleProperty("andbnaBuildPython")
+            .orElse(providers.environmentVariable("ANDBN_BUILD_PYTHON"))
+            .orNull
+            ?: "/home/wjljh/toolchain/python313/python/bin/python3".takeIf { file(it).canExecute() }
+            ?: "python3.13"
+        buildPython(pyBin)
         pip {
             install("qq-botpy==1.2.1")
         }

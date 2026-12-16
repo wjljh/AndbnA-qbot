@@ -17,6 +17,7 @@ import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 更新包下载：前台服务 + 独立通知通道「更新下载」，进度写 `正在下载 42%（3.1/7.4 MB）`。
@@ -50,8 +51,15 @@ class UpdateDownloadService : Service() {
             startForeground(ID_PROGRESS, first)
         }
         if (url.isBlank()) {
-            stopForegroundCompat()
-            stopSelf(startId)
+            if (!downloading.get()) {
+                stopForegroundCompat()
+                stopSelf(startId)
+            }
+            return START_NOT_STICKY
+        }
+        // 单实例下载互斥：连点「更新」时不启第二条线程，避免踩踏 .part 文件或提前 stopSelf 掐断正在进行的下载
+        if (!downloading.compareAndSet(false, true)) {
+            Log.i(TAG, "更新：已有下载进行中，忽略重复请求（" + name + "）")
             return START_NOT_STICKY
         }
         Thread({ runDownload(url, name, hint, startId) }, "update-download").start()
@@ -60,78 +68,96 @@ class UpdateDownloadService : Service() {
 
     override fun onTimeout(startId: Int, fgsType: Int) {
         Log.w(TAG, "更新：下载前台服务超时（fgsType=$fgsType），正在停止")
+        downloading.set(false)
         stopForegroundCompat()
         stopSelf(startId)
     }
 
     private fun runDownload(url: String, name: String, hint: Long, startId: Int) {
-        val dir = dir(this)
-        // 旧包先清掉：cacheDir/update 只放「这一次的更新包」，多个残留只会占地方
-        runCatching { dir.listFiles()?.filter { it.name.endsWith(".part") }?.forEach { it.delete() } }
         var done: File? = null
+        var doneSha256 = ""
         var failure: String? = null
-        // ① 下载前校验：缓存里的 assetUrl 可能已失效（真机 404 事故），失效就按 API 重取一次
-        val prep = Updater.prepareDownload(this, url, name, hint)
-        val rel = prep.release
-        if (rel == null) {
-            failure = prep.reason
-        } else {
-            val safeFileName = sanitizeApkName(rel.apkName.ifBlank { name })
-            val target = File(dir, safeFileName)
-            val tmp = File(dir, target.name + ".part")
-            var conn: HttpURLConnection? = null
-            try {
-                conn = (URL(rel.apkUrl).openConnection() as HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    connectTimeout = 15_000
-                    readTimeout = 15_000
-                    setRequestProperty("User-Agent", "AndbnA-Updater/1.0 (Android)")
-                    instanceFollowRedirects = true
-                }
-                val code = conn.responseCode
-                if (code != 200) throw java.io.IOException("HTTP " + code)
-                val total = if (conn.contentLengthLong > 0) conn.contentLengthLong else rel.size.takeIf { it > 0 } ?: hint
-                if (tmp.exists()) tmp.delete()
-                var got = 0L
-                var lastPct = -1
-                conn.inputStream.use { input ->
-                    FileOutputStream(tmp).use { out ->
-                        val buf = ByteArray(16 * 1024)
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n <= 0) break
-                            out.write(buf, 0, n)
-                            got += n
-                            if (total > 0) {
-                                val pct = ((got * 100L) / total).toInt().coerceIn(0, 100)
-                                if (pct != lastPct) {
-                                    lastPct = pct
-                                    notifyProgress(target.name, got, total, pct)
+        try {
+            val dir = dir(this)
+            // 旧包先清掉：cacheDir/update 只放「这一次的更新包」，多个残留只会占地方
+            runCatching { dir.listFiles()?.filter { it.name.endsWith(".part") }?.forEach { it.delete() } }
+            // ① 下载前校验：缓存里的 assetUrl 可能已失效（真机 404 事故），探活并核对 HTTPS
+            val prep = Updater.prepareDownload(this, url, name, hint)
+            val rel = prep.release
+            if (rel == null) {
+                failure = prep.reason
+            } else if (!Updater.isHttpsUrl(rel.apkUrl)) {
+                failure = "下载地址必须使用 HTTPS"
+            } else {
+                val safeFileName = sanitizeApkName(rel.apkName.ifBlank { name })
+                val target = File(dir, safeFileName)
+                val tmp = File(dir, target.name + ".part")
+                var conn: HttpURLConnection? = null
+                try {
+                    conn = (URL(rel.apkUrl).openConnection() as HttpURLConnection).apply {
+                        requestMethod = "GET"
+                        connectTimeout = 15_000
+                        readTimeout = 15_000
+                        setRequestProperty("User-Agent", "AndbnA-Updater/1.0 (Android)")
+                        instanceFollowRedirects = true
+                    }
+                    val code = conn.responseCode
+                    if (!conn.url.protocol.equals("https", ignoreCase = true)) {
+                        throw java.io.IOException("下载链接被降级为非 HTTPS")
+                    }
+                    if (code != 200) throw java.io.IOException("HTTP " + code)
+                    val total = if (conn.contentLengthLong > 0) conn.contentLengthLong else rel.size.takeIf { it > 0 } ?: hint
+                    if (tmp.exists()) tmp.delete()
+                    var got = 0L
+                    var lastPct = -1
+                    conn.inputStream.use { input ->
+                        FileOutputStream(tmp).use { out ->
+                            val buf = ByteArray(16 * 1024)
+                            while (true) {
+                                val n = input.read(buf)
+                                if (n <= 0) break
+                                out.write(buf, 0, n)
+                                got += n
+                                if (total > 0) {
+                                    val pct = ((got * 100L) / total).toInt().coerceIn(0, 100)
+                                    if (pct != lastPct) {
+                                        lastPct = pct
+                                        notifyProgress(target.name, got, total, pct)
+                                    }
                                 }
                             }
+                            out.flush()
                         }
-                        out.flush()
                     }
+                    if (!AtomicFile.replace(tmp, target)) throw java.io.IOException("写入失败：改不了文件名")
+                    if (total > 0 && target.length() != total) {
+                        runCatching { target.delete() }
+                        throw java.io.IOException("大小不符：" + target.length() + " ≠ " + total)
+                    }
+                    val actualSha256 = UpdateInstaller.sha256Hex(target)
+                    if (rel.sha256.isNotBlank() && !actualSha256.equals(rel.sha256, ignoreCase = true)) {
+                        runCatching { target.delete() }
+                        throw java.io.IOException("APK SHA-256 校验失败，可能下载损坏或被篡改")
+                    }
+                    Log.i(TAG, "更新：下载完成（" + target.absolutePath + "，" + target.length() + " 字节）")
+                    done = target
+                    doneSha256 = actualSha256
+                } catch (e: Throwable) {
+                    runCatching { tmp.delete() }
+                    failure = SecureStore.redactSensitive(e.message ?: e.javaClass.simpleName)
+                    Log.w(TAG, "更新：下载失败（" + failure + "）")
+                } finally {
+                    runCatching { conn?.disconnect() }
                 }
-                if (!AtomicFile.replace(tmp, target)) throw java.io.IOException("写入失败：改不了文件名")
-                if (total > 0 && target.length() != total) {
-                    throw java.io.IOException("大小不符：" + target.length() + " ≠ " + total)
-                }
-                Log.i(TAG, "更新：下载完成（" + target.absolutePath + "，" + target.length() + " 字节）")
-                done = target
-            } catch (e: Throwable) {
-                runCatching { tmp.delete() }
-                failure = e.message ?: e.javaClass.simpleName
-                Log.w(TAG, "更新：下载失败（" + failure + "）")
-            } finally {
-                runCatching { conn?.disconnect() }
             }
+        } finally {
+            downloading.set(false)
+            // ② 先退出前台（REMOVE 会带走前台那条通知），再把结果写回同一条「更新下载」通知
+            stopForegroundCompat()
+            val apk = done
+            if (apk != null) notifyCompleted(apk, doneSha256) else notifyFailed(name, failure ?: "未知错误")
+            stopSelf(startId)
         }
-        // ② 先退出前台（REMOVE 会带走前台那条通知），再把结果写回同一条「更新下载」通知
-        stopForegroundCompat()
-        val apk = done
-        if (apk != null) notifyCompleted(apk) else notifyFailed(name, failure ?: "未知错误")
-        stopSelf(startId)
     }
 
     private fun stopForegroundCompat() {
@@ -149,8 +175,8 @@ class UpdateDownloadService : Service() {
         }
     }
 
-    private fun notifyCompleted(apk: File) {
-        val sha256 = runCatching { UpdateInstaller.sha256Hex(apk) }.getOrDefault("")
+    private fun notifyCompleted(apk: File, precomputedSha256: String = "") {
+        val sha256 = precomputedSha256.ifBlank { runCatching { UpdateInstaller.sha256Hex(apk) }.getOrDefault("") }
         val token = UpdateInstaller.registerPendingInstall(this, apk.name, sha256)
         val open = PendingIntent.getActivity(
             this, ID_DONE,
@@ -206,6 +232,9 @@ class UpdateDownloadService : Service() {
         private const val ID_PROGRESS = 4801
         private const val ID_DONE = 4802
 
+        /** 进程内下载互斥锁：防止重复点击并发踩踏同一 .part 文件 */
+        private val downloading = AtomicBoolean(false)
+
         /** 下载落地目录：cacheDir/update（FileProvider 只暴露这一层） */
         fun dir(ctx: Context): File = File(ctx.cacheDir, "update").apply { mkdirs() }
 
@@ -220,6 +249,10 @@ class UpdateDownloadService : Service() {
          * 再起前台服务接手（服务内会原地换成进度，失败也改这一条）。
          */
         fun start(ctx: Context, url: String, name: String, size: Long) {
+            if (downloading.get()) {
+                Log.i(TAG, "更新：下载正在进行中，跳过重复启动")
+                return
+            }
             ensureChannel(ctx)
             runCatching { manager(ctx).notify(ID_PROGRESS, preparing(ctx, name)) }
                 .onFailure { Log.w(TAG, "更新：准备通知失败（" + it.message + "）") }

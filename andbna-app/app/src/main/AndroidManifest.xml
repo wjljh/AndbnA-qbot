@@ -27,11 +27,12 @@
     <application
         android:name=".AndbnAApp"
         android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:label="AndbnA"
         android:supportsRtl="true"
-        android:usesCleartextTraffic="true"
+        android:usesCleartextTraffic="false"
         android:theme="@style/Theme.AndbnA">
         <!-- importantForAutofill=noExcludeDescendants：整窗关掉自动填充/密码保存，
              密钥只进 SecureStore（Keystore 加密），不进系统的密码保险箱 -->

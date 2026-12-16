@@ -95,7 +95,7 @@ object ResourceStats {
         var proxyMb = if (gotDirectStat) runCatching { scanOwn() }.getOrNull() else null
 
         if (!gotDirectStat || proxyMb == null) {
-            val priv = runCatching { privileged(!gotDirectStat) }.getOrNull()
+            val priv = runCatching { privileged(ctx, !gotDirectStat) }.getOrNull()
             if (!gotDirectStat && priv != null) {
                 cpuPct = priv.cpuPct
                 if (cpuPct != null) cpuVia = if (priv.viaSu) "su" else "Shizuku"
@@ -245,16 +245,34 @@ object ResourceStats {
 
     /**
      * 一次特权 shell（root 的 su / ADB 的 Shizuku）同时取回代理 RSS 与单次 /proc/stat：
-     * 用缓存的 [RootHost.hasRoot]（不再每次额外 su 跑 id），且脚本内不 sleep 1，
-     * CPU% 由本次与上次采样计数差值计算。
+     * 按当前运行模式 [ModeStore.get] 选择通道——ADB 模式绝不调用 [RootHost.hasRoot]（避免误弹 su），
+     * 脚本内不 sleep 1，CPU% 由本次与上次采样计数差值计算。
      */
-    private fun privileged(needCpu: Boolean): Priv? {
+    private fun privileged(ctx: Context, needCpu: Boolean): Priv? {
         val script = privScript(needCpu)
-        val useSu = RootHost.hasRoot()
-        val out: String? = when {
-            useSu -> RootHost.sh(script, timeoutMs = 8000).let { if (it.ok) it.out else null }
-            ShizukuShell.bound -> ShizukuShell.exec(script)
-            else -> null
+        val mode = ModeStore.get(ctx)
+        val useSu: Boolean
+        val out: String? = when (mode) {
+            RunMode.ROOT -> {
+                useSu = RootHost.hasRoot()
+                if (useSu) RootHost.sh(script, timeoutMs = 8000).let { if (it.ok) it.out else null } else null
+            }
+            RunMode.ADB -> {
+                useSu = false
+                if (ShizukuShell.bound) ShizukuShell.exec(script) else null
+            }
+            RunMode.NORMAL -> {
+                useSu = false
+                null
+            }
+            null -> {
+                useSu = RootHost.known() == true
+                when {
+                    useSu -> RootHost.sh(script, timeoutMs = 8000).let { if (it.ok) it.out else null }
+                    ShizukuShell.bound -> ShizukuShell.exec(script)
+                    else -> null
+                }
+            }
         }
         if (out == null) {
             Log.w(TAG, PREFIX + "特权通道不可用（没有 root / Shizuku），代理占用显示「—」")

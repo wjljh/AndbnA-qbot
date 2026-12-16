@@ -63,6 +63,7 @@ fun BotAddScreen(metrics: Metrics, onBack: () -> Unit, onCreated: (String) -> Un
     var globalModel by remember { mutableStateOf("") }
 
     var personas by remember { mutableStateOf<List<String>>(emptyList()) }
+    var loaded by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         val plist = withContext(Dispatchers.IO) { PersonaAssets.listAll(ctx) }
@@ -76,6 +77,7 @@ fun BotAddScreen(metrics: Metrics, onBack: () -> Unit, onCreated: (String) -> Un
         llmA = a
         llmM = m
         globalModel = m
+        loaded = true
     }
     val customNames = personas.filter { PersonaAssets.isCustom(it) }
         .map { it.removePrefix(PersonaAssets.CUSTOM_PREFIX) }
@@ -90,6 +92,8 @@ fun BotAddScreen(metrics: Metrics, onBack: () -> Unit, onCreated: (String) -> Un
 
     /** 创建 = 按 AppID upsert（同 AppID 等于改它）；密钥留空则沿用旧的。 */
     fun create() {
+        // 异步读取全局模型三件套未完成前禁止保存，防止关闭「沿用全局」时把已有 Key/接口覆写成空串
+        if (!loaded) return
         val id = appid.trim()
         if (id.isBlank()) {
             AppToast.show("未填 AppID：请前往填写")
@@ -99,17 +103,29 @@ fun BotAddScreen(metrics: Metrics, onBack: () -> Unit, onCreated: (String) -> Un
         scope.launch {
             withContext(Dispatchers.IO) {
                 val old = BotStore.load(ctx).firstOrNull { it.appid == id }
-                BotStore.upsert(
-                    ctx,
-                    LocalBot(
-                        appid = id,
-                        secret = secret.trim().ifBlank { old?.secret.orEmpty() },
+                val newSecret = secret.trim()
+                val nextBot = if (old != null) {
+                    // 覆盖已有 bot 时用 old.copy 保留延迟/判定覆盖与损坏密文兜底，避免静默抹掉高级配置
+                    old.copy(
+                        secret = newSecret.ifBlank { old.secret },
+                        secretBroken = if (newSecret.isNotBlank()) false else old.secretBroken,
+                        secretRaw = if (newSecret.isNotBlank()) "" else old.secretRaw,
                         persona = persona,
                         enabled = enabled,
-                        name = name.trim().ifBlank { old?.name.orEmpty() },
+                        name = name.trim().ifBlank { old.name },
                         useGlobalLlm = inherit,
                     )
-                )
+                } else {
+                    LocalBot(
+                        appid = id,
+                        secret = newSecret,
+                        persona = persona,
+                        enabled = enabled,
+                        name = name.trim(),
+                        useGlobalLlm = inherit,
+                    )
+                }
+                BotStore.upsert(ctx, nextBot)
                 // 新建即落人格：正文 + 来源标记（persona_meta.json）一起写 ——
                 // 只写 localbots.json 的话，Python 侧只能按人格名字猜来源，
                 // 导入的同名人格（也叫「鲸鱼娘」）会被当成内置档
@@ -118,9 +134,9 @@ fun BotAddScreen(metrics: Metrics, onBack: () -> Unit, onCreated: (String) -> Un
                 }
                 if (!inherit) {
                     // 没有 per-bot 模型存储：沿用全局三件套（与 Bot 页「模型配置」同一份接口）
-                    ctx.llmKey = llmK
-                    ctx.llmApi = llmA
-                    ctx.llmModel = llmM
+                    ctx.llmKey = llmK.trim()
+                    ctx.llmApi = llmA.trim()
+                    ctx.llmModel = llmM.trim()
                     BotStore.writeLlmJson(ctx)
                 }
             }
@@ -206,8 +222,9 @@ fun BotAddScreen(metrics: Metrics, onBack: () -> Unit, onCreated: (String) -> Un
         // ⑤ 动作：与编辑页同规格，两个胶囊直接平铺
         PanelPillRow {
             PanelPrimaryButton(
-                text = "创建",
+                text = if (loaded) "创建" else "加载中…",
                 onClick = { create() },
+                enabled = loaded,
                 modifier = Modifier.weight(1f),
             )
             PanelSecondaryButton(

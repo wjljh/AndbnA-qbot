@@ -27,12 +27,12 @@
 - 回复延迟：全局默认 3~7 秒随机，可 per-bot 覆盖，更像真人在打字；指令类（`#搜`、`#读`、回时间）不吃延迟。
 
 **群聊闸门**
-- 群级配置（群名、人数、每日额度、群里是否接话、人格覆盖）优先于 bot 覆盖，再优先于全局；
+- 群级配置（群名、人数、每日额度、群里是否接话、联网、整群静音）优先于 bot 覆盖，再优先于全局；
 - 每日额度三态：跟随全局 / 不限 / 指定条数；
 - 回声去重、作者三信号（真人 / 自己 / 其他 bot）、限流与熔断。
 
 **记忆与存档**
-- 记忆存本机 JSON，按 bot 分组、默认收起，点「查看 N 个」展开全部；删除走多选 + 二次确认，10 秒内可撤销；
+- 记忆存本机 JSON，按 bot 分组、默认收起，点「查看 N 个」展开全部；删除走多选 + 二次确认，8 秒内可撤销；
 - 群会话可进入「群友」页：按名字搜索群友，给某个人设置专属称呼（留空即恢复默认）；
 - 称呼优先级：你设置的 → bot 编辑页里主人 / 其他人的称呼 → 群名片；改完立刻生效，openid 与群名片不变；
 - 消息存档 + FTS5 全文检索（trigram，≥3 字最快；2 字回退 LIKE），可导出。
@@ -56,7 +56,7 @@
 - 默认开启自动检查；默认从静态 JSON（jsDelivr CDN）读版本信息，不消耗 GitHub API 配额，开代理也不会 403；静态源失败回退 GitHub API；
 - 打开 App 先读缓存立即显示，联网间隔最少 30 分钟；每天 12:00 后服务补查一次；
 - 下载失败会按 HTTP 码说明原因（403 限流 / 404 文件不存在 / 5xx / 连接中断），点「更新」立即出现下载通知；
-- 自更新需要 root 或 Shizuku，安装前会做包名 / 版本更高 / ABI / 签名四项校验。
+- 支持普通模式（经系统安装器确认）及 root / Shizuku 静默装包，安装前会做包名 / 版本更高 / ABI / 签名 / SHA-256 校验。
 
 **表情 / 图片库**
 - 每只 bot 一个本地库：导入图片（png / jpg / gif / webp / bmp，单张 ≤5 MB，整库 ≤200 MB），写一句描述和标签，描述是模型挑图的唯一依据；
@@ -188,13 +188,13 @@ cd andbna-app && for f in tests/test_*.py; do python3 "$f"; done
 - `andbna-app/tests/` 运行时单测（判定 / 闸门 / 存档 / 成本 / 群配置 / 日志格式 / 跨 bot 协同 …）
 - `docs/latest.json` 更新元数据（由 `.github/workflows/update-latest-json.yml` 在发布 Release 时自动更新）
 - `docs/assets/` README 用的图
-- `docs/` 人格来源与许可
+- `andbna-app/docs/` 人格来源与许可
 
 ## 第三方与许可
 
 本项目以 MIT 发布。内置人格文本来自以下 MIT 项目，保留其署名：
 
 - [DGP-Studio/Genshin.Skill](https://github.com/DGP-Studio/Genshin.Skill) — 奥黛塔 / 哥伦比娅 / 桑多涅 / 沃雅妮莎
-- [linsport/dsh-whale-persona](https://github.com/linsport/dsh-whale-persona) — 鲸鱼娘（本仓库为裁剪版，见 `docs/鲸鱼娘-来源与许可.md`）
+- [linsport/dsh-whale-persona](https://github.com/linsport/dsh-whale-persona) — 鲸鱼娘（本仓库为裁剪版，见 `andbna-app/docs/鲸鱼娘-来源与许可.md`）
 
 UI 结构与数值参考了 SukiSU-Ultra 与 KernelSU-Style-UI-Kit，但**未复制其代码**；引导页动效参考 JetBrains/compose-multiplatform 的示例。

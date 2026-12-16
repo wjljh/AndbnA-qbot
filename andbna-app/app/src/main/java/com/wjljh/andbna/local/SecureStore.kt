@@ -33,7 +33,26 @@ object SecureStore {
     private const val TAG_BITS = 128
 
     /** 这些 SharedPreferences 键是密钥类字段，读写都走本对象 */
-    val SECRET_PREF_KEYS = setOf("llm_key", "local_secret", "token")
+    val SECRET_PREF_KEYS = setOf("llm_key", "local_secret", "token", "search_auth")
+
+    private val REDACT_SK = Regex("sk-[A-Za-z0-9_-]{12,}")
+    private val REDACT_BEARER = Regex("(?i)(bearer\\s+)[A-Za-z0-9._~+/=-]{8,}")
+    private val REDACT_COOKIE = Regex("(?i)((?:SESSDATA|bili_jct|DedeUserID)\\s*=\\s*)[^;\\s,\"']+")
+    private val REDACT_QUERY = Regex("(?i)([?&](?:key|api_?key|token|secret|access_token|auth|password|sig|signature)=)[^&\\s\"'）)]+")
+    private val REDACT_HEADER_AUTH = Regex("(?i)(header:[^=\\s]+=)[^\\s,\"']+")
+    private val REDACT_ENC = Regex("enc:v1:[A-Za-z0-9+/=]{12,}")
+
+    /** 日志/错误外显前脱敏：剥离常见密钥、Bearer、B 站 Cookie 与 URL 查询凭据。 */
+    fun redactSensitive(text: String): String {
+        if (text.isEmpty()) return text
+        return text
+            .replace(REDACT_SK, "sk-***")
+            .replace(REDACT_BEARER, "$1***")
+            .replace(REDACT_COOKIE, "$1***")
+            .replace(REDACT_QUERY, "$1***")
+            .replace(REDACT_HEADER_AUTH, "$1***")
+            .replace(REDACT_ENC, "enc:v1:***")
+    }
 
     fun isEncrypted(v: String?): Boolean = v != null && v.startsWith(PREFIX)
 

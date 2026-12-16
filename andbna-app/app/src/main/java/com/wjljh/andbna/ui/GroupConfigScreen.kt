@@ -221,6 +221,8 @@ private fun GroupEditScreen(
         custom = conf.dailyLimit?.let { limitPresetIndex(it) == LIMIT_CUSTOM } ?: false
     }
     fun save() {
+        // 异步读盘未完成前禁止保存，避免默认值覆写已有群配置或抹掉 owner_member_openid
+        val base = baseline ?: return
         val conf = GroupConfig.Conf(
             autoReply = autoReply,
             dailyLimit = limit?.coerceAtLeast(0),
@@ -228,7 +230,7 @@ private fun GroupEditScreen(
             enabled = enabled,
             // 这一页没有「本群主人」入口（默认自动识别：群里发言的 openid 与私聊主人一致即为主人），
             // 但老数据里可能已经写了 owner_member_openid —— 原样带过去，别因为保存一次就抹掉
-            ownerMemberOpenid = baseline?.ownerMemberOpenid,
+            ownerMemberOpenid = base.ownerMemberOpenid,
         )
         scope.launch {
             val err = withContext(Dispatchers.IO) { GroupConfig.save(ctx, appid, gid, conf) }
@@ -344,7 +346,12 @@ private fun GroupEditScreen(
         }
 
         PanelPillRow {
-            PanelPrimaryButton(text = "保存", onClick = { save() }, modifier = Modifier.weight(1f))
+            PanelPrimaryButton(
+                text = if (baseline == null) "加载中…" else "保存",
+                onClick = { save() },
+                enabled = baseline != null,
+                modifier = Modifier.weight(1f),
+            )
             PanelSecondaryButton(text = "返回", onClick = onBack, modifier = Modifier.weight(1f))
         }
     }

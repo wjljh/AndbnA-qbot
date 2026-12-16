@@ -128,10 +128,10 @@ private const val STOP_TIMEOUT_MS = 10_000L
 /** 「正在停止」至少显示这么久：停止本身是瞬时的，没有下限就一闪而过（肉眼和截图都抓不到）。 */
 private const val OP_MIN_VISIBLE_MS = 2_000L
 
-/** 启动失败的一句话原因：先认 python state_text 里的「启动失败：…」，退到 BotHost.lastError。 */
-private fun startFailText(): String {
+/** 启动失败的一句话原因：优先解析已知状态串中的「启动失败：…」，退到 BotHost.lastError（不在主线程同步进 Python）。 */
+private fun startFailText(currentState: String): String {
     val fromState = Regex("启动失败\\s*[：:](.+)")
-        .find(BotHost.stateText())?.groupValues?.get(1)?.trim().orEmpty()
+        .find(currentState)?.groupValues?.get(1)?.trim().orEmpty()
     return fromState.ifBlank { BotHost.lastError.trim() }.ifBlank { "python 未启动，请到日志页查看" }.take(40)
 }
 
@@ -179,13 +179,12 @@ private fun LocalStatusContent(
     // 用户真正选的模式：首帧走非阻塞 initialFast，避免在主线程触发 root 探测
     val curMode = mode ?: ModeStore.get(ctx) ?: ModeStore.initialFast(ctx)
 
-    // 开屏先用上次缓存的状态，避免等 Python 起来才显示「运行中」
+    // 开屏先用上次缓存的状态，不在组合期主线程同步进 Python 抢 GIL
     var status by remember {
         mutableStateOf(
-            BotHost.stateText().takeIf { it.isNotBlank() }
-                ?: Prefs.get(ctx, "last_state").ifBlank {
-                    if (BotService.alive) "连接中" else ""
-                }
+            Prefs.get(ctx, "last_state").ifBlank {
+                if (BotService.alive) "连接中" else ""
+            }
         )
     }
     var botCount by remember { mutableIntStateOf(0) }
@@ -226,7 +225,7 @@ private fun LocalStatusContent(
                 op = ""
             } else if ((status.contains("失败") && held > 1200L) || held > START_TIMEOUT_MS) {
                 op = ""
-                AppToast.show("启动失败：" + startFailText())
+                AppToast.show("启动失败：" + startFailText(status))
             }
         } else if (op == "stopping") {
             if (held > STOP_TIMEOUT_MS || (held >= OP_MIN_VISIBLE_MS && !alive)) {
@@ -251,13 +250,17 @@ private fun LocalStatusContent(
     }
 
     LaunchedEffect(Unit) {
-        // 「默认开启」：有启用中的 bot 且服务没在跑，就直接拉起来
-        val list = withContext(Dispatchers.IO) { BotStore.load(ctx) }
-        botCount = list.count { it.enabled }
-        val hasEnabled = list.any { it.enabled && it.appid.isNotBlank() && it.secret.isNotBlank() }
-        // 用户点过「停止」就别自动拉起：这个默认开启只服务「没停过」的情形
-        if (hasEnabled && !BotHost.isRunning() && !PullBack.isUserStopped(ctx)) {
-            BotHost.init(ctx)
+        // 「默认开启」：有启用中的 bot 且服务没在跑，就直接拉起来（Python 探测与初始化放 IO 线程）
+        val (count, shouldStart) = withContext(Dispatchers.IO) {
+            val list = BotStore.load(ctx)
+            val enabledCnt = list.count { it.enabled }
+            val hasEnabled = list.any { it.enabled && it.appid.isNotBlank() && it.secret.isNotBlank() }
+            val auto = hasEnabled && !BotHost.isRunning() && !PullBack.isUserStopped(ctx)
+            if (auto) BotHost.init(ctx)
+            enabledCnt to auto
+        }
+        botCount = count
+        if (shouldStart) {
             BotService.start(ctx)
             // 自动拉起（不是用户点的）同样进「启动中」：按钮文案不认来源，只认状态
             op = "starting"
@@ -430,7 +433,8 @@ private fun LocalStatusContent(
                                         op = "stopping"
                                         opSince = System.currentTimeMillis()
                                         BotService.stopByUser(ctx)
-                                        BotHost.stopAll()
+                                        // 停服走串行后台执行器，避免在主线程抢 Python GIL 触发掉帧/ANR
+                                        BotHost.stopAllAsync()
                                     }
                                 },
                                 modifier = Modifier.weight(1f),
@@ -449,15 +453,18 @@ private fun LocalStatusContent(
                                         }
                                         op = "starting"
                                         opSince = System.currentTimeMillis()
-                                        BotHost.init(ctx)
                                         // 用户想跑：清掉「停止全部」的停顿标记（看门狗重新上岗），再拉服务
                                         BotService.startByUser(ctx)
-                                        // 起 Python 要几秒：连读几次真实状态，别等 3 秒那轮轮询
+                                        // 起 Python 要几秒：初始化与轮询均在 IO 线程执行，避免阻塞主线程
                                         scope.launch {
+                                            withContext(Dispatchers.IO) { BotHost.init(ctx) }
                                             listOf(400L, 1200L, 2500L).forEach { wait ->
                                                 delay(wait)
-                                                status = BotHost.stateText()
-                                                pyRunning = BotHost.isRunning()
+                                                val (st, pyRun) = withContext(Dispatchers.IO) {
+                                                    BotHost.stateText() to BotHost.isRunning()
+                                                }
+                                                status = st
+                                                pyRunning = pyRun
                                                 svcAlive = BotService.alive
                                                 reconcileStartStop(stateUp(status), pyRunning || svcAlive)
                                             }

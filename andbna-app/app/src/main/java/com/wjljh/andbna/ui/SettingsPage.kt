@@ -77,6 +77,8 @@ import com.wjljh.andbna.ui.component.StickerCoolDialog
 import com.wjljh.andbna.ui.component.miuix.EditText
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
@@ -167,11 +169,12 @@ fun SettingsPage(
         }
     }
 
-    // 进设置页重算一次存档占用（要过 Python / 读目录，放 IO，不在组合期做）
+    // 进设置页（含从子页返回）重算存档、B 站登录态与模型摘要（全放 IO，不在组合期做 TEE 解密）
     LaunchedEffect(visible) {
         if (visible) {
             vm.refreshArchive()
             vm.refreshBili()
+            vm.refreshModelSummary()
         }
     }
 
@@ -272,9 +275,41 @@ private class SettingsVm(val ctx: Context, val scope: CoroutineScope) {
 
     val judgeOptions = listOf("模型判断", "随机")
     val numberKeys = KeyboardOptions(keyboardType = KeyboardType.Number)
-    val curModel: String get() = SettingsPrefs.ui(ctx, "llm_model").ifBlank { "deepseek-chat" }
-    val curVision: String get() = SettingsPrefs.ui(ctx, "llm_vision_model")
-    val keyConfigured: Boolean get() = SettingsPrefs.ui(ctx, "llm_key").isNotBlank()
+    val decimalKeys = KeyboardOptions(keyboardType = KeyboardType.Decimal)
+    var curModel by mutableStateOf(SettingsPrefs.ui(ctx, "llm_model").ifBlank { "deepseek-chat" })
+    var curVision by mutableStateOf(SettingsPrefs.ui(ctx, "llm_vision_model"))
+    // 不在组合期直接触发 Keystore/TEE 解密，改由 refreshModelSummary 在 IO 线程刷新
+    var keyConfigured by mutableStateOf(false)
+    private var chatProbJob: Job? = null
+    private var dailyLimitJob: Job? = null
+
+    fun refreshModelSummary() {
+        scope.launch {
+            val snap = withContext(Dispatchers.IO) {
+                Triple(
+                    SettingsPrefs.ui(ctx, "llm_model").ifBlank { "deepseek-chat" },
+                    SettingsPrefs.ui(ctx, "llm_vision_model"),
+                    SettingsPrefs.ui(ctx, "llm_key").isNotBlank(),
+                )
+            }
+            curModel = snap.first
+            curVision = snap.second
+            keyConfigured = snap.third
+        }
+    }
+
+    /** 改闲聊概率：防抖落盘并推送到 Python 内存（_judge.prob），避免修改对运行中 bot 不生效。 */
+    fun updateChatProb(v: String) {
+        chatProb = v
+        chatProbJob?.cancel()
+        chatProbJob = scope.launch {
+            delay(350L)
+            withContext(Dispatchers.IO) {
+                SettingsPrefs.put(ctx, "chat_prob", v)
+                BotHost.pushRuntimeConfig(ctx)
+            }
+        }
+    }
 
     /** 入口行的小字：当前主模型 + 识图模型（留空就写「同主模型」） */
     val llmSummary: String
@@ -327,16 +362,12 @@ private class SettingsVm(val ctx: Context, val scope: CoroutineScope) {
     fun pickJudgeLevel(index: Int) {
         val wire = JudgeLabels.values.getOrElse(index) { JudgeLabels.NORMAL }
         judgeLevel = wire
-        ctx.llmJudgeLevel = wire
-        BotStore.writeLlmJson(ctx)
-        AppToast.show("主动程度改成「" + JudgeLabels.labelOf(wire) + "」了")
+        persistBotChat({ ctx.llmJudgeLevel = wire }, "主动程度改成「" + JudgeLabels.labelOf(wire) + "」了")
     }
 
     fun switchNameHit(on: Boolean) {
         nameHit = on
-        ctx.nameHitAsCall = on
-        BotStore.writeLlmJson(ctx)
-        AppToast.show("名字命中就当被叫：" + if (on) "开了" else "已关闭")
+        persistBotChat({ ctx.nameHitAsCall = on }, "名字命中就当被叫：" + if (on) "开了" else "已关闭")
     }
 
     // ── 表情 / 图片库节奏（全局一档，所有 bot 共用 prefs 一份 + llm.json 一份）──
@@ -372,9 +403,7 @@ private class SettingsVm(val ctx: Context, val scope: CoroutineScope) {
     fun pickStickerEvery(index: Int) {
         val v = BotStore.stickerEveryOptions.getOrNull(index) ?: return
         stickerEvery = v
-        ctx.stickerEveryN = v
-        BotStore.writeLlmJson(ctx)
-        AppToast.show("发图频率：" + BotStore.stickerEveryLabel(v))
+        persistBotChat({ ctx.stickerEveryN = v }, "发图频率：" + BotStore.stickerEveryLabel(v))
     }
 
     fun pickStickerCool(index: Int) {
@@ -385,9 +414,7 @@ private class SettingsVm(val ctx: Context, val scope: CoroutineScope) {
     fun putStickerCool(minutes: Int) {
         val v = minutes.coerceIn(1, BotStore.STICKER_COOLDOWN_MAX)
         stickerCool = v
-        ctx.stickerCooldownMin = v
-        BotStore.writeLlmJson(ctx)
-        AppToast.show("同一张图冷却：" + BotStore.stickerCooldownLabel(v))
+        persistBotChat({ ctx.stickerCooldownMin = v }, "同一张图冷却：" + BotStore.stickerCooldownLabel(v))
     }
 
     // ── 允许 bot 观看视频（全局一档：prefs + llm.json 各一份）──
@@ -410,9 +437,10 @@ private class SettingsVm(val ctx: Context, val scope: CoroutineScope) {
 
     fun switchVideoWatch(on: Boolean) {
         videoWatch = on
-        ctx.videoWatch = on
-        BotStore.writeLlmJson(ctx)
-        AppToast.show(if (on) "观看视频已开启：会去搜字幕和标签" else "观看视频已关闭：只看标题")
+        persistBotChat(
+            { ctx.videoWatch = on },
+            if (on) "观看视频已开启：会去搜字幕和标签" else "观看视频已关闭：只看标题",
+        )
     }
 
     // ── 每日上限：5 个预设 +「无上限」+「自定义…」（选自定义就地输入数字）──
@@ -457,14 +485,21 @@ private class SettingsVm(val ctx: Context, val scope: CoroutineScope) {
         putDailyLimit(dailyLimitPresets.getOrNull(index) ?: 0)
     }
 
-    /** 落盘 prefs + llm.json：判定是每条消息现读的，改完不用重启 bot。 */
-    fun putDailyLimit(v: Int) {
-        dailyLimit = v.coerceAtLeast(0)
-        ctx.dailyLimit = dailyLimit
-        BotStore.writeLlmJson(ctx)
-        AppToast.show(
-            "每日上限：" + if (dailyLimit <= 0) "无上限" else dailyLimit.toString() + " 条/天"
-        )
+    /** 落盘 prefs + llm.json（异步写盘，自定义输入防抖，避免每次按键主线程 fsync）。 */
+    fun putDailyLimit(v: Int, debounce: Boolean = false) {
+        val clean = v.coerceAtLeast(0)
+        dailyLimit = clean
+        dailyLimitJob?.cancel()
+        dailyLimitJob = scope.launch {
+            if (debounce) delay(350L)
+            withContext(Dispatchers.IO) {
+                ctx.dailyLimit = clean
+                BotStore.writeLlmJson(ctx)
+            }
+            AppToast.show(
+                "每日上限：" + if (clean <= 0) "无上限" else clean.toString() + " 条/天"
+            )
+        }
     }
 
     // 消息存档：占用字节 + 条数（-1 = 还没读到 / 条数未知）
@@ -801,13 +836,10 @@ private fun MiuixSettingsBody(
                     title = "闲聊概率",
                     value = vm.chatProb,
                     enabled = vm.judge == 1,
-                    keyboardOptions = vm.numberKeys,
+                    keyboardOptions = vm.decimalKeys,
                     leadingIcon = Icons.Filled.Forum,
                     insideMargin = PrefTokens.RowInside,
-                    onValueChange = {
-                        vm.chatProb = it
-                        SettingsPrefs.put(vm.ctx, "chat_prob", it)
-                    },
+                    onValueChange = { vm.updateChatProb(it) },
                 )
                 PrefDropdownRow(
                     title = "每日上限",
@@ -826,7 +858,10 @@ private fun MiuixSettingsBody(
                         leadingIcon = Icons.Filled.Notes,
                         insideMargin = PrefTokens.RowInside,
                         onValueChange = { v ->
-                            vm.putDailyLimit(v.filter { c -> c.isDigit() }.take(4).toIntOrNull() ?: 0)
+                            vm.putDailyLimit(
+                                v.filter { c -> c.isDigit() }.take(4).toIntOrNull() ?: 0,
+                                debounce = true,
+                            )
                         },
                     )
                 }

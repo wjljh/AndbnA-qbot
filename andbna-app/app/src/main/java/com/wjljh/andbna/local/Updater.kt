@@ -42,7 +42,7 @@ object Updater {
     /** GitHub 对匿名请求要求带 UA；这也顺便说明是谁在查 */
     private const val UA = "AndbnA-Updater/1.0 (Android)"
 
-    /** 解析出来的一个 release：展示用 tag/body，下载用 url/大小 */
+    /** 解析出来的一个 release：展示用 tag/body，下载用 url/大小/可选 sha256 */
     data class Release(
         val tag: String,
         val versionName: String,
@@ -50,7 +50,17 @@ object Updater {
         val apkUrl: String,
         val apkName: String,
         val size: Long,
+        val sha256: String = "",
     )
+
+    private val SHA256_RE = Regex("^[0-9a-fA-F]{64}$")
+
+    fun isHttpsUrl(url: String): Boolean = url.trim().startsWith("https://", ignoreCase = true)
+
+    private fun cleanSha256(raw: String): String {
+        val s = raw.trim().removePrefix("sha256:").removePrefix("SHA256:").trim()
+        return if (SHA256_RE.matches(s)) s.lowercase(java.util.Locale.ROOT) else ""
+    }
 
     /** 检查结论：有新版 / 已最新 / 失败（自动检查失败只记日志，手动「立即检查」才提示） */
     sealed interface Result {
@@ -107,6 +117,9 @@ object Updater {
     }
 
     private fun fetch(url: String, current: String): Checked {
+        if (!isHttpsUrl(url)) {
+            return fail("更新源必须使用 HTTPS", "（已拒绝非 HTTPS 地址：" + SecureStore.redactSensitive(url) + "）")
+        }
         var conn: HttpURLConnection? = null
         return try {
             conn = (URL(url).openConnection() as HttpURLConnection).apply {
@@ -117,19 +130,22 @@ object Updater {
                 setRequestProperty("Accept", "application/vnd.github+json")
             }
             val code = conn.responseCode
+            if (!conn.url.protocol.equals("https", ignoreCase = true)) {
+                return fail("更新源被降级为非 HTTPS")
+            }
             // 响应体只进日志（限流 / UA / 路径错全靠它区分），界面那行小字保持干净
             if (code != 200) return fail(reasonOf(code), errorHint(conn))
             parse(conn.inputStream.bufferedReader().use { it.readText() }, current)
         } catch (e: CancellationException) {
             throw e
         } catch (e: java.net.SocketTimeoutException) {
-            fail(reasonOf(0), "（" + TIMEOUT_MS / 1000 + "s 超时：" + url + "）")
+            fail(reasonOf(0), "（" + TIMEOUT_MS / 1000 + "s 超时：" + SecureStore.redactSensitive(url) + "）")
         } catch (e: java.net.UnknownHostException) {
-            fail(reasonOf(0), "（域名解析失败：" + (e.message ?: url) + "）")
+            fail(reasonOf(0), "（域名解析失败：" + SecureStore.redactSensitive(e.message ?: url) + "）")
         } catch (e: java.io.IOException) {
-            fail(reasonOf(0), "（" + (e.message ?: "IO 异常") + "：" + url + "）")
+            fail(reasonOf(0), "（" + SecureStore.redactSensitive(e.message ?: "IO 异常") + "：" + SecureStore.redactSensitive(url) + "）")
         } catch (e: Throwable) {
-            fail(reasonOf(0), "（" + (e.message ?: e.javaClass.simpleName) + "）")
+            fail(reasonOf(0), "（" + SecureStore.redactSensitive(e.message ?: e.javaClass.simpleName) + "）")
         } finally {
             runCatching { conn?.disconnect() }
         }
@@ -141,11 +157,11 @@ object Updater {
             conn.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty()
         }.getOrDefault("").trim().replace("\n", " ")
         if (body.isBlank()) return ""
-        return "：" + body.take(160)
+        return "：" + SecureStore.redactSensitive(body.take(160))
     }
 
     private fun fail(reason: String, detail: String = ""): Checked {
-        Log.w(TAG, "更新：检查失败（" + reason + detail + "）")
+        Log.w(TAG, "更新：检查失败（" + SecureStore.redactSensitive(reason + detail) + "）")
         return Checked(Result.Failed, reason)
     }
 
@@ -154,7 +170,7 @@ object Updater {
         val root = try {
             JSONObject(json)
         } catch (e: Exception) {
-            Log.w(TAG, "更新：解析失败（" + (e.message ?: "不是 JSON") + "）")
+            Log.w(TAG, "更新：解析失败（" + SecureStore.redactSensitive(e.message ?: "不是 JSON") + "）")
             return null
         }
         val tag = root.optString("tag_name").trim()
@@ -167,17 +183,23 @@ object Updater {
         var apkUrl = ""
         var apkName = ""
         var apkSize = 0L
+        var apkSha256 = ""
         for (i in 0 until assets.length()) {
             val a = assets.optJSONObject(i) ?: continue
             val name = a.optString("name")
             if (!name.endsWith(".apk", ignoreCase = true)) continue
-            apkUrl = a.optString("browser_download_url")
+            apkUrl = a.optString("browser_download_url").trim()
             apkName = name
             apkSize = a.optLong("size")
+            apkSha256 = cleanSha256(a.optString("sha256").ifBlank { a.optString("digest") })
             break
         }
         if (apkUrl.isBlank()) {
             Log.w(TAG, "更新：解析失败（" + tag + " 没有 .apk 资产）")
+            return null
+        }
+        if (!isHttpsUrl(apkUrl)) {
+            Log.w(TAG, "更新：解析失败（" + tag + " 的下载地址不是 HTTPS）")
             return null
         }
         return Release(
@@ -187,12 +209,13 @@ object Updater {
             apkUrl = apkUrl,
             apkName = apkName,
             size = apkSize,
+            sha256 = apkSha256,
         )
     }
 
     private fun parse(json: String, current: String): Checked {
-        val rel = parseRelease(json) ?: return fail("解析失败：JSON 不完整或没有 .apk 资产")
-        if (compare(versionParts(rel.tag), versionParts(current)) <= 0) {
+        val rel = parseRelease(json) ?: return fail("解析失败：JSON 不完整、没有 .apk 资产或下载地址非 HTTPS")
+        if (compareVersions(rel.tag, current) <= 0) {
             Log.i(TAG, "更新：已是最新（当前 " + current + "，远端 " + rel.tag + "）")
             return Checked(Result.Latest, "已是最新（当前 " + current + "，远端 " + rel.tag + "）")
         }
@@ -200,11 +223,60 @@ object Updater {
         return Checked(Result.Newer(rel), "发现新版本 " + rel.tag)
     }
 
-    /** 版本号 → 数字段（"v1.0.5" → [1,0,5]；非数字段按 0 处理，不让脏 tag 把比较搞崩） */
-    fun versionParts(v: String): List<Int> = v.trim()
-        .removePrefix("v").removePrefix("V")
-        .split('.', '-', '+', '_')
-        .map { seg -> seg.takeWhile { it.isDigit() }.toIntOrNull() ?: 0 }
+    private data class ParsedVersion(val core: List<Int>, val pre: String)
+
+    private fun parseVersion(v: String): ParsedVersion {
+        val stripped = v.trim()
+            .removePrefix("v").removePrefix("V")
+            .substringBefore('+')
+        val dash = stripped.indexOf('-')
+        val corePart = if (dash >= 0) stripped.substring(0, dash) else stripped
+        val prePart = if (dash >= 0) stripped.substring(dash + 1).trim() else ""
+        val core = corePart.split('.').map { seg -> seg.takeWhile { it.isDigit() }.toIntOrNull() ?: 0 }
+        return ParsedVersion(core, prePart)
+    }
+
+    /** 版本号主段 → 数字段（"v2.7.1-pre1" → [2,7,1]；不含预发布后缀，避免干扰核心版本号比较） */
+    fun versionParts(v: String): List<Int> = parseVersion(v).core
+
+    /**
+     * 按 SemVer 比较版本号：>0 表示 a 比 b 新。
+     * 同主版本下正式版高于预发布版（如 v2.7.1 > 2.7.1-pre1），预发布段按数字/字母段比较（pre10 > pre2）。
+     */
+    fun compareVersions(a: String, b: String): Int {
+        val pa = parseVersion(a)
+        val pb = parseVersion(b)
+        val c = compare(pa.core, pb.core)
+        if (c != 0) return c
+        val aPre = pa.pre
+        val bPre = pb.pre
+        if (aPre.isEmpty() && bPre.isEmpty()) return 0
+        if (aPre.isEmpty()) return 1
+        if (bPre.isEmpty()) return -1
+        return comparePreRelease(aPre, bPre)
+    }
+
+    private val PRE_TOKEN_RE = Regex("[0-9]+|[A-Za-z]+")
+
+    private fun comparePreRelease(a: String, b: String): Int {
+        val ta = PRE_TOKEN_RE.findAll(a).map { it.value }.toList()
+        val tb = PRE_TOKEN_RE.findAll(b).map { it.value }.toList()
+        val n = maxOf(ta.size, tb.size)
+        for (i in 0 until n) {
+            val xa = ta.getOrNull(i) ?: return -1
+            val xb = tb.getOrNull(i) ?: return 1
+            val na = xa.toLongOrNull()
+            val nb = xb.toLongOrNull()
+            val d = when {
+                na != null && nb != null -> na.compareTo(nb)
+                na != null -> -1
+                nb != null -> 1
+                else -> xa.lowercase(java.util.Locale.ROOT).compareTo(xb.lowercase(java.util.Locale.ROOT))
+            }
+            if (d != 0) return if (d > 0) 1 else -1
+        }
+        return 0
+    }
 
     // ── 自动检查（最短间隔 30 分钟，缓存优先）──────────────────────────────────
 
@@ -236,10 +308,17 @@ object Updater {
 
     fun ignoredCode(ctx: Context): Int = sp(ctx).getInt(KEY_IGNORED, 0)
 
-    /** 版本名 → 构建脚本那套 versionCode（1.0.4 → 1040），用于「忽略该版本」的比较 */
+    /**
+     * 版本名 → 无碰撞的整型序号（用于「忽略该版本」的单调比较）：
+     * minor / patch 各占 2 位（0..99），避免 2.7.10 与 2.8.0 碰撞；末位区分预发布（0）与正式版（5）。
+     */
     fun versionCodeOf(versionName: String): Int {
-        val p = versionParts(versionName)
-        return p.getOrElse(0) { 0 } * 1000 + p.getOrElse(1) { 0 } * 100 + p.getOrElse(2) { 0 } * 10
+        val pv = parseVersion(versionName)
+        val major = pv.core.getOrElse(0) { 0 }.coerceIn(0, 9999)
+        val minor = pv.core.getOrElse(1) { 0 }.coerceIn(0, 99)
+        val patch = pv.core.getOrElse(2) { 0 }.coerceIn(0, 99)
+        val tail = if (pv.pre.isEmpty()) 5 else 0
+        return major * 100_000 + minor * 1_000 + patch * 10 + tail
     }
 
     fun dueForCheck(ctx: Context): Boolean =
@@ -349,24 +428,32 @@ object Updater {
      *  ③ 其它 → 返回 null + [reasonOf] 那行人话，日志记「下载失败：<原因>｜url=…」。
      */
     fun prepareDownload(ctx: Context, url: String, name: String, size: Long): Prep {
+        if (!isHttpsUrl(url)) {
+            Log.w(TAG, "下载失败：非 HTTPS 地址｜url=" + SecureStore.redactSensitive(url))
+            return Prep(null, "下载地址必须使用 HTTPS")
+        }
         val code = probe(url)
         if (code == 200 || code == 206) {
-            val cachedName = readCache(ctx)?.release?.versionName.orEmpty()
+            val cached = readCache(ctx)?.release
+            val cachedName = cached?.versionName.orEmpty()
+            val cachedSha = if (cached != null && cached.apkUrl == url) cached.sha256 else ""
             return Prep(
                 Release(
-                    tag = "v" + cachedName,
+                    tag = cached?.tag?.ifBlank { "v" + cachedName } ?: ("v" + cachedName),
                     versionName = cachedName,
                     body = "",
                     apkUrl = url,
                     apkName = name,
                     size = size,
+                    sha256 = cachedSha,
                 )
             )
         }
         val reason = reasonOf(code)
         Log.w(
             TAG,
-            "下载失败：" + reason + (if (linkDead(code)) "（链接失效）" else "") + "｜url=" + url,
+            "下载失败：" + reason + (if (linkDead(code)) "（链接失效）" else "") +
+                "｜url=" + SecureStore.redactSensitive(url),
         )
         return Prep(null, reason)
     }
@@ -444,6 +531,7 @@ object Updater {
             // 下载落盘用的文件名（需求字段之外多这一个，省得从 URL 里猜）
             put("assetName", r.apkName)
             put("assetSize", r.size)
+            put("assetSha256", r.sha256)
             put("checkedAt", System.currentTimeMillis())
         }
         runCatching { AtomicFile.write(cacheFile(ctx), json.toString()) }
@@ -472,6 +560,7 @@ object Updater {
                     apkUrl = url,
                     apkName = o.optString("assetName").trim().ifBlank { url.substringAfterLast('/') },
                     size = o.optLong("assetSize"),
+                    sha256 = cleanSha256(o.optString("assetSha256")),
                 ),
                 o.optLong("checkedAt"),
             )
@@ -492,13 +581,17 @@ object Updater {
      */
     fun cachedRelease(ctx: Context, currentVersionName: String): Release? {
         val c = readCache(ctx) ?: return null
-        val cachedCode = versionCodeOf(c.release.versionName)
-        if (cachedCode <= versionCodeOf(currentVersionName)) {
+        if (!isHttpsUrl(c.release.apkUrl)) {
+            clearCache(ctx)
+            return null
+        }
+        if (compareVersions(c.release.tag, currentVersionName) <= 0) {
             val gone = clearCache(ctx)
             Log.i(TAG, "更新：缓存已失效并清理（当前 " + currentVersionName + "，缓存 " +
                 c.release.versionName + "）" + if (gone) "" else "（文件已被删过）")
             return null
         }
+        val cachedCode = versionCodeOf(c.release.versionName)
         if (cachedCode <= ignoredCode(ctx)) {
             Log.i(TAG, "更新：缓存里的 " + c.release.versionName + " 已被忽略，不提示")
             return null

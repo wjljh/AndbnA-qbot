@@ -72,7 +72,8 @@ object RootHost {
         val remote = "echo PID:" + D + D + "; exec timeout -s KILL " + guard + " sh -c " + sq(cmd)
         var proc: Process? = null
         try {
-            val p = Runtime.getRuntime().exec(arrayOf("su", "-c", remote))
+            // 合并 stderr 到 stdout 一起排空，避免 stderr 超过 64KB 管道缓冲区时子进程永久死锁
+            val p = ProcessBuilder("su", "-c", remote).redirectErrorStream(true).start()
             proc = p
             val out = StringBuilder()
             val pid = AtomicInteger(0)
@@ -96,6 +97,7 @@ object RootHost {
             reader.start()
             val finished = p.waitFor(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
             if (!finished) {
+                p.destroyForcibly()
                 reap(pid.get())
                 return R(false, "超时")
             }
@@ -105,7 +107,7 @@ object RootHost {
             return R(false, e.message ?: e.toString())
         } finally {
             try {
-                proc?.destroy()
+                proc?.destroyForcibly()
             } catch (_: Throwable) {
             }
         }
@@ -146,7 +148,7 @@ object RootHost {
     private fun suOnce(script: String, timeoutMs: Long): R {
         var proc: Process? = null
         return try {
-            val p = Runtime.getRuntime().exec(arrayOf("su", "-c", script))
+            val p = ProcessBuilder("su", "-c", script).redirectErrorStream(true).start()
             proc = p
             val out = StringBuilder()
             val reader = Thread {
@@ -157,6 +159,7 @@ object RootHost {
             }
             reader.start()
             if (!p.waitFor(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                p.destroyForcibly()
                 return R(false, "超时")
             }
             reader.join(1000)
@@ -164,7 +167,7 @@ object RootHost {
         } catch (e: Throwable) {
             R(false, e.message ?: e.toString())
         } finally {
-            runCatching { proc?.destroy() }
+            runCatching { proc?.destroyForcibly() }
         }
     }
 
@@ -214,7 +217,7 @@ object RootHost {
     fun unwhitelist(pkg: String): R = sh("dumpsys deviceidle whitelist -$pkg")
 
     fun isWhitelisted(pkg: String): Boolean =
-        sh("dumpsys deviceidle whitelist | grep -c '$pkg'").out.trim().let { it == "1" }
+        sh("dumpsys deviceidle whitelist | grep -c '$pkg'").out.trim().toIntOrNull()?.let { it >= 1 } == true
 
     /** root 下可以直接把 App 拉起来（Activity 是导出的，root 更是通行） */
     fun relaunch(pkg: String): R =

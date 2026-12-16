@@ -499,13 +499,14 @@ object BotHost {
         }
     }
 
-    /** 往「日志」页写一行（Python 侧的 log()）：仅在解释器已启动时派发，避免停服态冷启 Python。 */
+    /** 往「日志」页写一行（Python 侧的 log()）：仅在解释器已启动时派发，避免停服态冷启 Python，并先脱敏。 */
     fun logNote(msg: String) {
         if (!Python.isStarted()) return
+        val safe = SecureStore.redactSensitive(msg)
         logScope.launch {
             if (!Python.isStarted()) return@launch
             try {
-                ensure()?.callAttr("log", msg)
+                ensure()?.callAttr("log", safe)
             } catch (_: Throwable) {
             }
         }
@@ -1024,16 +1025,16 @@ object BotHost {
         }
     }
 
-    // ── 定时消息 ──
+    // ── 定时消息（Python 侧期望字符串路径而非 java.io.File，防止 os.path.join 抛 TypeError） ──
 
     fun taskList(context: Context): String = try {
-        ensure()?.callAttr("task_list", dataDir(context))?.toString() ?: "[]"
+        ensure()?.callAttr("task_list", dataDir(context).absolutePath)?.toString() ?: "[]"
     } catch (e: Throwable) {
         "[]"
     }
 
     fun taskSave(context: Context, json: String): String = try {
-        ensure()?.callAttr("task_save", dataDir(context), json)?.toString() ?: "没保存上"
+        ensure()?.callAttr("task_save", dataDir(context).absolutePath, json)?.toString() ?: "没保存上"
     } catch (e: Throwable) {
         "保存失败：${e.message}"
     }

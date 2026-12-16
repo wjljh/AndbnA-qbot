@@ -1,11 +1,14 @@
 package com.wjljh.andbna.ui
 
+import android.util.LruCache
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -14,13 +17,15 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -31,6 +36,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -58,14 +64,23 @@ import com.wjljh.andbna.ui.component.PrefDivider
 import com.wjljh.andbna.ui.component.PrefDropdownRow
 import com.wjljh.andbna.ui.component.PrefSection
 import com.wjljh.andbna.ui.component.PrefSwitchRow
-import com.wjljh.andbna.ui.component.SecondaryPrefScaffold
+import com.wjljh.andbna.ui.component.PrefTokens
 import com.wjljh.andbna.ui.component.StickerCoolDialog
 import com.wjljh.andbna.ui.component.modeClickable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import top.yukonga.miuix.kmp.basic.Icon
+import top.yukonga.miuix.kmp.basic.IconButton
+import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
+import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.Text
+import top.yukonga.miuix.kmp.basic.TopAppBar
+import top.yukonga.miuix.kmp.icon.MiuixIcons
+import top.yukonga.miuix.kmp.icon.extended.Back
 import top.yukonga.miuix.kmp.layout.DialogMotion
+import top.yukonga.miuix.kmp.utils.overScrollVertical
+import top.yukonga.miuix.kmp.utils.scrollEndHaptic
 import top.yukonga.miuix.kmp.window.WindowDialog
 
 /**
@@ -103,8 +118,8 @@ fun StickerLibraryScreen(metrics: Metrics, appid: String, botName: String, onBac
     var showEdit by remember(appid) { mutableStateOf(false) }
     var deleting by remember(appid) { mutableStateOf<StickerStore.Item?>(null) }
     var showDelete by remember(appid) { mutableStateOf(false) }
-    // 缩略图内存缓存（id → 已解码的 ImageBitmap）：滚动不重解
-    val thumbs = remember(appid) { mutableStateMapOf<String, ImageBitmap>() }
+    // 有界缩略图 LRU 缓存（最多 48 张）：配合 LazyColumn 按可见项懒解码，避免 200MB 大图库全量解码 OOM
+    val thumbCache = remember(appid) { LruCache<String, ImageBitmap>(48) }
 
     LaunchedEffect(appid) {
         // 一次 IO 里把库和三个配置值都读出来（prefs 已缓存在内存里，这里只是别切线程）
@@ -122,19 +137,7 @@ fun StickerLibraryScreen(metrics: Metrics, appid: String, botName: String, onBac
         overCool = over.cooldownMin
     }
 
-    // 只给「还没有缓存」的条目补缩略图（在 IO 里解码，一次补齐）
-    LaunchedEffect(items) {
-        val missing = items.filter { thumbs[it.id] == null }
-        if (missing.isEmpty()) return@LaunchedEffect
-        val got = withContext(Dispatchers.IO) {
-            missing.mapNotNull { one ->
-                StickerStore.decodeThumb(ctx, appid, one)?.let { bmp -> one.id to bmp.asImageBitmap() }
-            }
-        }
-        got.forEach { pair -> thumbs[pair.first] = pair.second }
-    }
-
-    /** 开关：prefs + llm.json 各一份，Python 侧每条消息重读文件 —— 不用重启 bot。 */
+    /** 全局开关：prefs + llm.json 各一份（Python 侧按全局读取），界面与提示均明确标注「全局」。 */
     fun switchEnabled(on: Boolean) {
         enabled = on
         scope.launch {
@@ -142,7 +145,7 @@ fun StickerLibraryScreen(metrics: Metrics, appid: String, botName: String, onBac
                 ctx.stickerEnabled = on
                 BotStore.writeLlmJson(ctx)
             }
-            AppToast.show(if (on) "已允许 bot 自己发表情" else "已关闭：不允许发表情")
+            AppToast.show(if (on) "全局开关已开启：允许所有 bot 自己发表情" else "全局开关已关闭：所有 bot 均不发表情")
         }
     }
 
@@ -215,13 +218,154 @@ fun StickerLibraryScreen(metrics: Metrics, appid: String, botName: String, onBac
     }
 
     val used = StickerStore.usedBytes(items)
+    val rows = remember(items) { items.chunked(3) }
+    val scrollBehavior = MiuixScrollBehavior()
+    val pageBg = PanelColors.pageBackground
 
-    SecondaryPrefScaffold(
-        metrics = metrics,
-        title = "表情 / 图片库",
-        subtitle = botName,
-        onBack = onBack,
-        overlay = {
+    Scaffold(
+        containerColor = pageBg,
+        topBar = {
+            TopAppBar(
+                color = pageBg,
+                title = "表情 / 图片库",
+                largeTitle = "表情 / 图片库",
+                subtitle = botName,
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(
+                            imageVector = MiuixIcons.Back,
+                            contentDescription = "返回",
+                            tint = PanelColors.onBackground,
+                        )
+                    }
+                },
+                scrollBehavior = scrollBehavior,
+            )
+        },
+    ) { pad ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(pad),
+        ) {
+            // 懒加载列表：只组合并解码当前视口内的缩略图行，配合 LruCache 避免大图库卡顿与 OOM
+            LazyColumn(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .then(
+                        if (metrics.contentMax == Dp.Unspecified) Modifier
+                        else Modifier.widthIn(max = metrics.contentMax)
+                    )
+                    .fillMaxSize()
+                    .scrollEndHaptic()
+                    .overScrollVertical()
+                    .nestedScroll(scrollBehavior.nestedScrollConnection),
+                contentPadding = PaddingValues(
+                    start = PanelTokens.PageHorizontal,
+                    end = PanelTokens.PageHorizontal,
+                    top = PanelTokens.PageTop,
+                    bottom = PrefTokens.PageBottomPadding + ImportClearance,
+                ),
+                verticalArrangement = Arrangement.spacedBy(PanelTokens.CardSpacing),
+            ) {
+                item(key = "header") {
+                    PrefSection(title = "表情 / 图片库") {
+                        PrefSwitchRow(
+                            title = "允许 bot 自己发表情（全局）",
+                            summary = if (enabled) "开启 · 对所有 bot 生效，偶尔挑一张发" else "关闭 · 对所有 bot 生效，图还留着",
+                            checked = enabled,
+                            onCheckedChange = { switchEnabled(it) },
+                        )
+                        PrefDivider()
+                        PrefDropdownRow(
+                            title = "自己发图的频率",
+                            summary = "隔几条回一张，模型可自己判断",
+                            items = everyItems,
+                            selectedIndex = everyIndex.coerceAtLeast(0),
+                            onSelectedIndexChange = { i ->
+                                if (i == 0) {
+                                    saveRhythm(null, overCool)
+                                } else {
+                                    BotStore.stickerEveryOptions.getOrNull(i - 1)?.let { v ->
+                                        saveRhythm(v, overCool)
+                                    }
+                                }
+                            },
+                        )
+                        PrefDivider()
+                        PrefDropdownRow(
+                            title = "同一张图的冷却",
+                            summary = "同一张图多久内不重复发",
+                            items = coolItems,
+                            selectedIndex = coolIndex.coerceAtLeast(0),
+                            onSelectedIndexChange = { i ->
+                                when {
+                                    // 首项「跟随全局」：把这个键写成 null
+                                    i == 0 -> saveRhythm(overEvery, null)
+                                    i == coolCustomIndex -> showCoolCustom = true
+                                    else -> BotStore.stickerCooldownOptions.getOrNull(i - 1)?.let { v ->
+                                        saveRhythm(overEvery, v)
+                                    }
+                                }
+                            },
+                        )
+                        PrefDivider()
+                        PrefCardContent(gap = 4.dp) {
+                            Text(
+                                text = "已用 " + StickerStore.mbText(used) + " MB / 200 MB",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight(550),
+                                color = PanelColors.onSurfaceVariantSummary,
+                            )
+                            Text(
+                                text = if (items.isEmpty()) "共 0 张" else "共 " + items.size + " 张 · 单张 ≤5 MB",
+                                fontSize = 13.sp,
+                                color = PanelColors.onSurfaceVariantSummary,
+                            )
+                        }
+                    }
+                }
+
+                if (items.isEmpty()) {
+                    item(key = "empty") {
+                        PrefSection {
+                            PrefCardContent {
+                                PanelEmptyState(
+                                    icon = Icons.Rounded.Image,
+                                    title = "还没有表情：点右下角导入",
+                                    body = "png / jpg / gif / webp / bmp 均可。单张 ≤5 MB，整库 ≤200 MB。",
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    itemsIndexed(
+                        items = rows,
+                        key = { _, row -> row.joinToString("_") { it.id } },
+                    ) { _, row ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.Top,
+                        ) {
+                            row.forEach { one ->
+                                StickerTile(
+                                    appid = appid,
+                                    item = one,
+                                    cache = thumbCache,
+                                    modifier = Modifier.weight(1f),
+                                    onClick = {
+                                        editing = one
+                                        showEdit = true
+                                    },
+                                )
+                            }
+                            // 末行不满 3 个：用等宽空位占住，缩略图不会被拉大
+                            repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
+                        }
+                    }
+                }
+            }
+
             // 右下角导入（空态文案里说的就是它）
             Box(
                 modifier = Modifier
@@ -233,103 +377,7 @@ fun StickerLibraryScreen(metrics: Metrics, appid: String, botName: String, onBac
             ) {
                 PanelPrimaryButton(text = "导入图片", onClick = { picker.launch(arrayOf("image/*")) })
             }
-        },
-    ) {
-        // ① 开关 + 节奏 + 容量
-        PrefSection(title = "表情 / 图片库") {
-            PrefSwitchRow(
-                title = "允许 bot 自己发表情",
-                summary = if (enabled) "开启 · 它会偶尔挑一张发" else "关闭 · 一条都不发，图还留着",
-                checked = enabled,
-                onCheckedChange = { switchEnabled(it) },
-            )
-            PrefDivider()
-            PrefDropdownRow(
-                title = "自己发图的频率",
-                summary = "隔几条回一张，模型可自己判断",
-                items = everyItems,
-                selectedIndex = everyIndex.coerceAtLeast(0),
-                onSelectedIndexChange = { i ->
-                    if (i == 0) {
-                        saveRhythm(null, overCool)
-                    } else {
-                        BotStore.stickerEveryOptions.getOrNull(i - 1)?.let { v ->
-                            saveRhythm(v, overCool)
-                        }
-                    }
-                },
-            )
-            PrefDivider()
-            PrefDropdownRow(
-                title = "同一张图的冷却",
-                summary = "同一张图多久内不重复发",
-                items = coolItems,
-                selectedIndex = coolIndex.coerceAtLeast(0),
-                onSelectedIndexChange = { i ->
-                    when {
-                        // 首项「跟随全局」：把这个键写成 null
-                        i == 0 -> saveRhythm(overEvery, null)
-                        i == coolCustomIndex -> showCoolCustom = true
-                        else -> BotStore.stickerCooldownOptions.getOrNull(i - 1)?.let { v ->
-                            saveRhythm(overEvery, v)
-                        }
-                    }
-                },
-            )
-            PrefDivider()
-            PrefCardContent(gap = 4.dp) {
-                Text(
-                    text = "已用 " + StickerStore.mbText(used) + " MB / 200 MB",
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight(550),
-                    color = PanelColors.onSurfaceVariantSummary,
-                )
-                Text(
-                    text = if (items.isEmpty()) "共 0 张" else "共 " + items.size + " 张 · 单张 ≤5 MB",
-                    fontSize = 13.sp,
-                    color = PanelColors.onSurfaceVariantSummary,
-                )
-            }
         }
-
-        // ② 网格（每行 3 个）或空态
-        if (items.isEmpty()) {
-            PrefSection {
-                PrefCardContent {
-                    PanelEmptyState(
-                        icon = Icons.Rounded.Image,
-                        title = "还没有表情：点右下角导入",
-                        body = "png / jpg / gif / webp / bmp 均可。单张 ≤5 MB，整库 ≤200 MB。",
-                    )
-                }
-            }
-        } else {
-            Column(modifier = Modifier.fillMaxWidth()) {
-                items.chunked(3).forEach { row ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.Top,
-                    ) {
-                        row.forEach { one ->
-                            StickerTile(
-                                item = one,
-                                thumb = thumbs[one.id],
-                                modifier = Modifier.weight(1f),
-                                onClick = {
-                                    editing = one
-                                    showEdit = true
-                                },
-                            )
-                        }
-                        // 末行不满 3 个：用等宽空位占住，缩略图不会被拉大
-                        repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
-                    }
-                }
-            }
-        }
-
-        // 给右下角那颗导入按钮留位置，免得最后一行被它压住
-        Spacer(Modifier.height(ImportClearance))
     }
 
     // 冷却「自定义…」：填分钟数，只改本 bot 的 cooldown_min（1~10080）
@@ -346,10 +394,22 @@ fun StickerLibraryScreen(metrics: Metrics, appid: String, botName: String, onBac
     // 编辑描述 / 标签（+ 删除入口）
     val editItem = editing
     if (editItem != null) {
+        var editThumb by remember(editItem.id) { mutableStateOf(thumbCache.get(editItem.id)) }
+        LaunchedEffect(editItem.id) {
+            if (editThumb == null) {
+                val bmp = withContext(Dispatchers.IO) {
+                    StickerStore.decodeThumb(ctx, appid, editItem)?.asImageBitmap()
+                }
+                if (bmp != null) {
+                    thumbCache.put(editItem.id, bmp)
+                    editThumb = bmp
+                }
+            }
+        }
         StickerEditDialog(
             show = showEdit,
             item = editItem,
-            thumb = thumbs[editItem.id],
+            thumb = editThumb,
             onSave = { desc, tags ->
                 showEdit = false
                 scope.launch {
@@ -380,7 +440,7 @@ fun StickerLibraryScreen(metrics: Metrics, appid: String, botName: String, onBac
             if (target != null) {
                 scope.launch {
                     withContext(Dispatchers.IO) { StickerStore.delete(ctx, appid, target.id) }
-                    thumbs.remove(target.id)
+                    thumbCache.remove(target.id)
                     items = withContext(Dispatchers.IO) { StickerStore.load(ctx, appid) }
                     AppToast.show("已删除：" + target.desc.ifBlank { target.id })
                 }
@@ -401,14 +461,28 @@ private fun followEveryLabel(globalEvery: Int): String =
 private fun followCoolLabel(globalCool: Int): String =
     "跟随全局（现在：" + BotStore.stickerCooldownLabel(globalCool) + "）"
 
-/** 网格里的一格：缩略图（方图）+ 描述首行 + 标签；描述空着就盖一条「待补充描述」角标。 */
+/** 网格里的一格：按需懒解码缩略图进有界 LruCache + 描述首行 + 标签；描述空着就盖一条「待补充描述」角标。 */
 @Composable
 private fun StickerTile(
+    appid: String,
     item: StickerStore.Item,
-    thumb: ImageBitmap?,
+    cache: LruCache<String, ImageBitmap>,
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
+    val ctx = LocalContext.current
+    var thumb by remember(appid, item.id) { mutableStateOf(cache.get(item.id)) }
+    LaunchedEffect(appid, item.id) {
+        if (thumb == null) {
+            val bmp = withContext(Dispatchers.IO) {
+                StickerStore.decodeThumb(ctx, appid, item)?.asImageBitmap()
+            }
+            if (bmp != null) {
+                cache.put(item.id, bmp)
+                thumb = bmp
+            }
+        }
+    }
     Column(
         modifier = modifier
             .padding(4.dp)

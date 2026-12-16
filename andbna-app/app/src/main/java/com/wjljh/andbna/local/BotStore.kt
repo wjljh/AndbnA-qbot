@@ -556,11 +556,11 @@ object BotStore {
             sp(this).edit().putString("search_base", v.trim()).apply()
         }
 
-    /** 搜索鉴权：none / bearer（用主模型 Key）/ header:Name=Value。 */
+    /** 搜索鉴权：none / bearer（用主模型 Key）/ header:Name=Value；SharedPreferences 侧走 Keystore 加密。 */
     var Context.searchAuth: String
-        get() = sp(this).getString("search_auth", "").orEmpty()
+        get() = SecureStore.readPref(sp(this), "search_auth")
         set(v) {
-            sp(this).edit().putString("search_auth", v.trim()).apply()
+            SecureStore.writePref(sp(this), "search_auth", v)
         }
 
     /** 自定义后端的结果字段路径：默认 results[].title,url,summary。 */

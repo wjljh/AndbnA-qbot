@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  targetSdk=37 下 allowBackup="false" 不阻止 Android 12+ 换机 D2D 迁移；
+  此处同时关闭云备份与换机直传，避免把绑定原设备 TEE 的密文、明文凭据文件（bili_cookie.txt /
+  localbot/llm.json）及 backup-auto-* 目录带到新设备。跨设备迁移统一走应用内 BackupIO（不含密钥）。
+-->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="root" path="." />
+        <exclude domain="file" path="." />
+        <exclude domain="database" path="." />
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="external" path="." />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="root" path="." />
+        <exclude domain="file" path="." />
+        <exclude domain="database" path="." />
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="external" path="." />
+    </device-transfer>
+</data-extraction-rules>

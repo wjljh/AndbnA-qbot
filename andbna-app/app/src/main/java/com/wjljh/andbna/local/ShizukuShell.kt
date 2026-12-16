@@ -7,6 +7,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
+import com.wjljh.andbna.BuildConfig
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -136,12 +137,20 @@ object ShizukuShell {
     @Volatile
     private var binding: Binding? = null
 
+    private val bindLock = Any()
+
     /**
      * binding 正在建立中。bindUserService 是**异步**的，回调回来之前 remote 还是 null，
      * 这段窗口里再 bind 一次就会多起一个 `<包名>:shell` 的 app_process（几十 MB 一个）。
      */
     @Volatile
     private var bindingInFlight = false
+
+    @Volatile
+    private var bindingStartedAt = 0L
+
+    /** 单次异步绑定超过 15 秒仍无回调视为失联，允许复位重绑，避免永久锁死。 */
+    private const val BIND_STALE_MS = 15_000L
 
     /** App 级 Context（AndbnAApp.onCreate 注入）：bind 的硬门要按当前模式判断，而 bind(pkg) 拿不到 ctx */
     @Volatile
@@ -195,7 +204,12 @@ object ShizukuShell {
         binderDied = true
         lastError = BINDER_DIED_REASON
         Log.w(TAG, "Shizuku 回调：binder 断开（服务进程没了）→ 状态降级为未连接")
-        remote = null
+        synchronized(bindLock) {
+            remote = null
+            binding = null
+            bindingInFlight = false
+            bindingStartedAt = 0L
+        }
         finishBinderWait(false)
     }
 
@@ -562,7 +576,7 @@ object ShizukuShell {
      * 这段窗口里每调一次就多起一个 `<包名>:shell` 的 app_process（每个几十 MB）；
      * 绑定方一死它们就变成 PPID=1 的孤儿。现场那 11 个 :shell 就是这么攒出来的。
      */
-    fun bind(pkg: String, debuggable: Boolean = true) {
+    fun bind(pkg: String, debuggable: Boolean = BuildConfig.DEBUG) {
         // 硬门（不看调用方）：root 模式下不许 bind。root 的白名单 / 拉回全走 su，Shizuku 在这儿没用，
         // 绑一次就白起一个「包名:shell」的 app_process（framework + 我们的 APK，几十上百 MB），
         // 客户端一死就变 PPID=1 的孤儿。唯一例外：用户正主动走「切到 ADB 模式」的授权窗口。
@@ -570,32 +584,57 @@ object ShizukuShell {
             Log.i(TAG, "root 模式不绑 Shizuku：bind 被硬门拦下（pkg=" + pkg + "）")
             return
         }
-        if (remote != null || bindingInFlight) return
-        val args = argsFor(pkg, debuggable)
-        val conn = object : android.content.ServiceConnection {
-            override fun onServiceConnected(name: ComponentName?, service: android.os.IBinder?) {
+        val args: rikka.shizuku.Shizuku.UserServiceArgs
+        val conn: android.content.ServiceConnection
+        synchronized(bindLock) {
+            if (remote != null) return
+            val now = SystemClock.uptimeMillis()
+            if (bindingInFlight) {
+                if (now - bindingStartedAt < BIND_STALE_MS) return
+                Log.w(TAG, "bindUserService：上次绑定超 " + BIND_STALE_MS + "ms 无回调，复位重试")
                 bindingInFlight = false
-                remote = try {
-                    service?.let { IUserService.Stub.asInterface(it) }
-                } catch (e: Throwable) {
-                    lastError = "转接 binder 失败：${e.message}"
-                    null
+                binding = null
+            }
+            args = argsFor(pkg, debuggable)
+            conn = object : android.content.ServiceConnection {
+                override fun onServiceConnected(name: ComponentName?, service: android.os.IBinder?) {
+                    synchronized(bindLock) {
+                        if (binding?.conn !== this) return
+                        bindingInFlight = false
+                        bindingStartedAt = 0L
+                        remote = try {
+                            service?.let { IUserService.Stub.asInterface(it) }
+                        } catch (e: Throwable) {
+                            lastError = "转接 binder 失败：${e.message}"
+                            null
+                        }
+                    }
+                }
+
+                override fun onServiceDisconnected(name: ComponentName?) {
+                    synchronized(bindLock) {
+                        if (binding?.conn !== this) return
+                        bindingInFlight = false
+                        bindingStartedAt = 0L
+                        remote = null
+                    }
                 }
             }
-
-            override fun onServiceDisconnected(name: ComponentName?) {
-                bindingInFlight = false
-                remote = null
-            }
+            binding = Binding(args, conn)
+            bindingInFlight = true
+            bindingStartedAt = now
         }
-        binding = Binding(args, conn)
-        bindingInFlight = true
         try {
             rikka.shizuku.Shizuku.bindUserService(args, conn)
             Log.i(TAG, "bindUserService：开始绑定（pkg=" + pkg + "，processNameSuffix=shell）")
         } catch (e: Throwable) {
-            bindingInFlight = false
-            binding = null
+            synchronized(bindLock) {
+                if (binding?.conn === conn) {
+                    bindingInFlight = false
+                    bindingStartedAt = 0L
+                    binding = null
+                }
+            }
             lastError = "绑定 UserService 失败：${e.message}"
             Log.w(TAG, "bindUserService 失败：" + e.message)
         }
@@ -603,10 +642,14 @@ object ShizukuShell {
 
     /** 主动解绑（参数与 bind 一致）；失败也要留日志 —— 解不掉就等于放生一个 :shell */
     fun unbind(reason: String): Boolean {
-        val b = binding
-        binding = null
-        bindingInFlight = false
-        remote = null
+        val b = synchronized(bindLock) {
+            val prev = binding
+            binding = null
+            bindingInFlight = false
+            bindingStartedAt = 0L
+            remote = null
+            prev
+        }
         if (b == null) return false
         return try {
             // remove=true 会把 UserService 从 Shizuku 注册中移除，之后再也 bind 不上，必须 false。
@@ -628,7 +671,7 @@ object ShizukuShell {
      * root 模式的白名单 / 拉回全走 su，Shizuku 在这儿没有任何用处，绑一次就白起一个 :shell 进程。
      * 只有用户主动在 ADB 卡上点授权（[ensureAuthorized] / [bind]）才会真去捆。
      */
-    fun bindAuto(ctx: Context, debuggable: Boolean = true): Boolean {
+    fun bindAuto(ctx: Context, debuggable: Boolean = BuildConfig.DEBUG): Boolean {
         if (ModeStore.get(ctx) == RunMode.ROOT) {
             Log.i(TAG, "root 模式不绑 Shizuku：跳过自动绑定（不产生 :shell 进程）")
             return false
@@ -653,6 +696,15 @@ object ShizukuShell {
         while (System.currentTimeMillis() < deadline) {
             if (bound) return true
             runCatching { Thread.sleep(120L) }
+        }
+        if (!bound) {
+            // 超时未连上时复位飞行态，避免后续调用被永久挡在 bindingInFlight=true
+            synchronized(bindLock) {
+                if (remote == null) {
+                    bindingInFlight = false
+                    bindingStartedAt = 0L
+                }
+            }
         }
         return bound
     }

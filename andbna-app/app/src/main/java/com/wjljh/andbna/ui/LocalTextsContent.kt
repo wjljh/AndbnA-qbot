@@ -327,7 +327,6 @@ fun LocalTextsContent(
                                     else -> null
                                 },
                                 onLongClick = { if (!selecting) enterSelect(bot.appid, key) },
-                                onDelete = { deleteKeys(bot.appid, listOf(key)) },
                             )
                             if (idx != shown.lastIndex) {
                                 PrefDivider()
@@ -397,6 +396,7 @@ fun MemoryDetailContent(
     var chats by remember { mutableStateOf<List<org.json.JSONObject>>(emptyList()) }
     var names by remember { mutableStateOf<Map<String, GroupNames.Entry>>(emptyMap()) }
     var tick by remember { mutableStateOf(0) }
+    var confirmClear by remember { mutableStateOf(false) }
 
     LaunchedEffect(appid, tick) {
         val list = withContext(Dispatchers.IO) {
@@ -492,19 +492,6 @@ fun MemoryDetailContent(
                         checked = false,
                         onClick = if (isGroup) ({ onOpenGroupPeople(appid, gid, title) }) else null,
                         onLongClick = null,
-                        onDelete = {
-                            scope.launch {
-                                val r = withContext(Dispatchers.IO) { MemoryRepo.delete(ctx, appid, key) }
-                                AppToast.show(r.text, action = if (r.undo) "撤销" else null) {
-                                    scope.launch {
-                                        val u = withContext(Dispatchers.IO) { MemoryRepo.undo(ctx, appid) }
-                                        AppToast.show(u.text)
-                                        tick++
-                                    }
-                                }
-                                tick++
-                            }
-                        },
                     )
                     if (i != chats.lastIndex) {
                         PrefDivider()
@@ -522,13 +509,7 @@ fun MemoryDetailContent(
                             text = "清空此bot",
                             icon = PanelIcons.Delete,
                             danger = true,
-                            onClick = {
-                                scope.launch {
-                                    val cleared = withContext(Dispatchers.IO) { MemoryRepo.clear(ctx, appid) }
-                                    AppToast.show(cleared.text)
-                                    tick++
-                                }
-                            },
+                            onClick = { confirmClear = true },
                             modifier = Modifier.weight(1f),
                         )
                     }
@@ -536,6 +517,23 @@ fun MemoryDetailContent(
             }
         }
     }
+
+    // 清空不可撤销，必须二次确认，避免误触丢失该 bot 的全部对话记忆
+    PanelConfirmDialog(
+        show = confirmClear,
+        title = "清空此 bot 的全部记忆",
+        body = "将清空全部 ${chats.size} 个会话共 $totalCount 条记忆，且无法撤销。",
+        confirmLabel = "确认清空",
+        onConfirm = {
+            confirmClear = false
+            scope.launch {
+                val cleared = withContext(Dispatchers.IO) { MemoryRepo.clear(ctx, appid) }
+                AppToast.show(cleared.text)
+                tick++
+            }
+        },
+        onDismiss = { confirmClear = false },
+    )
 }
 
 /**
@@ -552,7 +550,6 @@ private fun MemorySessionRow(
     checked: Boolean,
     onClick: (() -> Unit)?,
     onLongClick: (() -> Unit)?,
-    onDelete: () -> Unit,
 ) {
     Row(
         modifier = Modifier

@@ -373,7 +373,11 @@ private fun PanelAppContent(anchors: ToastAnchors) {
                 swipeDismiss = NavSwipeDirection.LeftToRight,
             ) {
                 route ->
-                PredictiveBackGate(canPop = backStack.size > 1) { pop() }
+                // 手势/预测性返回与点返回按钮一样递增 botsRev，避免改完人格/名字回 Bot 页不刷新
+                PredictiveBackGate(canPop = backStack.size > 1) {
+                    pop()
+                    botsRev++
+                }
                 // 返回时 +1：编辑页可能改了人格 / 名字，Bot 页那张卡要跟着重读
                 BotEditScreen(metrics = metrics, appid = route.appid) {
                     pop()
@@ -382,7 +386,10 @@ private fun PanelAppContent(anchors: ToastAnchors) {
             }
             // 新建 bot：独立页面（不再弹老对话框），结构与编辑页同款
             entry<Route.BotAdd>(transition = expand, swipeDismiss = NavSwipeDirection.LeftToRight) {
-                PredictiveBackGate(canPop = backStack.size > 1) { pop() }
+                PredictiveBackGate(canPop = backStack.size > 1) {
+                    pop()
+                    botsRev++
+                }
                 BotAddScreen(
                     metrics = metrics,
                     onBack = { pop() },
@@ -578,7 +585,8 @@ private fun MainTabs(
                         )
                         else -> SettingsPage(
                             metrics = metrics,
-                            visible = true,
+                            // 仅主栈顶且在设置页时为 true：从子页（如模型配置）返回时触发重刷摘要
+                            visible = isMainTop && cur == 3,
                             bottomInset = pageInset,
                             // 当前模式传进去：「自动拉回」那行只在 ADB / root 显示，切完立刻刷新
                             mode = mode,

@@ -20,37 +20,32 @@ import java.util.concurrent.TimeUnit
 class UserService : IUserService.Stub() {
 
     override fun exec(cmd: String): String {
+        var p: Process? = null
         return try {
-            val p = Runtime.getRuntime().exec(arrayOf("sh", "-c", cmd))
+            // 合并 stderr 到 stdout 后单线程读流，消除双线程并发写 StringBuilder 竞态与管道写满阻塞
+            p = ProcessBuilder("sh", "-c", cmd).redirectErrorStream(true).start()
+            val proc = p
             val sb = StringBuilder()
-            val out = Thread {
+            val reader = Thread {
                 try {
-                    BufferedReader(InputStreamReader(p.inputStream)).use { r ->
+                    BufferedReader(InputStreamReader(proc.inputStream)).use { r ->
                         r.forEachLine { sb.append(it).append('\n') }
                     }
                 } catch (_: Throwable) {
                 }
             }
-            val err = Thread {
-                try {
-                    BufferedReader(InputStreamReader(p.errorStream)).use { r ->
-                        r.forEachLine { sb.append(it).append('\n') }
-                    }
-                } catch (_: Throwable) {
-                }
-            }
-            out.start()
-            err.start()
-            val done = p.waitFor(8, java.util.concurrent.TimeUnit.SECONDS)
+            reader.start()
+            val done = proc.waitFor(8, TimeUnit.SECONDS)
             if (!done) {
-                p.destroy()
+                proc.destroyForcibly()
                 return "超时"
             }
-            out.join(800)
-            err.join(800)
+            reader.join(800)
             sb.toString().trim()
         } catch (e: Throwable) {
             "执行失败：" + e.message
+        } finally {
+            p?.let { runCatching { it.destroyForcibly() } }
         }
     }
 
@@ -63,49 +58,42 @@ class UserService : IUserService.Stub() {
         if (fd == null) return "没拿到安装包的文件描述符"
         var p: Process? = null
         try {
-            p = Runtime.getRuntime().exec(arrayOf("sh", "-c", "pm install -S " + size))
+            p = ProcessBuilder("sh", "-c", "pm install -S " + size)
+                .redirectErrorStream(true)
+                .start()
+            val proc = p
             val sb = StringBuilder()
-            val out = Thread {
+            val reader = Thread {
                 try {
-                    BufferedReader(InputStreamReader(p.inputStream)).use { r ->
+                    BufferedReader(InputStreamReader(proc.inputStream)).use { r ->
                         r.forEachLine { sb.append(it).append('\n') }
                     }
                 } catch (_: Throwable) {
                 }
             }
-            val err = Thread {
-                try {
-                    BufferedReader(InputStreamReader(p.errorStream)).use { r ->
-                        r.forEachLine { sb.append(it).append('\n') }
-                    }
-                } catch (_: Throwable) {
-                }
-            }
-            out.start()
-            err.start()
+            reader.start()
             var writeError = ""
             try {
                 FileInputStream(fd.fileDescriptor).use { input ->
-                    p.outputStream.use { sink -> input.copyTo(sink) }
+                    proc.outputStream.use { sink -> input.copyTo(sink) }
                 }
             } catch (e: Throwable) {
                 writeError = "写入 pm 失败：" + e.message
             }
             // 安装本身可能慢（要解压 + 刷 dex），给 3 分钟
-            val done = p.waitFor(180, TimeUnit.SECONDS)
+            val done = proc.waitFor(180, TimeUnit.SECONDS)
             if (!done) {
-                p.destroy()
+                proc.destroyForcibly()
                 return "超时"
             }
-            out.join(1_500)
-            err.join(1_500)
+            reader.join(1_500)
             val text = sb.toString().trim()
             return if (writeError.isBlank()) text else (writeError + "\n" + text).trim()
         } catch (e: Throwable) {
             return "执行失败：" + e.message
         } finally {
             runCatching { fd.close() }
-            p?.let { runCatching { it.destroy() } }
+            p?.let { runCatching { it.destroyForcibly() } }
         }
     }
 }

@@ -333,11 +333,7 @@ object PullBack {
     private fun tick(ctx: Context) = synchronized(gate) { tickLocked(ctx) }
 
     private fun tickLocked(ctx: Context) {
-        // 顺手检查 autopull*.log 上限（单次 stat，2MB×2 封顶）
-        dir(ctx)?.let { d ->
-            LogRotate.rotateIfNeeded(File(d, LOGFILE))
-            LogRotate.copyTruncateIfNeeded(File(d, RUNLOG))
-        }
+        // 日志轮转统一交由 watchdog.sh 单进程负责，避免 App 进程与看门狗并发 rotate/truncate 丢行
         val mode = ModeStore.get(ctx) ?: ModeStore.initial(ctx)
 
         // 离开 ADB 模式：显式把 Shizuku 的 UserService 解绑掉。
@@ -610,6 +606,12 @@ object PullBack {
      *
      * 文件是 App 能低成本读的，所以先读文件，最后才走通道跑 kill -0。
      */
+    /** 上次通过 su 跑 kill -0 复核 root 看门狗的时间戳（毫秒）；心跳新鲜时低频抽检，避免 20s 一次 su 耗电。 */
+    @Volatile
+    private var lastRootKill0At = 0L
+
+    private const val ROOT_KILL0_INTERVAL_MS = 5L * 60L * 1000L
+
     private fun aliveNow(d: File, st: State = readState(d)): Boolean {
         if (st.state != "running") return false
         if (!st.alive) return false
@@ -619,6 +621,17 @@ object PullBack {
         // 一个新进程（每次进程重启会多留一个 :shell 孤儿）。这种情况退一步只认心跳文件：
         // 心跳 2 个周期内刷过、state 还是 running，就当它活着；真异常会有别的路径去处理。
         if (st.channel != "root" && !ShizukuShell.bound) return true
+        // root 模式下看门狗每 PERIOD 秒写一次心跳；心跳新鲜时仅每 5 分钟做一次 su kill -0 复核，
+        // 把 20s 高频 su（4320 次/天）降到约 288 次/天，心跳超时仍会立刻触发拉起。
+        if (st.channel == "root") {
+            val now = System.currentTimeMillis()
+            if (lastRootKill0At > 0L && now - lastRootKill0At < ROOT_KILL0_INTERVAL_MS) {
+                return true
+            }
+            val ok = kill0(pid, st.channel)
+            if (ok) lastRootKill0At = now
+            return ok
+        }
         return kill0(pid, st.channel)
     }
 
