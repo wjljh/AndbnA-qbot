@@ -1,1 +1,14 @@
-{"assets":[{"browser_download_url":"https://github.com/wjljh/AndbnA-qbot/releases/download/v2.8.5/AndbnA-2.8.5-release.apk","name":"AndbnA-2.8.5-release.apk","size":26172008,"sha256":"a2fc102294c1205b744eca0a86df35e1ae5cbd827eecc0dffe90e9edee6ef39b"}],"body":"# AndbnA 2.8.5\n\n> 这一版加了群公告：开个开关，bot 就会记得本群公告，新朋友入群时还会顺嘴提醒一句。\n\n## 新增\n\n### 群公告\n- 群管理新增「让 bot 读群公告」开关，默认关闭；\n- 开启后 bot 会把本群公告与入群须知读进记忆，聊天时知道群里有什么规矩；\n- 对话被压缩后会自动再读一次，不会忘；\n- 新人入群时，欢迎之后会按各自人格的口吻顺带提醒一句看群公告。\n\n### 人格\n- 更新了内置人格的进群欢迎语（奥黛塔、哥伦比娅、桑多涅、沃雅妮莎、猫娘）。\n\n## 优化\n\n### 文案\n- Bot 编辑页与群配置里的「跟随全局」选项，折叠时只显示「跟随全局」，展开选择时才显示当前是开是关、是哪一档；\n","name":"AndbnA 2.8.5","published_at":"2026-12-20T13:07:50Z","tag_name":"v2.8.5"}
+{
+  "tag_name": "v2.8.6",
+  "name": "AndbnA 2.8.6",
+  "body": "# AndbnA 2.8.6\n\n> 这一版让你可以在私聊里指挥 bot：让它去某个群说一句话，或者给某个群留个交代。\n\n## 新增\n\n### 私聊控群\n- 私聊可控制群聊消息，如在私聊里说「帮我跟某群说一声……」，bot 会自己去那个群发出这条消息，并在私聊告诉你发没发出去；\n- 私聊里交代「让某群记住……」，会写进那个群的备注，bot 在群里聊天时知道这是你交代的，不会主动发出来；\n- 同一个群最多 30 条备注，重复内容会更新并置顶；\n- 交代的内容不会因为对话压缩而丢失；\n- 私聊也可以用 #群记 / #群记列表 / #群忘 管理群备注。\n\n### 群聊 @ 群友\n- bot 现在可以主动 @ 群里的某个人；重名或找不到人时不会乱 @。\n\n## 提示\n- 私聊里是「去群里说」还是「只让群里知道」，由 bot 按你的话判断；拿不准是哪个群时会先问你。\n",
+  "assets": [
+    {
+      "name": "AndbnA-2.8.6-release.apk",
+      "size": 26204772,
+      "browser_download_url": "https://github.com/wjljh/AndbnA-qbot/releases/download/v2.8.6/AndbnA-2.8.6-release.apk",
+      "sha256": "9930982627f3107aaccd9426dd1aee5bf78325dd45d04dd0173aa4027c373bc6"
+    }
+  ],
+  "published_at": "2026-12-20T14:58:25Z"
+}
