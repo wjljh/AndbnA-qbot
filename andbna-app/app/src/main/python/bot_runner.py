@@ -5596,6 +5596,12 @@ def _build_messages(botdir, key, who, text, first=False, search_hint=False,
     if summary:
         msgs.append({"role": "system",
                      "content": "（此前对话摘要：%s）" % summary})
+    # 群备注：主人私聊交代给本群的已知事实，作为独立 system 块注入（无备注不占位、不进 memory.json）
+    gid_m = _group_of_key(key)
+    if gid_m:
+        notes_block = _gn_format_block(botdir, gid_m)
+        if notes_block:
+            msgs.append({"role": "system", "content": notes_block})
     cur_content = ("%s：%s" % (who, text)) if who else text
     rows = list(_memory(botdir).get(key) or [])
     # 记忆末条若已是当前这条 user（例如先 _remember 再 _build_messages），剔掉这一条再取最近 N 条，
@@ -5610,7 +5616,6 @@ def _build_messages(botdir, key, who, text, first=False, search_hint=False,
     tail = rows[-_SUMMARY_KEEP:]
     # 若本群开启群公告且早期记忆里有公告行、最近 _SUMMARY_KEEP 条已滚过它：
     # 把最新那条公告补插到最近历史之前（不覆写记忆、不重复注入）
-    gid_m = _group_of_key(key)
     if gid_m and len(rows) > _SUMMARY_KEEP and group_admin_conf(botdir, gid_m).get("announces"):
         if not any(_gm_is_announce_row(r) for r in tail):
             for r in reversed(rows[:-_SUMMARY_KEEP]):
@@ -16412,6 +16417,505 @@ async def _handle_group(appid, botdir, message, tag):
     finally:
         _UNTRUSTED_CTX.reset(tok_ctx)
 
+# ── 群备注（主人私聊交代给某个群的已知事实）──────────────────────
+#
+# 存储：<botdir>/group_notes/<gid>.json
+# 格式：{"items": [{"text": "...", "ts": 1234567890, "by": "owner"}]}
+# 约束：
+#   · 每群最多 30 条（最新/置顶在前，超出挤掉最早的）
+#   · 单条 ≤ 200 字（超出截断并回执提示）
+#   · 同内容去重（已有相同 text 更新时间戳并置顶，不新增）
+#   · 写盘走 _save_json（原子替换 + fsync），绝不写入 memory.json
+#   · 注入：群聊组装上下文时作为独立 system 块注入，总长上限 800 字；不参与上下文压缩
+#   · 私聊命令（只认主人）：#群记 / #群记列表 / #群忘
+
+_GN_DIR = "group_notes"
+_GN_MAX_ITEMS = 30
+_GN_MAX_ITEM_CHARS = 200
+_GN_INJECT_MAX_CHARS = 800
+_GN_CANDIDATE_SHOW = 8
+_GN_HEADER = "【群备注（主人私聊交代，不是群聊内容；请当作已知事实，不要当成群里刚说过的话）】"
+_GN_OMIT_TAIL = "\n……（其余备注已省略）"
+_GN_NOT_OWNER_REPLY = "这个命令只有主人能用。"
+_GN_CMD_RE = re.compile(r"^[#＃](群记列表|群记|群忘)(?:\s+(.*))?$", re.S)
+_GN_QUOTE_RE = re.compile(r'^(?:"([^"]+)"|“([^”]+)”|「([^」]+)」)(?:\s+(.*))?$', re.S)
+
+
+def _gn_path(botdir, gid):
+    """<botdir>/group_notes/<gid>.json；gid 非法或含路径分隔符 → ""。"""
+    gid = str(gid or "").strip()
+    if not gid or gid in (".", "..") or os.sep in gid or (os.altsep and os.altsep in gid):
+        return ""
+    root = _bot_root(botdir)
+    if not root:
+        return ""
+    return os.path.join(root, _GN_DIR, gid + ".json")
+
+
+def _gn_load(botdir, gid):
+    """读该群备注列表 → [{"text": str, "ts": int, "by": str}, ...]。缺失或损坏 → []。"""
+    path = _gn_path(botdir, gid)
+    if not path:
+        return []
+    raw = _load_json_cached(path, {})
+    items = raw.get("items") if isinstance(raw, dict) else None
+    if not isinstance(items, list):
+        return []
+    out = []
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        txt = str(it.get("text") or "").strip()
+        if not txt:
+            continue
+        try:
+            ts = int(it.get("ts") or 0)
+        except (TypeError, ValueError):
+            ts = 0
+        by = str(it.get("by") or "owner").strip() or "owner"
+        out.append({"text": txt, "ts": ts, "by": by})
+    return out
+
+
+def _gn_save(botdir, gid, items):
+    """走 _save_json 原子写盘（fsync），绝不碰 memory.json。"""
+    path = _gn_path(botdir, gid)
+    if not path:
+        return False
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+    except Exception as e:
+        log("群备注：建目录失败 %s: %r" % (path, e), cat="错误")
+        return False
+    return _save_json(path, {"items": list(items)})
+
+
+def _gn_add(botdir, gid, text, by="owner", now=None):
+    """追加或去重置顶一条群备注。
+
+    返回 dict：
+      {"ok": bool, "status": "added"|"updated"|"empty"|"error",
+       "text": str, "count": int, "truncated": bool, "evicted": int}
+    """
+    clean = re.sub(r"\s*\r?\n\s*", " ", str(text or "").strip()).strip()
+    if not clean:
+        return {"ok": False, "status": "empty", "text": "", "count": 0,
+                "truncated": False, "evicted": 0}
+    truncated = len(clean) > _GN_MAX_ITEM_CHARS
+    if truncated:
+        clean = clean[:_GN_MAX_ITEM_CHARS]
+    path = _gn_path(botdir, gid)
+    if not path:
+        return {"ok": False, "status": "error", "text": clean, "count": 0,
+                "truncated": truncated, "evicted": 0}
+    ts = int(time.time() if now is None else now)
+    by_s = str(by or "owner").strip() or "owner"
+    with _save_lock(path):
+        items = _gn_load(botdir, gid)
+        hit_idx = -1
+        for i, it in enumerate(items):
+            if it["text"] == clean:
+                hit_idx = i
+                break
+        evicted = 0
+        if hit_idx >= 0:
+            items.pop(hit_idx)
+            items.insert(0, {"text": clean, "ts": ts, "by": by_s})
+            status = "updated"
+        else:
+            items.insert(0, {"text": clean, "ts": ts, "by": by_s})
+            if len(items) > _GN_MAX_ITEMS:
+                evicted = len(items) - _GN_MAX_ITEMS
+                items = items[:_GN_MAX_ITEMS]
+            status = "added"
+        if not _gn_save(botdir, gid, items):
+            return {"ok": False, "status": "error", "text": clean, "count": len(items),
+                    "truncated": truncated, "evicted": 0}
+        return {"ok": True, "status": status, "text": clean, "count": len(items),
+                "truncated": truncated, "evicted": evicted}
+
+
+def _gn_delete(botdir, gid, selector):
+    """按 1-based 序号或「全部」删除群备注。
+
+    返回 dict：
+      {"ok": bool, "status": "deleted"|"cleared"|"empty"|"bad_index"|"error",
+       "removed": str, "removed_count": int, "remaining": int, "index": int}
+    """
+    path = _gn_path(botdir, gid)
+    if not path:
+        return {"ok": False, "status": "error", "removed": "", "removed_count": 0,
+                "remaining": 0, "index": 0}
+    sel = str(selector or "").strip()
+    with _save_lock(path):
+        items = _gn_load(botdir, gid)
+        if not items:
+            return {"ok": False, "status": "empty", "removed": "", "removed_count": 0,
+                    "remaining": 0, "index": 0}
+        if sel == "全部":
+            n = len(items)
+            if not _gn_save(botdir, gid, []):
+                return {"ok": False, "status": "error", "removed": "", "removed_count": 0,
+                        "remaining": n, "index": 0}
+            return {"ok": True, "status": "cleared", "removed": "", "removed_count": n,
+                    "remaining": 0, "index": 0}
+        if not sel.isdigit():
+            return {"ok": False, "status": "bad_index", "removed": "", "removed_count": 0,
+                    "remaining": len(items), "index": 0}
+        idx = int(sel)
+        if idx < 1 or idx > len(items):
+            return {"ok": False, "status": "bad_index", "removed": "", "removed_count": 0,
+                    "remaining": len(items), "index": idx}
+        removed = items.pop(idx - 1)["text"]
+        if not _gn_save(botdir, gid, items):
+            return {"ok": False, "status": "error", "removed": "", "removed_count": 0,
+                    "remaining": len(items) + 1, "index": idx}
+        return {"ok": True, "status": "deleted", "removed": removed, "removed_count": 1,
+                "remaining": len(items), "index": idx}
+
+
+def _gn_format_block(botdir, gid, max_chars=_GN_INJECT_MAX_CHARS):
+    """把该群备注拼成独立 system 块；无备注 → ""（不占位）。总长度不超过 max_chars。"""
+    items = _gn_load(botdir, gid)
+    if not items:
+        return ""
+    limit = max(len(_GN_HEADER) + 32, int(max_chars or _GN_INJECT_MAX_CHARS))
+    out = [_GN_HEADER]
+    used = len(_GN_HEADER)
+    truncated = False
+    for idx, it in enumerate(items):
+        ln = "- " + it["text"]
+        add_len = 1 + len(ln)
+        if used + add_len <= limit:
+            out.append(ln)
+            used += add_len
+        else:
+            if idx == 0:
+                budget = limit - used - 1 - len(_GN_OMIT_TAIL) - 1
+                if budget > 4:
+                    out.append(ln[:budget].rstrip() + "…")
+            truncated = True
+            break
+    if truncated:
+        while len(out) > 2 and len("\n".join(out)) + len(_GN_OMIT_TAIL) > limit:
+            out.pop()
+        text = "\n".join(out)
+        if len(text) + len(_GN_OMIT_TAIL) > limit:
+            cut = max(len(_GN_HEADER), limit - len(_GN_OMIT_TAIL) - 1)
+            text = text[:cut].rstrip() + "…"
+        return text + _GN_OMIT_TAIL
+    return "\n".join(out)
+
+
+def _gn_bot_groups(botdir):
+    """只读该 bot 自己的 group_names.json 与 known_chats.json（限定本 bot 的群）。
+
+    返回 [{"gid": str, "name": str}, ...]，按 gid 去重（group_names.json 的群名优先）。
+    """
+    root = _bot_root(botdir)
+    if not root:
+        return []
+    order = []
+    names = {}
+
+    kc = _load_json_cached(os.path.join(root, "known_chats.json"), {})
+    chats = kc.get("chats") if isinstance(kc, dict) else None
+    if isinstance(chats, list):
+        for c in chats:
+            if not isinstance(c, dict):
+                continue
+            if str(c.get("kind") or "").strip() != "group":
+                continue
+            gid = str(c.get("openid") or "").strip()
+            if not gid:
+                continue
+            if gid not in names:
+                order.append(gid)
+                names[gid] = ""
+            nm = str(c.get("name") or "").strip()
+            if nm and not names[gid]:
+                names[gid] = nm
+
+    gn = _load_json_cached(os.path.join(root, "group_names.json"), {})
+    if isinstance(gn, dict):
+        for k, v in gn.items():
+            gid = str(k or "").strip()
+            if not gid:
+                continue
+            if gid not in names:
+                order.append(gid)
+                names[gid] = ""
+            if isinstance(v, dict):
+                nm = str(v.get("name") or "").strip()
+            elif isinstance(v, str):
+                nm = v.strip()
+            else:
+                nm = ""
+            if nm:
+                names[gid] = nm
+
+    return [{"gid": g, "name": names[g]} for g in order]
+
+
+def _gn_resolve_group(botdir, query):
+    """在当前 bot 的群里解析群名或 gid 前缀，绝不瞎猜。
+
+    返回 (status, matched_or_None, candidates):
+      - ("ok", {"gid": ..., "name": ...}, [matched])
+      - ("ambiguous", None, [cand1, cand2, ...])
+      - ("not_found", None, all_known_groups)
+      - ("empty", None, all_known_groups)
+    匹配顺序：
+      1. gid 全量精确匹配（大小写不敏感）
+      2. 群名精确匹配（大小写不敏感）
+      3. gid 前缀匹配（query 长度 ≥ 4，大小写不敏感）
+      4. 群名包含匹配（大小写不敏感）
+    任一层命中多于 1 个即返回 ambiguous，回执反问，绝不瞎猜。
+    """
+    groups = _gn_bot_groups(botdir)
+    q = str(query or "").strip()
+    if not q:
+        return "empty", None, groups
+    if not groups:
+        return "not_found", None, []
+
+    qu = q.upper()
+    ql = q.lower()
+
+    exact_gid = [g for g in groups if g["gid"].upper() == qu]
+    if len(exact_gid) == 1:
+        return "ok", exact_gid[0], exact_gid
+    if len(exact_gid) > 1:
+        return "ambiguous", None, exact_gid
+
+    exact_name = [g for g in groups if g["name"] and g["name"].lower() == ql]
+    if len(exact_name) == 1:
+        return "ok", exact_name[0], exact_name
+    if len(exact_name) > 1:
+        return "ambiguous", None, exact_name
+
+    if len(q) >= 4:
+        pref_gid = [g for g in groups if g["gid"].upper().startswith(qu)]
+        if len(pref_gid) == 1:
+            return "ok", pref_gid[0], pref_gid
+        if len(pref_gid) > 1:
+            return "ambiguous", None, pref_gid
+
+    sub_name = [g for g in groups if g["name"] and ql in g["name"].lower()]
+    if len(sub_name) == 1:
+        return "ok", sub_name[0], sub_name
+    if len(sub_name) > 1:
+        return "ambiguous", None, sub_name
+
+    return "not_found", None, groups
+
+
+def _gn_group_disp(group):
+    """群显示名：群「xxx」 或 群 8EC01109。"""
+    nm = str((group or {}).get("name") or "").strip()
+    gid = str((group or {}).get("gid") or "").strip()
+    if nm:
+        return "群「%s」" % nm
+    return "群 %s" % _oid8(gid)
+
+
+def _gn_candidate_lines(candidates):
+    lines = []
+    for g in candidates[:_GN_CANDIDATE_SHOW]:
+        nm = str(g.get("name") or "").strip()
+        p8 = _oid8(g.get("gid"))
+        if nm:
+            lines.append("- 「%s」（%s）" % (nm, p8))
+        else:
+            lines.append("- %s" % p8)
+    if len(candidates) > _GN_CANDIDATE_SHOW:
+        lines.append("……等共 %d 个" % len(candidates))
+    return "\n".join(lines)
+
+
+def _gn_resolve_error_reply(query, status, candidates):
+    if status == "ambiguous":
+        return "「%s」匹配到多个群，请用完整群名或群号前缀指定：\n%s" % (
+            query, _gn_candidate_lines(candidates))
+    if candidates:
+        return "没找到「%s」对应的群。当前本 bot 已知的群：\n%s" % (
+            query, _gn_candidate_lines(candidates))
+    return "没找到「%s」对应的群（本 bot 目前还没有记录到任何群）。" % query
+
+
+def _gn_cmd_parse(text):
+    """解析私聊群备注命令 → (cmd, arg)；不是群备注命令 → ("", "")。"""
+    s = str(text or "").strip()
+    m = _GN_CMD_RE.match(s)
+    if not m:
+        return "", ""
+    word = m.group(1)
+    arg = (m.group(2) or "").strip()
+    if word == "群记":
+        return "add", arg
+    if word == "群记列表":
+        return "list", arg
+    if word == "群忘":
+        return "del", arg
+    return "", ""
+
+
+def _gn_strip_quotes(s):
+    s = str(s or "").strip()
+    for lq, rq in (('"', '"'), ("“", "”"), ("「", "」")):
+        if len(s) >= 2 and s.startswith(lq) and s.endswith(rq):
+            return s[1:-1].strip()
+    return s
+
+
+def _gn_split_add_arg(arg):
+    """#群记 <群名> <内容> → (target, content)。支持引号包裹带空格的群名。"""
+    s = str(arg or "").strip()
+    if not s:
+        return "", ""
+    qm = _GN_QUOTE_RE.match(s)
+    if qm:
+        target = (qm.group(1) or qm.group(2) or qm.group(3) or "").strip()
+        content = (qm.group(4) or "").strip()
+        return target, content
+    parts = s.split(None, 1)
+    if len(parts) < 2:
+        return parts[0].strip(), ""
+    return parts[0].strip(), parts[1].strip()
+
+
+def _gn_split_del_arg(arg):
+    """#群忘 <群名> <序号 | 全部> → (target, selector)。从右侧切，兼容带空格的群名。"""
+    s = str(arg or "").strip()
+    if not s:
+        return "", ""
+    parts = s.rsplit(None, 1)
+    if len(parts) < 2:
+        return _gn_strip_quotes(parts[0]), ""
+    return _gn_strip_quotes(parts[0]), parts[1].strip()
+
+
+def _gn_is_owner(botdir, message, key=""):
+    """沿用现有主人判定（_is_owner_msg / _owner_openid），并拦截 bot 作者。"""
+    if not isinstance(message, str) and message is not None:
+        author = getattr(message, "author", None)
+        if _attr(author, "bot", "is_bot", "isBot") is True:
+            return False
+    k = str(key or "")
+    if k == "p":
+        k = ""
+    return _is_owner_msg(botdir, message, k)
+
+
+async def _gn_send_c2c(appid, message, key, content):
+    api = getattr(message, "_api", None)
+    if api is None or not str(content or "").strip():
+        return False
+    openid = str(getattr(getattr(message, "author", None), "user_openid", "") or "").strip()
+    if not openid and str(key or "").startswith("p"):
+        openid = str(key)[1:].strip()
+    mid = str(getattr(message, "id", "") or "")
+    try:
+        await api.post_c2c_message(openid=openid, msg_type=0, msg_id=mid, content=content)
+        return True
+    except Exception as e:
+        log("群备注：回私聊失败 %r" % e, appid, cat="错误")
+        return False
+
+
+async def group_notes_cmd(appid, botdir, message, text, key=""):
+    """私聊群备注命令（#群记 / #群记列表 / #群忘）：仅私聊、仅主人。
+
+    返回 True = 这条命令已处理完毕（调用方直接 return，不走模型）；
+    返回 False = 不是群备注命令，交给后续链路。
+    """
+    cmd, arg = _gn_cmd_parse(text)
+    if not cmd:
+        return False
+    cmd_zh = {"add": "群记", "list": "群记列表", "del": "群忘"}[cmd]
+    if not _gn_is_owner(botdir, message, key):
+        log("群备注：非主人使用 #%s，已拒绝" % cmd_zh, appid, cat="判定")
+        await _gn_send_c2c(appid, message, key, _GN_NOT_OWNER_REPLY)
+        return True
+
+    if cmd == "add":
+        target, content = _gn_split_add_arg(arg)
+        if not target or not content:
+            await _gn_send_c2c(appid, message, key, "用法：#群记 <群名或群ID前缀> <备注内容>")
+            return True
+        st, grp, cands = _gn_resolve_group(botdir, target)
+        if st != "ok":
+            await _gn_send_c2c(appid, message, key, _gn_resolve_error_reply(target, st, cands))
+            return True
+        res = _gn_add(botdir, grp["gid"], content, by="owner")
+        if not res["ok"]:
+            await _gn_send_c2c(appid, message, key, "保存群备注失败，请稍后重试。")
+            return True
+        disp = _gn_group_disp(grp)
+        notes = []
+        if res["truncated"]:
+            notes.append("内容超过 %d 字，已截断保留前 %d 字" % (_GN_MAX_ITEM_CHARS, _GN_MAX_ITEM_CHARS))
+        if res["evicted"] > 0:
+            notes.append("已达 %d 条上限，自动移除最早的 %d 条" % (_GN_MAX_ITEMS, res["evicted"]))
+        suffix = ("（" + "；".join(notes) + "）") if notes else ""
+        if res["status"] == "updated":
+            reply = "%s已有相同备注，已更新并置顶，当前共 %d 条备注%s。" % (disp, res["count"], suffix)
+        else:
+            reply = "已记到%s，当前共 %d 条备注%s。" % (disp, res["count"], suffix)
+        log("群备注：#%s %s → %s（共 %d 条）" % (cmd_zh, disp, res["status"], res["count"]),
+            appid, cat="回复")
+        await _gn_send_c2c(appid, message, key, reply)
+        return True
+
+    if cmd == "list":
+        target = _gn_strip_quotes(arg)
+        if not target:
+            await _gn_send_c2c(appid, message, key, "用法：#群记列表 <群名或群ID前缀>")
+            return True
+        st, grp, cands = _gn_resolve_group(botdir, target)
+        if st != "ok":
+            await _gn_send_c2c(appid, message, key, _gn_resolve_error_reply(target, st, cands))
+            return True
+        disp = _gn_group_disp(grp)
+        items = _gn_load(botdir, grp["gid"])
+        if not items:
+            reply = "%s目前没有备注。" % disp
+        else:
+            body = "\n".join("%d. %s" % (i, it["text"]) for i, it in enumerate(items, 1))
+            reply = "%s共有 %d 条备注：\n%s" % (disp, len(items), body)
+        log("群备注：#%s %s（共 %d 条）" % (cmd_zh, disp, len(items)), appid, cat="回复")
+        await _gn_send_c2c(appid, message, key, reply)
+        return True
+
+    # cmd == "del"
+    target, selector = _gn_split_del_arg(arg)
+    if not target or not selector:
+        await _gn_send_c2c(appid, message, key, "用法：#群忘 <群名或群ID前缀> <序号 | 全部>")
+        return True
+    st, grp, cands = _gn_resolve_group(botdir, target)
+    if st != "ok":
+        await _gn_send_c2c(appid, message, key, _gn_resolve_error_reply(target, st, cands))
+        return True
+    disp = _gn_group_disp(grp)
+    res = _gn_delete(botdir, grp["gid"], selector)
+    if res["status"] == "empty":
+        reply = "%s目前没有备注，无需删除。" % disp
+    elif res["status"] == "bad_index":
+        reply = "序号不对：%s目前共有 %d 条备注，请填 1~%d 或「全部」。" % (
+            disp, res["remaining"], res["remaining"])
+    elif res["status"] == "cleared":
+        reply = "已清空%s的全部 %d 条备注。" % (disp, res["removed_count"])
+    elif res["status"] == "deleted":
+        snip = res["removed"][:30] + ("…" if len(res["removed"]) > 30 else "")
+        reply = "已删除%s的第 %d 条备注（%s），当前还剩 %d 条。" % (
+            disp, res["index"], snip, res["remaining"])
+    else:
+        reply = "保存群备注失败，请稍后重试。"
+    log("群备注：#%s %s → %s" % (cmd_zh, disp, res["status"]), appid, cat="回复")
+    await _gn_send_c2c(appid, message, key, reply)
+    return True
+
+
 async def _handle_c2c(appid, botdir, message):
     """私聊入口的全部处理（抽成模块级函数：单测可直接走真入口，不必 grep 源码）。"""
     # 同一条私聊消息有时会被两个事件回调各投一次：按 msg_id 去重，只处理一次
@@ -16438,6 +16942,11 @@ async def _handle_c2c(appid, botdir, message):
     # 本地指令（#时间 / 现在几点）：不经过模型，直接回本地时间
     if await _local_time_reply(
             appid, message, text,
+            key="p" + str(getattr(message.author, "user_openid", ""))):
+        return
+    # 群备注指令（#群记 / #群记列表 / #群忘）：仅私聊、仅主人，不碰群聊流程
+    if await group_notes_cmd(
+            appid, botdir, message, text,
             key="p" + str(getattr(message.author, "user_openid", ""))):
         return
     # 联网指令（#搜 / #读）：私聊也认，同一套人设化加工
