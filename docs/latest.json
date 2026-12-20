@@ -1,14 +1,1 @@
-{
-  "tag_name": "v2.8.5",
-  "name": "AndbnA 2.8.5",
-  "body": "# AndbnA 2.8.5\n\n> 这一版加了群公告：开个开关，bot 就会记得本群公告，新朋友入群时还会顺嘴提醒一句。\n\n## 新增\n\n### 群公告\n- 群管理新增「让 bot 读群公告」开关，默认关闭；\n- 开启后 bot 会把本群公告与入群须知读进记忆，聊天时知道群里有什么规矩；\n- 对话被压缩后会自动再读一次，不会忘；\n- 新人入群时，欢迎之后会按各自人格的口吻顺带提醒一句看群公告。\n\n### 人格\n- 更新了内置人格的进群欢迎语（奥黛塔、哥伦比娅、桑多涅、沃雅妮莎、猫娘）。\n\n## 优化\n\n### 文案\n- Bot 编辑页与群配置里的「跟随全局」选项，折叠时只显示「跟随全局」，展开选择时才显示当前是开是关、是哪一档；\n",
-  "assets": [
-    {
-      "name": "AndbnA-2.8.5-release.apk",
-      "size": 26172008,
-      "browser_download_url": "https://github.com/wjljh/AndbnA-qbot/releases/download/v2.8.5/AndbnA-2.8.5-release.apk",
-      "sha256": "a2fc102294c1205b744eca0a86df35e1ae5cbd827eecc0dffe90e9edee6ef39b"
-    }
-  ],
-  "published_at": "2026-12-20T13:07:50Z"
-}
+{"assets":[{"browser_download_url":"https://github.com/wjljh/AndbnA-qbot/releases/download/v2.8.5/AndbnA-2.8.5-release.apk","name":"AndbnA-2.8.5-release.apk","size":26172008,"sha256":"a2fc102294c1205b744eca0a86df35e1ae5cbd827eecc0dffe90e9edee6ef39b"}],"body":"# AndbnA 2.8.5\n\n> 这一版加了群公告：开个开关，bot 就会记得本群公告，新朋友入群时还会顺嘴提醒一句。\n\n## 新增\n\n### 群公告\n- 群管理新增「让 bot 读群公告」开关，默认关闭；\n- 开启后 bot 会把本群公告与入群须知读进记忆，聊天时知道群里有什么规矩；\n- 对话被压缩后会自动再读一次，不会忘；\n- 新人入群时，欢迎之后会按各自人格的口吻顺带提醒一句看群公告。\n\n### 人格\n- 更新了内置人格的进群欢迎语（奥黛塔、哥伦比娅、桑多涅、沃雅妮莎、猫娘）。\n\n## 优化\n\n### 文案\n- Bot 编辑页与群配置里的「跟随全局」选项，折叠时只显示「跟随全局」，展开选择时才显示当前是开是关、是哪一档；\n","name":"AndbnA 2.8.5","published_at":"2026-12-20T13:07:50Z","tag_name":"v2.8.5"}
