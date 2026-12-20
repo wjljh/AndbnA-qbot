@@ -19,8 +19,8 @@ android {
         // 6 位 versionCode 方案（与 local/Updater.kt 的 versionCodeOf 同步）：
         // 正式版 = major*100000 + minor*10000 + patch*1000（如 2.8.0 → 280000）
         // 预发布 = 该正式版基值 - (10 - n)（如 2.8.0-pre1 → 279991）
-        versionCode = 280000
-        versionName = "2.8.0"
+        versionCode = 285000
+        versionName = "2.8.5"
 
         // Chaquopy 版本：插件版本就是运行时依赖（com.chaquo.python.runtime:chaquopy_java）的版本，
         // 从根构建脚本的插件声明里读，避免在源码里再抄一份常量。
