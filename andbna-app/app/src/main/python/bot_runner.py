@@ -16550,11 +16550,22 @@ _GN_TAG_ANY_RE = re.compile(
     r"""</?\s*group_note\b(?:"[^"]*"|'[^']*'|[^>"'])*/?\s*>""",
     re.I | re.S,
 )
+_GS_TAG_RE = re.compile(
+    r"""<\s*group_send\b((?:"[^"]*"|'[^']*'|[^>"'])*)>(.*?)</\s*group_send\s*>""",
+    re.I | re.S,
+)
+_GS_TAG_ANY_RE = re.compile(
+    r"""</?\s*group_send\b(?:"[^"]*"|'[^']*'|[^>"'])*/?\s*>""",
+    re.I | re.S,
+)
+_GS_AT_TAG_RE = re.compile(r"</?\s*at\b[^>]*>", re.I)
+_GS_MAX_CHARS = _GN_MAX_ITEM_CHARS
 _GN_ATTR_RE = re.compile(
     r"""([a-z_][a-z0-9_]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'/>]+))""",
     re.I,
 )
 _gn_pending = contextvars.ContextVar("andbna_gn_pending", default=None)
+_gs_pending = contextvars.ContextVar("andbna_gs_pending", default=None)
 _c2c_owner_ctx = contextvars.ContextVar("andbna_c2c_owner", default=None)
 
 
@@ -16565,17 +16576,28 @@ def _gn_pending_take():
     return items
 
 
+def _gs_pending_take():
+    """取出并清空本轮私聊 _reply 摘出的 <group_send> 列表；没有时返回 None。"""
+    items = _gs_pending.get()
+    _gs_pending.set(None)
+    return items
+
+
 def _gn_c2c_hint(botdir):
-    """主人私聊时的自然语言群备注能力提示（独立 system 块；不推 # 命令，可只写标签不回正文）。"""
+    """主人私聊时的自然语言群备注与群代发能力提示（独立 system 块；不推 # 命令）。"""
     groups = _gn_bot_groups(botdir)
     lines = [
-        "【群备注交代能力（仅主人私聊可用）】",
-        "当主人让你给某个群记件事、交代指令、留话、提醒或转告信息时，由你自行总结成简短明确的一句话，输出标记：",
+        "【群备注与群代发能力（仅主人私聊可用）】",
+        "你有两个面向群聊的标记，按主人意图区分使用：",
+        "1) 主人只是让群里「知道/记住」某件事或交代规则（不用立刻发到群里）→ 输出：",
         '<group_note group="群名">你总结给群里记住的那句话</group_note>',
+        "2) 主人让你「去某个群说一句/通知/提醒/转告/发句话」（会真的发到群里）→ 输出：",
+        '<group_send group="群名">要直接发到群里的话</group_send>',
+        "（<group_send> 会立刻以你的身份发一条消息到该群，并顺带写入该群备注，不需要再重复写同内容的 <group_note>。）",
         "规则：",
         "- 标记在发给主人前会自动剥离，绝不要向主人解释或复述标记；",
-        "- 记完一定要用一句话回主人（例如「记下了，已记到测试群」），让主人知道办没办成；不要只输出标记不说话（没写正文时系统会替你发一条回执）；",
-        "- 群名尽量写已知群名或群号前缀；拿不准是哪个群就先简短问主人，不要瞎写标记。",
+        "- 记完一定要用一句话回主人（例如「记下了，已记到测试群」或「已替你去测试群说了」），让主人知道办没办成；不要只输出标记不说话（没写正文时系统会替你发一条回执）；",
+        "- 群名尽量写已知群名或群号前缀；拿不准是哪个群就先简短问主人，不要瞎写标记、更不要瞎发。",
     ]
     if groups:
         glist = "、".join(
@@ -16695,6 +16717,203 @@ def _gn_receipt_text(results):
             lines.append("群备注没写全（缺群名或内容），没记下。")
         else:
             lines.append("记到「%s」失败了，请稍后再试。" % target)
+    return chr(10).join(lines)
+
+
+def _gs_parse_tags(text):
+    """解析并剥离回复里的 <group_send group="...">...</group_send> 标记 → (剥离后的正文, 条目列表)。
+
+    每条为 {"group": str, "text": str, "raw": str}；残留半截标签也一律剥掉，绝不露给用户。
+    """
+    s = str(text or "")
+    if not s or not _GS_TAG_ANY_RE.search(s):
+        return s, []
+    sends = []
+    for m in _GS_TAG_RE.finditer(s):
+        attrs = {}
+        for am in _GN_ATTR_RE.finditer(m.group(1) or ""):
+            k = str(am.group(1) or "").strip().lower()
+            v = (am.group(2) if am.group(2) is not None
+                 else (am.group(3) if am.group(3) is not None else (am.group(4) or "")))
+            if k:
+                attrs[k] = str(v).strip()
+        group = _gn_strip_quotes(attrs.get("group") or attrs.get("target") or "")
+        body = re.sub(r"\s*\r?\n\s*", " ", str(m.group(2) or "").strip()).strip()
+        sends.append({"group": group, "text": body, "raw": m.group(0)})
+    clean = _GS_TAG_RE.sub("", s)
+    if _GS_TAG_ANY_RE.search(clean):
+        clean = _GS_TAG_ANY_RE.sub("", clean)
+    clean = re.sub(r"[ \t]+\n", "\n", clean)
+    clean = re.sub(r"\n{3,}", "\n\n", clean).strip()
+    return clean, sends
+
+
+def _gs_sanitize_content(text, limit=_GS_MAX_CHARS):
+    """安全清洗 <group_send> 正文：剥除内部标记与 ⟦AT…⟧，再走群回复出站清洗与超长截断。
+
+    返回 (清洗后的纯文本, 是否截断)。
+    """
+    s = str(text or "")
+    if not s.strip():
+        return "", False
+    # 剥除所有内部控制标签与占位符（不发出任何内部标记）
+    s = _strip_recall_marks(s)
+    s = _strip_search_marks(s)
+    s = _STICKER_ANY_RE.sub("", s)
+    s = _GM_PUNISH_TAG_RE.sub("", s)
+    s = _GN_TAG_RE.sub("", s)
+    s = _GN_TAG_ANY_RE.sub("", s)
+    s = _GS_TAG_RE.sub("", s)
+    s = _GS_TAG_ANY_RE.sub("", s)
+    s = _MULTI_SPLIT_RE.sub(" ", s)
+    s = _AT_SLOT_RE.sub("", s)
+    s = _AT_ANY_RE.sub("", s)
+    # 普通文本 msg_type=0 不渲染 <at>：剥掉 <at>/</at> 外壳，保留称呼文本、不漏标签
+    s = _GS_AT_TAG_RE.sub("", s)
+    s = _redact_secrets(s)
+    s = sanitize_reply(s)
+    if not s:
+        return "", False
+    full = _clean_reply(s, limit=10**9)
+    if not full:
+        return "", False
+    truncated = len(full) > limit
+    out = _clean_reply(full, limit=limit) if truncated else full
+    return out, truncated
+
+
+async def _gs_post_group_text(api, appid, botdir, gid, content):
+    """主动向目标群发送一条普通文本（msg_type=0，不带私聊 msg_id，沿用 _next_msg_seq 冲突重试）。"""
+    if api is None:
+        raise RuntimeError("没有可用的发送接口")
+    seq_key = "gs:" + str(gid)
+    seq = _next_msg_seq(appid, seq_key)
+    kw = {"group_openid": str(gid), "msg_type": 0, "content": content, "msg_seq": seq}
+    glabel = _group_label(botdir, gid)
+    try:
+        resp = await api.post_group_message(**kw)
+    except Exception as e:
+        if not _is_msgseq_dup(e):
+            raise
+        new_seq = _next_msg_seq(appid, seq_key)
+        log("群代发重试：msgseq 冲突，换 seq 重试（%s｜%d → %d）"
+            % (glabel, seq, new_seq), appid, cat="回复")
+        kw["msg_seq"] = new_seq
+        resp = await api.post_group_message(**kw)
+    _note_sent(appid, str(gid), content)
+    _gm_note_sent(appid, str(gid), _gm_resp_id(resp), botdir)
+    log("群代发→%s：%s（%d 字）" % (glabel, _snip(content), len(content)),
+        appid, cat="回复")
+    return resp
+
+
+async def _gs_exec_tags(appid, botdir, message, key, sends, already_noted=None):
+    """校验主人身份 → 解析群名 → 安全清洗 → 真发群消息 → 顺带写入同内容群备注。"""
+    if not sends:
+        return []
+    if not (str(key or "").startswith("p") and _gn_is_owner(botdir, message, key)):
+        log("群代发：非主人私聊，忽略 <group_send> 标记（%d 条）" % len(sends),
+            appid, cat="判定")
+        return []
+    api = getattr(message, "_api", None)
+    if api is None:
+        with _lock:
+            cli = (_bots.get(appid) or {}).get("client")
+        api = getattr(cli, "api", None) if cli is not None else None
+    noted_keys = set(already_noted or ())
+    results = []
+    for item in sends:
+        target = str((item or {}).get("group") or "").strip()
+        raw_content = str((item or {}).get("text") or "").strip()
+        if not target or not raw_content:
+            log("群代发：<group_send> 缺少群名或内容，跳过（group=%r）" % target,
+                appid, cat="判定", lv="detail")
+            results.append({"ok": False, "status": "empty", "group": target, "text": raw_content})
+            continue
+        st, grp, cands = _gn_resolve_group(botdir, target)
+        if st != "ok":
+            log("群代发：<group_send> 群名解析失败（group=%r｜status=%s），未发送" % (target, st),
+                appid, cat="判定")
+            results.append({"ok": False, "status": st, "group": target, "text": raw_content,
+                            "candidates": cands})
+            continue
+        disp = _gn_group_disp(grp)
+        clean_text, truncated = _gs_sanitize_content(raw_content)
+        if not clean_text:
+            log("群代发：%s 正文安全清洗后为空，跳过发送" % disp, appid, cat="判定")
+            results.append({"ok": False, "status": "sanitized_empty", "gid": grp["gid"],
+                            "group": grp, "text": ""})
+            continue
+        try:
+            await _gs_post_group_text(api, appid, botdir, grp["gid"], clean_text)
+        except Exception as e:
+            brief = _err_brief(e)
+            log("群代发：发到%s失败（%s）" % (disp, brief), appid, cat="错误",
+                detail="群代发：发到%s失败：%r" % (disp, e))
+            results.append({
+                "ok": False,
+                "status": "send_failed",
+                "gid": grp["gid"],
+                "group": grp,
+                "text": clean_text,
+                "truncated": truncated,
+                "error": brief,
+            })
+            continue
+        # 发送成功：顺带写入同内容群备注，让群内 bot 知晓这是主人让说的（同轮已写过同内容则不重复叠加）
+        nkey = (grp["gid"], clean_text)
+        noted = False
+        if nkey not in noted_keys:
+            nres = _gn_add(botdir, grp["gid"], clean_text, by="owner")
+            noted = bool(nres.get("ok"))
+            if noted:
+                noted_keys.add(nkey)
+                log("群备注：群代发顺带写入 %s → %s（共 %d 条）"
+                    % (disp, nres["status"], nres["count"]), appid, cat="回复", lv="detail")
+        else:
+            noted = True
+        results.append({
+            "ok": True,
+            "status": "sent",
+            "gid": grp["gid"],
+            "group": grp,
+            "text": clean_text,
+            "truncated": truncated,
+            "noted": noted,
+        })
+    return results
+
+
+def _gs_receipt_text(results):
+    """主人私聊让 bot 去群里发消息后的回执：说清发没发成、发到了哪个群或失败原因。"""
+    lines = []
+    for r in results or []:
+        grp = r.get("group") if isinstance(r.get("group"), dict) else {}
+        disp = _gn_group_disp(grp) if grp else ("「%s」" % str(r.get("group") or ""))
+        if r.get("ok"):
+            tail = ("（内容超过 %d 字，已截断）" % _GS_MAX_CHARS) if r.get("truncated") else ""
+            lines.append("已替你发到%s：%s%s"
+                         % (disp, str(r.get("text") or "")[:60], tail))
+            continue
+        status = r.get("status")
+        target = str(r.get("group") or "")
+        if status == "ambiguous":
+            cands = ([c for c in (r.get("candidates") or []) if isinstance(c, dict)])[:4]
+            names = "、".join(_gn_group_disp(c) for c in cands) or "多个群"
+            lines.append("「%s」匹配到 %s，没发出去；请用完整群名或群号前缀再说一次。"
+                         % (target, names))
+        elif status in ("not_found", "notfound"):
+            lines.append("没找到「%s」对应的群，没发出去。" % target)
+        elif status == "empty":
+            lines.append("要发到群里的话没写全（缺群名或内容），没发出去。")
+        elif status == "sanitized_empty":
+            lines.append("要发到%s的内容清洗后为空，没发出去。" % disp)
+        else:
+            err = str(r.get("error") or "").strip()
+            if err:
+                lines.append("发到%s失败了（%s）。" % (disp, err))
+            else:
+                lines.append("发到%s失败了，请稍后再试。" % disp)
     return chr(10).join(lines)
 
 
@@ -17239,28 +17458,68 @@ async def _handle_c2c(appid, botdir, message):
         parts = _reply_parts_take()
         pend = _sticker_take()
         gn_items = _gn_pending_take()
+        gs_items = _gs_pending_take()
         gn_res = _gn_exec_tags(appid, botdir, message, pkey, gn_items) if gn_items else []
+        gn_noted_keys = {
+            (r["gid"], r["text"]) for r in gn_res if r.get("ok") and r.get("gid")
+        }
+        gs_res = (await _gs_exec_tags(
+            appid, botdir, message, pkey, gs_items, already_noted=gn_noted_keys
+        )) if gs_items else []
         lost = "id 不在候选" if (not pend and _sticker_lost.get()) else ""
         segs = parts if parts else ([say] if say else [])
+        gs_fail = [r for r in gs_res if not r.get("ok")]
         if not segs and not pend:
-            ok_notes = [r for r in gn_res if r.get("ok")]
+            rec_parts = []
+            ok_sends = [r for r in gs_res if r.get("ok")]
+            gs_ok_keys = {(r["gid"], r["text"]) for r in ok_sends if r.get("gid")}
+            if ok_sends:
+                rec_parts.append("（已替主人发到%s）" % "；".join(
+                    "%s：%s" % (_gn_group_disp(r["group"]), r["text"][:40])
+                    for r in ok_sends[:3]
+                ))
+            ok_notes = [
+                r for r in gn_res
+                if r.get("ok") and (r.get("gid"), r.get("text")) not in gs_ok_keys
+            ]
             if ok_notes:
-                note_rec = "（已记给%s）" % "；".join(
+                rec_parts.append("（已记给%s）" % "；".join(
                     "%s：%s" % (_gn_group_disp(r["group"]), r["text"][:40])
                     for r in ok_notes[:3]
-                )
+                ))
+            if rec_parts:
+                note_rec = "".join(rec_parts)
                 await asyncio.to_thread(_remember, botdir, pkey, "assistant", note_rec)
                 await asyncio.to_thread(_arc_reply_by_key, botdir, pkey, note_rec)
+            receipt_parts = []
+            if gs_res:
+                gs_rcpt = _gs_receipt_text(gs_res)
+                if gs_rcpt:
+                    receipt_parts.append(gs_rcpt)
             if gn_res:
-                # 主人私聊交代群备注：一定要回一句「办没办成」，不能静默
-                receipt = _gn_receipt_text(gn_res)
-                if receipt:
-                    segs = [receipt]
+                gn_show = [
+                    r for r in gn_res
+                    if not (r.get("ok") and (r.get("gid"), r.get("text")) in gs_ok_keys)
+                ]
+                gn_rcpt = _gn_receipt_text(gn_show)
+                if gn_rcpt:
+                    receipt_parts.append(gn_rcpt)
+            if receipt_parts:
+                # 主人私聊交代群备注/群代发：一定要回一句「办没办成」，不能静默
+                segs = ["\n".join(receipt_parts)]
             if not segs:
                 if lost:
                     await _sticker_lost_say(appid, message._api, botdir, pkey, "",
                                             str(message.id), lost)
                 return         # 正文与回执都没有：不发私聊消息
+        elif gs_fail:
+            # 模型自带正文但群代发实际失败：补上明确失败回执，绝不误报「已发」
+            fail_rcpt = _gs_receipt_text(gs_fail)
+            if fail_rcpt:
+                if segs:
+                    segs[-1] = segs[-1] + "\n" + fail_rcpt
+                else:
+                    segs = [fail_rcpt]
         gap_base = None
         for idx, seg in enumerate(segs):
             if idx > 0:
@@ -17423,6 +17682,7 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
     _reply_parts_ctx.set(None)       # 多条连发的分段结果（每轮独立）
     _bot_punish_pending.set(None)    # bot 自主处置指令（每轮独立，默认开关关时恒为 None）
     _gn_pending.set(None)            # 私聊自然语言群备注标记（每轮独立，仅主人私聊有效）
+    _gs_pending.set(None)            # 私聊自然语言群代发标记（每轮独立，仅主人私聊有效）
     if images and not incoming:
         incoming = "（发了张图）"
     if not str(incoming or "").strip():
@@ -17611,8 +17871,8 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
             text, punish_cmd = _gm_parse_punish_tag(text)
             if punish_cmd is not None:
                 _bot_punish_pending.set(punish_cmd)
-        # 群备注：<group_note group="...">...</group_note> 一律剥离（绝不露给用户）；
-        # 仅主人私聊时交给发送方校验并写入 group_notes，非主人或群聊里直接忽略。
+        # 群备注 / 群代发：<group_note> 与 <group_send> 一律剥离（绝不露给用户）；
+        # 仅主人私聊时交给发送方校验并执行，非主人或群聊里直接忽略。
         gn_items = []
         if text and _GN_TAG_ANY_RE.search(text):
             text, gn_items = _gn_parse_tags(text)
@@ -17623,6 +17883,16 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
                     log("群备注：非主人或非私聊输出 <group_note> 标记，已剥离并忽略",
                         appid, cat="判定")
                     gn_items = []
+        gs_items = []
+        if text and _GS_TAG_ANY_RE.search(text):
+            text, gs_items = _gs_parse_tags(text)
+            if gs_items:
+                if c2c_gn_owner:
+                    _gs_pending.set(gs_items)
+                else:
+                    log("群代发：非主人或非私聊输出 <group_send> 标记，已剥离并忽略",
+                        appid, cat="判定")
+                    gs_items = []
         # 表情：<sticker>id</sticker> 先摘出来（剩下的正文照旧走清洗），id 再过候选 / 频率 / 冷却。
         # 标记本身永远不给用户看 —— 开关关掉时也照摘，只是不选图。
         sk = _STICKER_MARK_RE.search(text or "")
@@ -17664,8 +17934,8 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
                 if punish_cmd is not None:
                     log("群管理：回复只含自主处置标记，正文为空 → 只执行处置", appid, cat="判定", lv="detail")
                     return ""
-                if gn_items:
-                    log("群备注：私聊回复只含 <group_note> 标记，正文为空 → 只执行写入不发私聊",
+                if gn_items or gs_items:
+                    log("群操作：私聊回复只含 <group_note>/<group_send> 标记，正文为空 → 交发送方执行并回执",
                         appid, cat="回复", lv="detail")
                     return ""
                 log("出站清洗：内容为空，丢弃", appid, cat="回复")
@@ -17712,8 +17982,8 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
                 if punish_cmd is not None:
                     log("群管理：回复只含自主处置标记，正文为空 → 只执行处置", appid, cat="判定", lv="detail")
                     return ""
-                if gn_items:
-                    log("群备注：私聊回复只含 <group_note> 标记，正文为空 → 只执行写入不发私聊",
+                if gn_items or gs_items:
+                    log("群操作：私聊回复只含 <group_note>/<group_send> 标记，正文为空 → 交发送方执行并回执",
                         appid, cat="回复", lv="detail")
                     return ""
                 log("出站清洗：内容为空，丢弃", appid, cat="回复")
@@ -17758,8 +18028,8 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
                             log("称呼兜底：删除 %d 处「主人」→「你」（对方非主人，未配置称呼）"
                                 % n_fix, appid, cat="回复")
                         text = fixed
-        if not text and gn_items and not pick:
-            log("群备注：清洗后正文为空 → 只执行写入不发私聊", appid, cat="回复", lv="detail")
+        if not text and (gn_items or gs_items) and not pick:
+            log("群操作：清洗后正文为空 → 交发送方执行并回执", appid, cat="回复", lv="detail")
             return ""
         if pick:
             _sticker_pending.set(pick)      # 交给发送方：文字先发，图后发
