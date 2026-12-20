@@ -628,11 +628,13 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                 // ⑥″ 观看视频：按 bot 的三态覆盖（跟随全局 / 开 / 关）。改完立刻写文件，
                 //     不用点保存 —— Python 侧每条消息现读 <botdir>/video_watch.json。
                 PrefSection(title = "观看视频") {
+                    val videoIdx = videoWatchIndex(videoWatchOverride)
                     PrefDropdownRow(
                         title = "观看视频",
                         summary = "是否让bot「观看」视频",
                         items = videoWatchLabels(globalVideoWatch),
-                        selectedIndex = videoWatchIndex(videoWatchOverride),
+                        selectedIndex = videoIdx,
+                        collapsedText = if (videoIdx == 0) "跟随全局" else null,
                         onSelectedIndexChange = { i ->
                             val v = videoWatchValue(i)
                             videoWatchOverride = v
@@ -651,11 +653,13 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                 // ⑥‴ 动作 / 表情：按 bot 的三态覆盖（跟随全局 / 开 / 关），写 <botdir>/action.json。
                 //      改完立刻写文件，不用点保存 —— Python 侧每条消息现读这个文件。
                 PrefSection(title = "动作 / 表情") {
+                    val actionIdx = actionIndex(actionOverride)
                     PrefDropdownRow(
                         title = ACTION_ROW_TITLE,
                         summary = "开启后可以在回复里用（动作）和 emoji；关闭则只用文字表达",
                         items = actionLabels(globalAction),
-                        selectedIndex = actionIndex(actionOverride),
+                        selectedIndex = actionIdx,
+                        collapsedText = if (actionIdx == 0) "跟随全局" else null,
                         onSelectedIndexChange = { i ->
                             val v = actionValue(i)
                             actionOverride = v
@@ -817,23 +821,28 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                             enabled = false,
                         )
                     } else {
+                        val judgeIdx = judgeIndex(judgeOverride)
                         PrefDropdownRow(
                             title = "回复判定",
                             summary = "没被 @ 时的插话策略",
                             items = judgeLabels(globalJudge),
-                            selectedIndex = judgeIndex(judgeOverride),
+                            selectedIndex = judgeIdx,
+                            collapsedText = if (judgeIdx == 0) "跟随全局" else null,
                             onSelectedIndexChange = { i ->
                                 judgeOverride = judgeValue(i)
-                                AppToast.show("回复判定：" + judgeLabels(globalJudge)[i] + "，保存后生效")
+                                val picked = if (i == 0) "跟随全局" else judgeLabels(globalJudge)[i]
+                                AppToast.show("回复判定：" + picked + "，保存后生效")
                             },
                         )
                     }
                     PrefDivider()
+                    val delayIdx = botDelayIndex(delayMinMs, delayMaxMs)
                     PrefDropdownRow(
                         title = "回复延迟",
                         summary = "区间内时间回复等待时间",
                         items = botDelayLabels(globalDelayMin, globalDelayMax, delayMinMs, delayMaxMs),
-                        selectedIndex = botDelayIndex(delayMinMs, delayMaxMs),
+                        selectedIndex = delayIdx,
+                        collapsedText = if (delayIdx == 0) "跟随全局" else null,
                         onSelectedIndexChange = { i ->
                             when {
                                 // 0 = 跟随全局：两个键都写 0，Python 侧按全局那档
@@ -1374,7 +1383,7 @@ private val AUTOCHAT_LABELS = listOf("跟随全局", "开", "关")
  * 落盘是 <botdir>/video_watch.json 的 enabled（null / 缺文件 = 跟随全局）。
  */
 private fun videoWatchLabels(globalOn: Boolean): List<String> =
-    listOf("跟随全局 · 现在 " + if (globalOn) "开" else "关", "开", "关")
+    listOf("跟随全局（当前：" + (if (globalOn) "开" else "关") + "）", "开", "关")
 
 /** 「动作 / 表情」三态行标题（设置页那一行同名，两边看到的是同一个开关的全局档与覆盖档）。 */
 private const val ACTION_ROW_TITLE = "允许 bot 发动作与表情"
@@ -1431,13 +1440,11 @@ private fun autochatValue(index: Int): String = when (index) {
 // ── 回复判定 / 回复延迟（Bot 互聊 1.0.8）────────────────────────────────
 
 /**
- * 判定三档的下拉文案：第 0 项把**全局实际档**写进括号里。
- *
- * 右侧显示的就是 items[selectedIndex]，所以「跟随全局」这一档天然显示成
- * 「跟随全局（当前：标准）」—— 不用另开一行小字。叫法与顺序统一取 [JudgeLabels]。
+ * 判定三档的下拉文案：第 0 项在展开列表里把**全局实际档**写进括号里；
+ * 折叠态由调用点通过 collapsedText 仅显示「跟随全局」。叫法与顺序统一取 [JudgeLabels]。
  */
 private fun judgeLabels(globalLevel: String): List<String> =
-    listOf("跟随全局 · 现在 " + JudgeLabels.labelOf(globalLevel)) + JudgeLabels.labels
+    listOf("跟随全局（当前：" + JudgeLabels.labelOf(globalLevel) + "）") + JudgeLabels.labels
 
 /** 落盘值（judge_level_override）→ 下拉下标：""=跟随全局，其余按 [JudgeLabels] 的强度顺序顺延。 */
 private fun judgeIndex(value: String): Int {
@@ -1479,7 +1486,7 @@ private fun botDelayLabels(
     maxMs: Int,
 ): List<String> {
     val custom = botDelayIndex(minMs, maxMs) == BOT_DELAY_CHOICES.size + 1
-    return listOf("跟随全局 · " + botDelayText(globalMin, globalMax)) +
+    return listOf("跟随全局（当前：" + botDelayText(globalMin, globalMax) + "）") +
         BOT_DELAY_CHOICES.map { it.label } +
         if (custom) "自定义 · " + botDelayText(minMs, maxMs) else "自定义…"
 }

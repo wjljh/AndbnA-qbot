@@ -307,6 +307,7 @@ private fun GroupEditScreen(
                 icon = Icons.Filled.Speed,
                 items = limitLabels,
                 selectedIndex = limitIndex,
+                collapsedText = if (limitIndex == LIMIT_FOLLOW) "跟随全局" else null,
                 onSelectedIndexChange = { i ->
                     if (i == LIMIT_CUSTOM) {
                         custom = true          // 就地输入：下面立刻出现输入框，数字沿用当前值
@@ -376,9 +377,9 @@ private fun limitText(v: Int?): String = when {
     else -> v.toString() + " 条/天"
 }
 
-/** 下拉文案：首项括号里是**设置页当前那一档**，一眼看出跟随的是多少。 */
+/** 下拉文案：展开列表首项括号里是**设置页当前那一档**，折叠态仅显示「跟随全局」。 */
 private fun limitItems(global: Int, customValue: Int?): List<String> =
-    listOf("跟随全局：" + limitText(global), "不限") +
+    listOf("跟随全局（当前：" + limitText(global) + "）", "不限") +
         LIMIT_PRESETS.map { it.toString() + " 条/天" } +
         listOf(if (customValue != null) "自定义：" + limitText(customValue) else "自定义…")
 

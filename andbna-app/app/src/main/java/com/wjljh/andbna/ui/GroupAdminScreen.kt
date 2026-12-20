@@ -666,11 +666,11 @@ private val MODE_VALUES = listOf(
     GroupAdmin.MODE_MODEL,
 )
 
-private val MODE_LABELS = listOf("关键词", "关键词 + 模型复核（推荐）", "只用模型")
+private val MODE_LABELS = listOf("关键词", "双判断", "只用模型")
 
 private val MODE_SUMMARIES = listOf(
     "只比对词库，最快，可能误杀",
-    "先命中词库再让模型确认，更稳",
+    "关键词+模型复核，稳定",
     "不看词库，每条都问模型，最花钱",
 )
 

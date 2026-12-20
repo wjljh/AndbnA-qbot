@@ -312,7 +312,7 @@ fun PrefArrowRow(
     )
 }
 
-/** 下拉选择行：复用 [PanelDropdown]（miuix GlassDropdownPreference），与开关/箭头同内边距同右对齐。 */
+/** 下拉选择行：复用 [PanelDropdown]（miuix 玻璃下拉），与开关/箭头同内边距同右对齐；支持 [collapsedText] 覆盖折叠态文本。 */
 @Composable
 fun PrefDropdownRow(
     title: String,
@@ -323,6 +323,7 @@ fun PrefDropdownRow(
     summary: String? = null,
     icon: ImageVector? = null,
     enabled: Boolean = true,
+    collapsedText: String? = null,
 ) {
     PanelDropdown(
         title = title,
@@ -334,6 +335,7 @@ fun PrefDropdownRow(
         modifier = modifier,
         insideMargin = PrefTokens.RowInside,
         startAction = icon?.let { { PrefRowIcon(it) } },
+        collapsedText = collapsedText,
     )
 }
 

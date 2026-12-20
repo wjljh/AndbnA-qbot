@@ -277,11 +277,13 @@ fun StickerLibraryScreen(metrics: Metrics, appid: String, botName: String, onBac
                             onCheckedChange = { switchEnabled(it) },
                         )
                         PrefDivider()
+                        val resolvedEveryIdx = everyIndex.coerceAtLeast(0)
                         PrefDropdownRow(
                             title = "自己发图的频率",
                             summary = "隔几条回一张，模型可自己判断",
                             items = everyItems,
-                            selectedIndex = everyIndex.coerceAtLeast(0),
+                            selectedIndex = resolvedEveryIdx,
+                            collapsedText = if (resolvedEveryIdx == 0) "跟随全局" else null,
                             onSelectedIndexChange = { i ->
                                 if (i == 0) {
                                     saveRhythm(null, overCool)
@@ -293,11 +295,13 @@ fun StickerLibraryScreen(metrics: Metrics, appid: String, botName: String, onBac
                             },
                         )
                         PrefDivider()
+                        val resolvedCoolIdx = coolIndex.coerceAtLeast(0)
                         PrefDropdownRow(
                             title = "同一张图的冷却",
                             summary = "同一张图多久内不重复发",
                             items = coolItems,
-                            selectedIndex = coolIndex.coerceAtLeast(0),
+                            selectedIndex = resolvedCoolIdx,
+                            collapsedText = if (resolvedCoolIdx == 0) "跟随全局" else null,
                             onSelectedIndexChange = { i ->
                                 when {
                                     // 首项「跟随全局」：把这个键写成 null
@@ -455,11 +459,11 @@ private val ImportClearance: Dp = 72.dp
 
 /** 首项文案：跟随全局，顺手把全局那档写出来（-1 = 模型判断）。 */
 private fun followEveryLabel(globalEvery: Int): String =
-    "跟随全局（现在：" + (if (globalEvery < 0) "模型判断" else "每 " + globalEvery + " 条") + "）"
+    "跟随全局（当前：" + (if (globalEvery < 0) "模型判断" else "每 " + globalEvery + " 条") + "）"
 
 /** 首项文案：跟随全局，顺手把全局的冷却分钟数写出来。 */
 private fun followCoolLabel(globalCool: Int): String =
-    "跟随全局（现在：" + BotStore.stickerCooldownLabel(globalCool) + "）"
+    "跟随全局（当前：" + BotStore.stickerCooldownLabel(globalCool) + "）"
 
 /** 网格里的一格：按需懒解码缩略图进有界 LruCache + 描述首行 + 标签；描述空着就盖一条「待补充描述」角标。 */
 @Composable
