@@ -76,6 +76,8 @@ object GroupAdmin {
         val recallEnabled: Boolean = true,
         /** bot 自主踢人：默认关。禁言不受它控制（常开）。 */
         val botKickEnabled: Boolean = false,
+        /** 让 bot 读群公告：默认关（与 Python 侧同一个键 announces）。 */
+        val announces: Boolean = false,
         val welcome: Welcome = Welcome(),
     )
 
@@ -102,7 +104,7 @@ object GroupAdmin {
 
     /** 读一个群的规则；没有文件 / 坏 JSON → 契约默认值（welcome 走 bot 级默认）。 */
     fun load(ctx: Context, appid: String, gid: String): Rule {
-        val base = Rule(welcome = defaultWelcome(ctx, appid))
+        val base = Rule(welcome = defaultWelcome(ctx, appid), announces = defaultAnnounces(ctx, appid))
         val f = file(ctx, appid, gid)
         if (!f.isFile) return base
         val o = runCatching { JSONObject(f.readText(Charsets.UTF_8)) }.getOrNull() ?: return base
@@ -119,6 +121,8 @@ object GroupAdmin {
             else o.optBoolean("recall_enabled", base.recallEnabled),
             botKickEnabled = if (o.isNull("bot_kick_enabled")) base.botKickEnabled
             else o.optBoolean("bot_kick_enabled", base.botKickEnabled),
+            announces = if (o.isNull("announces")) base.announces
+            else o.optBoolean("announces", base.announces),
             // 本群文件里没有 welcome 就用 bot 级默认（「问候 › 进群欢迎」写的那份）
             welcome = if (o.isNull("welcome")) base.welcome
             else welcome(o.optJSONObject("welcome"), base.welcome),
@@ -144,12 +148,21 @@ object GroupAdmin {
             .put("warn_enabled", rule.warnEnabled)
             .put("recall_enabled", rule.recallEnabled)
             .put("bot_kick_enabled", rule.botKickEnabled)
+            .put("announces", rule.announces)
             .put("welcome", welcomeJson(rule.welcome))
         return if (AtomicFile.write(file(ctx, appid, key), o.toString(2))) null
         else "写入 " + DIR + "/" + key + ".json 失败"
     }
 
     /** bot 级进群欢迎（<botdir>/group_admin/_default.json 的 welcome）。 */
+    /** _default.json 里的 announces：群文件没写这个键时的兜底（与 Python _gm_conf_of 一致）。 */
+    fun defaultAnnounces(ctx: Context, appid: String): Boolean {
+        val f = File(dir(ctx, appid), DEFAULT_FILE)
+        if (!f.isFile) return false
+        val o = runCatching { JSONObject(f.readText(Charsets.UTF_8)) }.getOrNull() ?: return false
+        return o.optBoolean("announces", false)
+    }
+
     fun defaultWelcome(ctx: Context, appid: String): Welcome {
         val f = File(dir(ctx, appid), DEFAULT_FILE)
         if (!f.isFile) return Welcome()

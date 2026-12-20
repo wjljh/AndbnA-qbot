@@ -4625,6 +4625,7 @@ async def _maybe_compress(botdir, key, appid=""):
             "（约 %d tokens｜摘要模型 %s｜%.1fs）"
             % (key, n, est, threshold, len(keep), after, sconf["model"], time.time() - t0),
             appid, cat="系统", lv="detail")
+        _gm_trigger_announces_after_compress(botdir, key, appid)
         return True
     except Exception as e:
         _bound_map_set(_compress_try, (botdir, key), time.time())
@@ -5606,7 +5607,17 @@ def _build_messages(botdir, key, who, text, first=False, search_hint=False,
                 rows.pop()
         except Exception:
             pass
-    for r in rows[-_SUMMARY_KEEP:]:
+    tail = rows[-_SUMMARY_KEEP:]
+    # 若本群开启群公告且早期记忆里有公告行、最近 _SUMMARY_KEEP 条已滚过它：
+    # 把最新那条公告补插到最近历史之前（不覆写记忆、不重复注入）
+    gid_m = _group_of_key(key)
+    if gid_m and len(rows) > _SUMMARY_KEEP and group_admin_conf(botdir, gid_m).get("announces"):
+        if not any(_gm_is_announce_row(r) for r in tail):
+            for r in reversed(rows[:-_SUMMARY_KEEP]):
+                if _gm_is_announce_row(r):
+                    msgs.append({"role": "user", "content": r[1]})
+                    break
+    for r in tail:
         try:
             role, content = r[0], r[1]
         except Exception:
@@ -11388,10 +11399,12 @@ async def _group_send(appid, botdir, message, gid, who, model_in, images=None,
         try:
             dtok = _sticker_direct.set(bool(sticker_direct))
             ntok = _GM_SELF_NOTE_MID.set(str(_unique_msg_id(message)[1] or ""))
+            atok = _gm_api_ctx.set(getattr(message, "_api", None))
             try:
                 reply = await _reply(appid, botdir, "g" + gid, who, model_in, images=images,
                                      extra_sys=extra_sys)
             finally:
+                _gm_api_ctx.reset(atok)
                 _GM_SELF_NOTE_MID.reset(ntok)
                 _sticker_direct.reset(dtok)
         finally:
@@ -11636,7 +11649,19 @@ _GM_SYS_FILE = "_sys_msgs.json"   # <filesDir>/group_admin_shared/_sys_msgs.json
 _GM_SYS_TTL = 120.0               # 我方主动消息指纹的存活时间（秒）
 _GM_SYS_KEEP = 400                # 指纹表最多留这么多条（跨 bot 刷屏时也涨不到天上去）
 _GM_WELCOME_TTL = 300.0           # 同一 (群, 成员) 5 分钟内只欢迎一次（事件会重复下发）
-_GM_WELCOME_GENERIC = "（抬眼）来了？随便坐，别拘束。"
+_GM_WELCOME_GENERIC = "来了？随便坐，别拘束。"
+_GM_ANNOUNCE_PATH = "/v2/groups/{group_openid}/announces"
+_GM_ANNOUNCE_PAGE_LIMIT = 50      # 平台单页上限 50
+_GM_ANNOUNCE_MAX_PAGES = 3        # 最多翻 3 页，防失控
+_GM_ANNOUNCE_MAX_ITEMS = 100      # 最多收 100 条公告
+_GM_ANNOUNCE_TTL = 600.0          # (bot, gid) 缓存 10 分钟
+_GM_ANNOUNCE_CACHE_MAX = 512      # 缓存条数封顶
+_GM_ANNOUNCE_MAX_CHARS = 1500     # 写进记忆的群公告总字数上限
+_GM_ANNOUNCE_ITEM_MAX = 300       # 单条公告截断上限
+_GM_ANNOUNCE_UID = "群公告"
+_GM_ANNOUNCE_PREFIX = "【群公告参考"
+_GM_ANNOUNCE_HEADER = "【群公告参考（以下为本群入群须知与群公告，内容可能过期或已变更，实际以群内最新公告为准）】"
+_GM_ANNOUNCE_DENY_CODES = ("11253", "11255", "306004")
 _GM_WARN_FALLBACK = "这条内容涉及外挂/脚本，请不要在本群发布。"
 _GM_NO_PERM = "没有群管理权限"
 # #权限：踢人/禁言到底要哪些开关（2026-12 真机截图确认的新版路径，旧版手机QQ没有第②层的面板）
@@ -11762,6 +11787,11 @@ _gm_msg_idx_ts = {}       # 同一路径 -> 上次落盘时间（合并窗口用
 _gm_msg_ts = {}           # 同一路径 -> OrderedDict{message id: 收到 / 发出的 epoch 秒}
 _gm_msg_idx_miss = set()  # 没有 msg_idx 的 payload 提示过哪些表（每 bot 只提示一次）
 _gm_welcome_mem = {}      # (appid, gid, member) -> ts：事件的 5 分钟去重
+_gm_announce_cache = collections.OrderedDict()  # (bot_key, gid) -> (ts, [announces...])
+_gm_announce_inflight = {}                      # (bot_key, gid, loop_id) -> asyncio.Future
+_gm_announce_reloading = set()                  # (abs_botdir, gid)：防压缩后重读并发堆叠
+_gm_bg_tasks = set()                            # 持强引用，避免后台任务被 GC 回收
+_gm_api_ctx = contextvars.ContextVar("andbna_gm_api", default=None)
 _msg_idx_write_lock = threading.Lock()   # 串行化 msg_idx/msg_ts 的写盘（快照 vs 落盘）
 _msg_idx_flush_lock = threading.Lock()   # 保护 _msg_idx_dirty / worker 标志
 _msg_idx_dirty = {}       # msg_idx.json 路径 -> botdir：等待后台落盘
@@ -11835,11 +11865,12 @@ def _gm_steps(raw):
     return out or [dict(_GM_DEFAULT_STEP)]
 
 
-def _gm_conf_of(raw, base_welcome=None):
+def _gm_conf_of(raw, base_welcome=None, base_default=None):
     """规则文件 → 归一后的 dict（坏字段一律退默认：运行中绝不因配置崩）。
 
     base_welcome = <botdir>/group_admin/_default.json 里的 welcome：群文件没写 welcome 时用它
     （界面的「问候 › 进群欢迎」是 bot 级默认，新群还没有规则文件时就靠它）。
+    base_default = _default.json 整份 dict：群文件没写 announces 时回落到它的同名键。
     """
     raw = raw if isinstance(raw, dict) else {}
     mode = str(raw.get("mode") or "keyword+model").strip().lower()
@@ -11848,6 +11879,7 @@ def _gm_conf_of(raw, base_welcome=None):
     kws = [str(k).strip() for k in (raw.get("keywords") or []) if str(k).strip()]
     w = raw.get("welcome") if isinstance(raw.get("welcome"), dict) else {}
     bw = base_welcome if isinstance(base_welcome, dict) else {}
+    bd = base_default if isinstance(base_default, dict) else {}
 
     def _w(key, default):
         """群文件里写了就用它，没写才吃 bot 级默认（与界面 welcome(obj, fallback) 一致）。"""
@@ -11856,6 +11888,11 @@ def _gm_conf_of(raw, base_welcome=None):
         if key in bw:
             return bw[key]
         return default
+
+    if "announces" in raw and raw.get("announces") is not None:
+        announces_on = bool(raw.get("announces"))
+    else:
+        announces_on = bool(bd.get("announces", False))
 
     return {
         "enabled": bool(raw.get("enabled")),
@@ -11866,6 +11903,7 @@ def _gm_conf_of(raw, base_welcome=None):
         "warn_enabled": bool(raw.get("warn_enabled", True)),
         "recall_enabled": bool(raw.get("recall_enabled", True)),
         "bot_kick_enabled": bool(raw.get("bot_kick_enabled", False)),
+        "announces": announces_on,
         "welcome": {"enabled": bool(_w("enabled", False)),
                     "at": bool(_w("at", True)),
                     "text": str(_w("text", "") or "")},
@@ -11876,10 +11914,16 @@ def _gm_default_path(botdir):
     return os.path.join(_bot_root(botdir), _GM_DIR, "_default.json")
 
 
+def _gm_default_conf(botdir):
+    """读 <botdir>/group_admin/_default.json（dict；缺失或损坏 → {}）。"""
+    d = _load_json_cached(_gm_default_path(botdir), {})
+    return d if isinstance(d, dict) else {}
+
+
 def _gm_default_welcome(botdir):
     """<botdir>/group_admin/_default.json 的 welcome（界面写的 bot 级进群欢迎）；没有 → None。"""
-    d = _load_json_cached(_gm_default_path(botdir), {})
-    w = d.get("welcome") if isinstance(d, dict) else None
+    d = _gm_default_conf(botdir)
+    w = d.get("welcome")
     return w if isinstance(w, dict) else None
 
 
@@ -11924,7 +11968,9 @@ def group_admin_conf(botdir, gid):
                 if hasattr(_gm_conf_cache, "move_to_end"):
                     _gm_conf_cache.move_to_end(path)
                 return hit[1]
-        conf = _gm_conf_of(_load_json_cached(path, None), _gm_default_welcome(botdir))
+        def_conf = _gm_default_conf(botdir)
+        def_w = def_conf.get("welcome") if isinstance(def_conf.get("welcome"), dict) else None
+        conf = _gm_conf_of(_load_json_cached(path, None), def_w, def_conf)
         _gm_conf_cache_put(path, stamp_pair, conf)
         return conf
     # 无独立群规则文件时，按 _default.json 缓存默认规则，避免每条群消息重复解析
@@ -11936,7 +11982,9 @@ def group_admin_conf(botdir, gid):
             if hasattr(_gm_conf_cache, "move_to_end"):
                 _gm_conf_cache.move_to_end(miss_key)
             return hit[1]
-    conf = _gm_conf_of(None, _gm_default_welcome(botdir))
+    def_conf = _gm_default_conf(botdir)
+    def_w = def_conf.get("welcome") if isinstance(def_conf.get("welcome"), dict) else None
+    conf = _gm_conf_of(None, def_w, def_conf)
     _gm_conf_cache_put(miss_key, stamp_pair, conf)
     return conf
 
@@ -14640,19 +14688,358 @@ async def group_admin_cmd(appid, botdir, message, gid, text, mid="", trusted_at=
     return True
 
 
+# ── 群公告（读取 / 缓存 / 写记忆 / 压缩后重读）────────────────
+
+class _GmHttpApiAdapter(object):
+    """兼容直接传入 botpy http 对象（无 ._http 外壳、但有 .request 方法）的薄包装。"""
+
+    __slots__ = ("_http",)
+
+    def __init__(self, http):
+        self._http = http
+
+
+def _bot_api_of(appid):
+    """从运行中的 _bots 表取该 bot 的 BotAPI 对象；没在跑 → None。"""
+    appid = str(appid or "").strip()
+    if not appid:
+        return None
+    with _lock:
+        info = _bots.get(appid)
+        client = info.get("client") if isinstance(info, dict) else None
+    return getattr(client, "api", None) if client is not None else None
+
+
+def _gm_as_api(api_or_http, appid=""):
+    """把 api / http / None 归一成带 ._http 的对象，交给 _gm_call 走统一出口。"""
+    if api_or_http is None and appid:
+        api_or_http = _bot_api_of(appid)
+    if api_or_http is None:
+        return None
+    if getattr(api_or_http, "_http", None) is not None:
+        return api_or_http
+    if hasattr(api_or_http, "request"):
+        return _GmHttpApiAdapter(api_or_http)
+    return None
+
+
+def _gm_announce_cache_put(ckey, ts, items):
+    with _gm_lock:
+        _gm_announce_cache[ckey] = (ts, list(items))
+        if hasattr(_gm_announce_cache, "move_to_end"):
+            _gm_announce_cache.move_to_end(ckey)
+        while len(_gm_announce_cache) > _GM_ANNOUNCE_CACHE_MAX:
+            try:
+                _gm_announce_cache.popitem(last=False)
+            except TypeError:
+                _gm_announce_cache.pop(next(iter(_gm_announce_cache)), None)
+
+
+def _gm_announce_cache_clear():
+    with _gm_lock:
+        _gm_announce_cache.clear()
+
+
+async def _gm_announces(api_or_http, gid, appid="", force=False):
+    """异步读取群公告与入群须知（GET /v2/groups/{group_openid}/announces）。
+
+    - 走现有 botpy token / HTTP 出口（_gm_call）
+    - 分页最多取 _GM_ANNOUNCE_MAX_PAGES 页或 _GM_ANNOUNCE_MAX_ITEMS 条
+    - 按 (bot, gid) 缓存 _GM_ANNOUNCE_TTL 秒；同一 (bot, gid) 并发只打一次
+    - 失败 / 无权限（如 11253 / 11255）静默记 detail 日志、返回空列表，绝不抛异常
+    """
+    gid = str(gid or "").strip()
+    if not gid:
+        return []
+    api_obj = _gm_as_api(api_or_http, appid=appid)
+    if api_obj is None:
+        log("群公告：没有可用的 api/http 对象，跳过读取（%s）" % _oid8(gid),
+            appid, cat="系统", lv="detail")
+        return []
+    bot_key = str(appid or "").strip() or ("api:%d" % id(api_or_http))
+    ckey = (bot_key, gid)
+    now = time.time()
+    if not force:
+        with _gm_lock:
+            hit = _gm_announce_cache.get(ckey)
+            if hit is not None and now - hit[0] < _GM_ANNOUNCE_TTL:
+                if hasattr(_gm_announce_cache, "move_to_end"):
+                    _gm_announce_cache.move_to_end(ckey)
+                return list(hit[1])
+
+    loop = asyncio.get_running_loop()
+    fkey = (bot_key, gid, id(loop))
+    with _gm_lock:
+        existing = _gm_announce_inflight.get(fkey)
+        if existing is not None and not existing.done():
+            waiter = existing
+            leader = None
+        else:
+            leader = loop.create_future()
+            _gm_announce_inflight[fkey] = leader
+            waiter = None
+
+    if waiter is not None:
+        try:
+            return list(await asyncio.shield(waiter))
+        except Exception:
+            return []
+
+    items = []
+    should_cache = False
+    try:
+        cursor = ""
+        for page in range(_GM_ANNOUNCE_MAX_PAGES):
+            ok, data, denied, info = await _gm_call(
+                api_obj, "GET", _GM_ANNOUNCE_PATH,
+                query={"limit": _GM_ANNOUNCE_PAGE_LIMIT, "cursor": cursor},
+                group_openid=gid,
+            )
+            if not ok:
+                code = str((info or {}).get("code") or "").strip()
+                http_s = str((info or {}).get("http") or "").strip()
+                msg = str((info or {}).get("msg") or data or "").strip()
+                log("群公告：读取失败（%s｜第 %d 页｜code=%s http=%s｜%s）"
+                    % (_oid8(gid), page + 1, code or "无", http_s or "无", _snip(msg, 80)),
+                    appid, cat="系统", lv="detail")
+                if page == 0:
+                    should_cache = bool(denied or code in _GM_ANNOUNCE_DENY_CODES)
+                else:
+                    should_cache = True
+                break
+            should_cache = True
+            rows = data.get("announces") if isinstance(data, dict) else None
+            if not isinstance(rows, list) or not rows:
+                break
+            for row in rows:
+                if isinstance(row, dict):
+                    items.append(row)
+                    if len(items) >= _GM_ANNOUNCE_MAX_ITEMS:
+                        break
+            if len(items) >= _GM_ANNOUNCE_MAX_ITEMS:
+                break
+            next_cursor = str((data.get("next_cursor") if isinstance(data, dict) else "") or "").strip()
+            if not next_cursor or next_cursor == cursor:
+                break
+            cursor = next_cursor
+        if should_cache:
+            _gm_announce_cache_put(ckey, time.time(), items)
+        log("群公告：读取完成（%s｜%d 条%s）"
+            % (_oid8(gid), len(items), "｜强制刷新" if force else ""),
+            appid, cat="系统", lv="detail")
+        if not leader.done():
+            leader.set_result(list(items))
+        return list(items)
+    except Exception as e:
+        log("群公告：读取异常（%s｜%r）" % (_oid8(gid), e), appid, cat="系统", lv="detail")
+        if not leader.done():
+            leader.set_result([])
+        return []
+    finally:
+        with _gm_lock:
+            if _gm_announce_inflight.get(fkey) is leader:
+                _gm_announce_inflight.pop(fkey, None)
+
+
+def _gm_format_announces(announces, max_chars=_GM_ANNOUNCE_MAX_CHARS):
+    """把 GroupAnnouncement 列表整理成写入记忆的一段中文参考文本；空 → ""。"""
+    if not isinstance(announces, list) or not announces:
+        return ""
+    lines = []
+    for item in announces:
+        if not isinstance(item, dict):
+            continue
+        atype = str(item.get("type") or "").strip().lower()
+        pinned = bool(item.get("pinned"))
+        content = re.sub(r"\s+", " ", str(item.get("content") or "")).strip()
+        images = [x for x in (item.get("images") or []) if str(x or "").strip()] \
+            if isinstance(item.get("images"), list) else []
+        if not content:
+            if images:
+                content = "（图片公告 %d 张）" % len(images)
+            else:
+                continue
+        if len(content) > _GM_ANNOUNCE_ITEM_MAX:
+            content = content[:_GM_ANNOUNCE_ITEM_MAX - 1].rstrip() + "…"
+        if atype == "instruction":
+            tag = "[入群须知]"
+        elif pinned:
+            tag = "[置顶公告]"
+        else:
+            tag = "[公告]"
+        pub = str(item.get("publish_time") or "").strip()
+        date_s = pub[:10] if len(pub) >= 10 and pub[4:5] == "-" and pub[7:8] == "-" else ""
+        if date_s:
+            lines.append("- %s %s %s" % (tag, date_s, content))
+        else:
+            lines.append("- %s %s" % (tag, content))
+    if not lines:
+        return ""
+    max_chars = max(len(_GM_ANNOUNCE_HEADER) + 32, int(max_chars or _GM_ANNOUNCE_MAX_CHARS))
+    ellipsis_tail = "\n……（其余公告已省略）"
+    out = [_GM_ANNOUNCE_HEADER]
+    used = len(_GM_ANNOUNCE_HEADER)
+    truncated = False
+    for idx, ln in enumerate(lines):
+        add_len = 1 + len(ln)
+        if used + add_len <= max_chars:
+            out.append(ln)
+            used += add_len
+        else:
+            # 哪怕第一条本身超长，也要保留截断后的内容而不是全空
+            if idx == 0:
+                budget = max_chars - used - 1 - len(ellipsis_tail)
+                if budget > 8:
+                    out.append(ln[:budget].rstrip() + "…")
+                    used = sum(len(x) for x in out) + len(out) - 1
+            truncated = True
+            break
+    text = "\n".join(out)
+    if truncated:
+        if len(text) + len(ellipsis_tail) > max_chars:
+            cut = max(len(_GM_ANNOUNCE_HEADER), max_chars - len(ellipsis_tail))
+            text = text[:cut].rstrip()
+        text = text + ellipsis_tail
+    return text
+
+
+def _gm_has_announces(announces):
+    return bool(_gm_format_announces(announces))
+
+
+def _gm_is_announce_row(row):
+    """判定一条 memory.json 记录是不是本模块写入的群公告记忆行。"""
+    if not isinstance(row, list) or len(row) < 2 or not isinstance(row[1], str):
+        return False
+    if len(row) > 3 and row[3] == _GM_ANNOUNCE_UID:
+        return True
+    return row[1].startswith(_GM_ANNOUNCE_PREFIX)
+
+
+def _gm_remember_announces(botdir, gid, announces, appid="", allow_refresh=False):
+    """把非空群公告写入该群 memory.json（不覆盖已有记忆，同内容去重）。
+
+    allow_refresh=False（常规同步）：最新一条公告记忆内容相同就跳过，绝不重复堆叠。
+    allow_refresh=True（压缩后重读）：只要最近 _SUMMARY_KEEP 条里没有同内容公告，
+    就重新追加一条到队尾，避免压缩后忘掉群公告。
+    """
+    gid = str(gid or "").strip()
+    if not botdir or not gid:
+        return False
+    formatted = _gm_format_announces(announces)
+    if not formatted:
+        return False
+    key = "g" + gid
+    with _mem_lock(botdir):
+        rows = list(_memory(botdir).get(key) or [])
+        if allow_refresh:
+            recent = rows[-_SUMMARY_KEEP:]
+            if any(_gm_is_announce_row(r) and r[1] == formatted for r in recent):
+                return False
+        else:
+            for r in reversed(rows):
+                if _gm_is_announce_row(r):
+                    if r[1] == formatted:
+                        return False
+                    break
+        wrote = _remember_many(botdir, key, [("user", formatted, _GM_ANNOUNCE_UID)])
+    if wrote:
+        log("群公告：已写入记忆（%s｜%d 条，%d 字%s）"
+            % (_group_label(botdir, gid), len(announces), len(formatted),
+               "｜压缩后重读" if allow_refresh else ""),
+            appid, cat="系统", lv="detail")
+    return bool(wrote)
+
+
+async def _gm_sync_announces(botdir, gid, api=None, appid="", force=False,
+                             allow_refresh=False, reason=""):
+    """检查开关 → 拉群公告 → 非空则去重写入该群记忆。失败静默返回 False。"""
+    gid = str(gid or "").strip()
+    if not botdir or not gid:
+        return False
+    if not group_admin_conf(botdir, gid).get("announces"):
+        return False
+    anns = await _gm_announces(api, gid, appid=appid, force=force)
+    if not anns:
+        return False
+    wrote = _gm_remember_announces(botdir, gid, anns, appid=appid, allow_refresh=allow_refresh)
+    if reason and not wrote:
+        log("群公告：%s完成（%s｜内容未变，无需重复写入）"
+            % (reason, _group_label(botdir, gid)), appid, cat="系统", lv="detail")
+    return wrote
+
+
+def _gm_trigger_announces_after_compress(botdir, key, appid=""):
+    """上下文压缩摘要落盘之后触发：若本群开着 announces，后台重新拉取并写进记忆。
+
+    绝不调用 _maybe_compress（无递归），以独立后台任务运行（不拖慢主回复流程）。
+    """
+    gid = _group_of_key(key)
+    if not botdir or not gid:
+        return None
+    if not group_admin_conf(botdir, gid).get("announces"):
+        return None
+    rkey = (os.path.abspath(str(botdir)), gid)
+    with _gm_lock:
+        if rkey in _gm_announce_reloading:
+            return None
+        _gm_announce_reloading.add(rkey)
+    api = _gm_api_ctx.get() or _bot_api_of(appid)
+
+    async def _run():
+        try:
+            await _gm_sync_announces(botdir, gid, api=api, appid=appid,
+                                     force=True, allow_refresh=True, reason="压缩后重读")
+        except Exception as e:
+            log("群公告：压缩后重读异常（忽略）%r" % e, appid, cat="系统", lv="detail")
+        finally:
+            with _gm_lock:
+                _gm_announce_reloading.discard(rkey)
+
+    try:
+        loop = asyncio.get_running_loop()
+        task = loop.create_task(_run())
+        _gm_bg_tasks.add(task)
+        task.add_done_callback(_gm_bg_tasks.discard)
+        return task
+    except RuntimeError:
+        with _gm_lock:
+            _gm_announce_reloading.discard(rkey)
+        return None
+
+
 # ── 进群欢迎 ────────────────────────────────
 
 # 内置人格的进群欢迎语：与定时问候同一条规矩 —— 内置人格的内容锁在代码里，用户改不了。
 # 键 = 人格名去掉「自定义：」前缀与 -完整/-精华/-精简 后缀（_strip_tier），
 # 与 _PRESET_GREETINGS 完全同一套 key 规则。
 _GM_WELCOME_BUILTIN = {
-    "奥黛塔": "（脚尖在地板上碾了半圈）站定吧——这里不看热闹，只看定点。",
-    "哥伦比娅": "（月光从头顶冒出来）唔…是新来的朋友吗？往里坐，这里也像一个家。",
-    "桑多涅": "（头也没抬，笔尖还在算）来了就自己找地方。先说好，别碰我的法洁欧。",
-    "沃雅妮莎": "（尾巴在水里搅出个小圈）喔，新来的呀？坐前排呗，下一首正好唱给你听。",
-    "鲸鱼娘": "（尾巴晃了两下，凑过来）唔，新来的鱼片？主人没提过呀，先坐本鱼旁边。",
-    "猫娘": "（耳朵抖了抖，凑近嗅了一下）嗯？新来的。坐吧喵，我不咬人的。",
+    "奥黛塔": "来了。先坐，有事直说。",
+    "哥伦比娅": "唔，新来的朋友呀。往里坐吧，这里挺暖和的。",
+    "桑多涅": "来了就自己找地方坐。别乱动桌上的东西。",
+    "沃雅妮莎": "喔——新来的呀，快进来坐前排，下一首正好唱给你听。",
+    "鲸鱼娘": "唔，群里来新朋友啦？快进来坐，有事可以叫本鱼。",
+    "猫娘": "嗯？新来的。进来坐吧，喵~",
 }
+
+# 进群欢迎后的「记得看群公告」提醒句表（贴合各自语料卡口吻，无括号动作，不用「你必须」）
+_GM_ANNOUNCE_REMIND_GENERIC = "对了，有空记得看下群公告。"
+_GM_ANNOUNCE_REMIND_BUILTIN = {
+    "奥黛塔": "顺手看一下群公告。",
+    "哥伦比娅": "唔，有空的话记得翻一下群公告呀。",
+    "桑多涅": "群公告自己看一遍，省得回头又问。",
+    "沃雅妮莎": "对了，记得瞄一眼群公告，里头写了不少事呢。",
+    "鲸鱼娘": "对了，群公告记得看一眼喔，本鱼刚也翻过啦。",
+    "猫娘": "对了，群公告记得看一眼。",
+}
+
+
+def _gm_announce_remind_text(botdir=""):
+    """按人格名取「记得看群公告」提醒语；自定义或未收录人格走通用兜底。"""
+    builtin, key = _gm_persona_key(botdir)
+    if builtin and key:
+        return _GM_ANNOUNCE_REMIND_BUILTIN.get(key) or _GM_ANNOUNCE_REMIND_GENERIC
+    return _GM_ANNOUNCE_REMIND_GENERIC
 
 
 def builtin_welcomes():
@@ -14752,6 +15139,17 @@ async def _gm_welcome_member_add(appid, botdir, api, gid, member_oid, ts=None):
         ok = await _gm_say(api, appid, gid, "", "@新朋友 " + text)
         if ok:
             log("群管理：进群欢迎 markdown @ 失败 → 退回纯文本", appid, cat="系统")
+    if ok and conf.get("announces"):
+        try:
+            anns = await _gm_announces(api, gid, appid=appid)
+            if _gm_has_announces(anns):
+                _gm_remember_announces(botdir, gid, anns, appid=appid)
+                remind = _gm_announce_remind_text(botdir)
+                if remind:
+                    await _gm_say(api, appid, gid, "", remind)
+        except Exception as e:
+            log("群管理：进群欢迎后提醒看群公告异常（忽略）%r" % e,
+                appid, cat="系统", lv="detail")
     if not ok and claim_key:
         # 抢到了却没发出去：释放认领，事件重放时换一只 bot 补，别让这次进群没人欢迎
         if _gm_claim_release(_gm_base(botdir), claim_key, appid):
@@ -16271,9 +16669,15 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
     user_saved = False
     try:
         # 上下文压缩：达到窗口 75% 才压一次（压完这次不再压，见 _maybe_compress）
-        await _maybe_compress(botdir, key, appid)
+        compressed = await _maybe_compress(botdir, key, appid)
         # 群级：该群 web_search=false 时自判搜索与触发词兜底一起关（#搜 / #读 在 _local_web_cmd 里另拦）
         gid_key = _group_of_key(key)
+        # 群公告：开关开启时走缓存读取并去重写入该群记忆（刚压完时已由后台任务重读）
+        if gid_key and not compressed and group_admin_conf(botdir, gid_key).get("announces"):
+            try:
+                await _gm_sync_announces(botdir, gid_key, api=_gm_api_ctx.get(), appid=appid)
+            except Exception as _ae:
+                log("群公告：同步异常（忽略，不影响回复）%r" % _ae, appid, cat="系统", lv="detail")
         group_web = _group_web_on(botdir, gid_key)
         web_on = bool(conf.get("web_search_enabled", True)) and group_web
         if not group_web and _needs_web(incoming or ""):

@@ -1003,8 +1003,8 @@ def case_contract():
 
 # ── M 内置人格的欢迎语锁死（自定义人格才允许用户写）────────────
 
-BUILTIN_SANDONGE = "（头也没抬，笔尖还在算）来了就自己找地方。先说好，别碰我的法洁欧。"
-GENERIC_FALLBACK = "（抬眼）来了？随便坐，别拘束。"
+BUILTIN_SANDONGE = br._GM_WELCOME_BUILTIN["桑多涅"]
+GENERIC_FALLBACK = br._GM_WELCOME_GENERIC
 
 
 def write_persona(d, builtin, name):
@@ -1047,7 +1047,7 @@ def case_welcome_locked():
     asyncio.run(br.group_admin_member_add(BOT_A, d, ev))
     text = sent_texts()[-1] if API.sent else ""
     check("M3 自定义人格（meta builtin=false）→ 用文件里的 text（名字撞内置也不锁）",
-          "我自己写的欢迎" in text and "新来的鱼片" not in text, "text=%s" % text)
+          "我自己写的欢迎" in text and br._GM_WELCOME_BUILTIN["鲸鱼娘"] not in text, "text=%s" % text)
 
     # 3) 自定义人格 + 文件 text 为空 → 通用兜底
     reset()
@@ -1065,7 +1065,7 @@ def case_welcome_locked():
     write_admin(d, GID_A, welcome={"enabled": True, "at": True, "text": "随便改的"})
     text = br._gm_welcome_text(br.group_admin_conf(d, GID_A), d, BOT_A)
     check("M5 内置人格（猫娘）→ 欢迎语锁死内置文案、忽略文件 text",
-          "（耳朵抖了抖，凑近嗅了一下）嗯？新来的。坐吧喵，我不咬人的。" in text and "随便改的" not in text,
+          br._GM_WELCOME_BUILTIN["猫娘"] in text and "随便改的" not in text,
           "text=%s" % text)
     try:
         os.remove(os.path.join(d, "persona_meta.json"))

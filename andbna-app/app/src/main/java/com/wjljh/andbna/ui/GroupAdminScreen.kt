@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Campaign
 import androidx.compose.material.icons.filled.Forum
 import androidx.compose.material.icons.filled.Notes
 import androidx.compose.material.icons.filled.Speed
@@ -356,6 +357,13 @@ private fun AdminRuleScreen(
                 checked = r.botKickEnabled,
                 onCheckedChange = { v -> edit { it.copy(botKickEnabled = v) } },
                 icon = Icons.Filled.Tune,
+            )
+            PrefSwitchRow(
+                title = "让 bot 读群公告",
+                summary = "开启后把本群公告读进记忆；新人入群时顺带提醒看群公告",
+                checked = r.announces,
+                onCheckedChange = { v -> edit { it.copy(announces = v) } },
+                icon = Icons.Filled.Campaign,
             )
             PrefDivider()
             val modeIdx = modeIndex(r.mode)

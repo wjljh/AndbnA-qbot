@@ -49,6 +49,23 @@ def main():
     missing = [n for n in names if n not in items]
     total += 1; ok += check(not missing, "每只内置人格都有欢迎语" + ("，缺：" + "、".join(missing) if missing else ""))
 
+    def has_bracket_action(s):
+        return any(ch in str(s or "") for ch in ("（", "）", "(", ")"))
+
+    bad_w = [k for k, v in items.items() if has_bracket_action(v)]
+    total += 1; ok += check(not bad_w, "内置欢迎语不带括号动作" + ("，有：" + "、".join(bad_w) if bad_w else ""))
+    total += 1; ok += check(not has_bracket_action(data.get("generic")), "通用欢迎语兜底不带括号动作")
+
+    rem = getattr(br, "_GM_ANNOUNCE_REMIND_BUILTIN", {})
+    rem_gen = getattr(br, "_GM_ANNOUNCE_REMIND_GENERIC", "")
+    missing_rem = [n for n in names if n not in rem]
+    total += 1; ok += check(not missing_rem, "每只内置人格都有群公告提醒语" + ("，缺：" + "、".join(missing_rem) if missing_rem else ""))
+    total += 1; ok += check(bool(str(rem_gen).strip()), "通用群公告提醒兜底非空")
+    bad_r = [k for k, v in rem.items() if has_bracket_action(v) or "你必须" in str(v) or not str(v).strip()]
+    total += 1; ok += check(not bad_r, "群公告提醒语无括号动作且不含「你必须」" + ("，异常：" + "、".join(bad_r) if bad_r else ""))
+    total += 1; ok += check(not has_bracket_action(rem_gen) and "你必须" not in str(rem_gen),
+                            "通用群公告提醒兜底无括号动作且不含「你必须」")
+
     print("\n==== 内置欢迎语：%d/%d 通过 ====" % (ok, total))
     return 0 if ok == total else 1
 
