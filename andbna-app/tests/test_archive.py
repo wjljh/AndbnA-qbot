@@ -106,8 +106,8 @@ def main():
     hits_t = fts_hits(d_t, "张伟提")
     check("对比1 同一个中文查询「张伟提」：unicode61 MATCH 命中 0、trigram 命中 1",
           hits_u == 0 and hits_t == 1, (hits_u, hits_t))
-    mu, hu = br.archive_search(d_u, "张伟提")
-    mt, ht = br.archive_search(d_t, "张伟提")
+    mu, hu = br.archive_search(d_u, "张伟提", "group", "gC")
+    mt, ht = br.archive_search(d_t, "张伟提", "group", "gC")
     check("对比2 检索路径：unicode61 只能靠 LIKE 兜（unicode61→LIKE），trigram 走 MATCH",
           mu == "unicode61→LIKE" and len(hu) == 1 and mt == "trigram" and len(ht) == 1,
           ((mu, len(hu)), (mt, len(ht))))
@@ -121,7 +121,7 @@ def main():
     check("对比3 MATCH 走 FTS 索引（VIRTUAL TABLE INDEX），LIKE 才是全表扫（SCAN msg）",
           "VIRTUAL TABLE INDEX" in plan_s and "SCAN msg" in plan_l,
           "MATCH=[%s] LIKE=[%s]" % (plan_s, plan_l))
-    ms, hs = br.archive_search(d_t, "张伟")
+    ms, hs = br.archive_search(d_t, "张伟", "group", "gC")
     check("对比4 两字词喂不动 trigram → 补 LIKE 兜底（trigram→LIKE）",
           len(hs) == 1 and ms == "trigram→LIKE", (ms, len(hs)))
 
@@ -149,7 +149,7 @@ def main():
     up = [x for x in logs() if "存档索引已升级为 trigram" in x]
     check("升级1 老库自动重建为 trigram 并回填 3 条",
           info_m["mode"] == "trigram" and up and "回填 3 条" in up[0], up[:1])
-    mm, hm = br.archive_search(d_mig, "张伟提")
+    mm, hm = br.archive_search(d_mig, "张伟提", "group", "gM")
     check("升级2 升级后历史消息能被 trigram 查到", len(hm) == 3 and mm == "trigram",
           (mm, len(hm)))
 
@@ -173,7 +173,7 @@ def main():
     check("降级1c ts 索引在", idx == ["msg_ts"], idx)
     br._arc_put(d2, "c2c", "user_1", "user_1", "档期定在周三下午")
     br._arc_flush(force=True)
-    mode2, hit2 = br.archive_search(d2, "档期")
+    mode2, hit2 = br.archive_search(d2, "档期", "c2c", "user_1")
     check("降级2 LIKE 检索命中", mode2 == "LIKE" and len(hit2) == 1 and "档期" in hit2[0][3],
           (mode2, len(hit2)))
 
@@ -211,7 +211,7 @@ def main():
     got2 = rows(d4, "SELECT text, reply_text FROM msg ORDER BY id")
     check("回复2 已落盘 → UPDATE 同一行（不新增行）",
           ok2 and len(got2) == 2 and got2[-1][1] == "好，周四见", got2)
-    mode4, hit4 = br.archive_search(d4, "周四见")
+    mode4, hit4 = br.archive_search(d4, "周四见", "group", "gT")
     check("回复3 触发器同步：新补的 reply_text 能被搜到",
           len(hit4) == 1 and hit4[0][4] == "好，周四见", (mode4, len(hit4)))
     check("回复4 没有对应请求行时不乱写（主动问候那种）",
@@ -239,10 +239,10 @@ def main():
     for i in range(12):
         br._arc_put(d6, "group", "gR", "user_%d" % i, "第 %d 条：张伟提过档期的事" % i)
     br._arc_flush(force=True)
-    mode6, hit6 = br.archive_search(d6, "张伟")
+    mode6, hit6 = br.archive_search(d6, "张伟", "group", "gR")
     check("召回1 中文关键词查得到（trigram；两字词补 LIKE）",
           len(hit6) == 8 and mode6 in ("trigram", "trigram→LIKE"), (mode6, len(hit6)))
-    mode6b, hit6b_ = br.archive_search(d6, "张伟提")
+    mode6b, hit6b_ = br.archive_search(d6, "张伟提", "group", "gR")
     check("召回1b 三字关键词直接走 trigram 索引",
           len(hit6b_) == 8 and mode6b == "trigram", (mode6b, len(hit6b_)))
     check("召回2 时间正序，最后一条最新", "第 11 条" in hit6[-1][3], hit6[-1][3])
@@ -252,7 +252,7 @@ def main():
     long_text = "长" * 400
     br._arc_put(d6, "group", "gR", "user_long", long_text)
     br._arc_flush(force=True)
-    _, hit6b = br.archive_search(d6, "长" * 10)
+    _, hit6b = br.archive_search(d6, "长" * 10, "group", "gR")
     check("召回4 单条截到 200 字", hit6b and len(br._recall_line(hit6b[0])) <= 240,
           hit6b and len(br._recall_line(hit6b[0])))
     check("召回5 标记剥离", br._strip_recall_marks("好<recall>张伟</recall>的") == "好的"

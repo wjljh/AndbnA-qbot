@@ -1,13 +1,13 @@
 # -*- coding: utf-8 -*-
-"""群公告读取 → 写记忆 + 压缩后重读 + 入群欢迎提醒 + 内置欢迎语校验。
+"""群公告读取 → 写快照 + 压缩后重读 + 入群欢迎提醒 + 内置欢迎语校验。
 
 覆盖 5 项核心契约：
   A) 配置契约：group_admin/<gid>.json 的 announces 键 + _default.json 回落 + 默认 false
   B) _gm_announces：分页（上限页数/条数）、api/http 兼容、11253/11255 静默降级、
      10 分钟 TTL 缓存、同一 (bot, gid) 并发单飞（只打一次）
-  C) 写进记忆：带「可能过期，以群里为准」提示、超长截断、不覆盖已有记忆、同内容去重、
+  C) 保存快照：带「可能过期，以群里为准」提示、超长截断、不覆盖已有记忆、同内容去重、
      开关关闭不请求/不写入、_build_messages 注入
-  D) _maybe_compress：摘要落盘之后后台重读公告并重新写入记忆（无递归、开关关时不触发）
+  D) _maybe_compress：摘要落盘之后后台重读公告并重新写入快照（无递归、开关关时不触发）
   E) _gm_welcome_member_add：welcome.enabled + announces + 非空公告 → 发出欢迎语后追加
      对应人格口吻的「记得看群公告」提醒（6 人格 + 通用兜底，无括号动作、无「你必须」）
 
@@ -213,14 +213,14 @@ def case_fetch_and_cache():
           len(slow_http.calls) == 1 and all(len(r) == 1 and r[0]["content"] == "并发测试公告" for r in res_all),
           "calls=%d" % len(slow_http.calls))
 
-    # 5) 无权限 / 错误码 11253 / 11255 静默记 detail 日志、返回空列表、不抛异常
+    # 5) 无权限 / 错误码 11253 / 11255 静默记 detail 日志、返回 None、不抛异常
     reset_state()
     deny_http = FakeHttp(lambda route, params: {"code": 11253, "message": "no permission"})
     deny_api = FakeApi(deny_http)
     got_deny = asyncio.run(br._gm_announces(deny_api, GID_1, appid=BOT_A))
     detail_logs = list(br._state["log_detail"])
-    check("B6 11253 无权限静默返回空并记 detail 日志",
-          got_deny == [] and any("11253" in ln and "群公告" in ln for ln in detail_logs),
+    check("B6 11253 无权限静默返回 None 并记 detail 日志",
+          got_deny is None and any("11253" in ln and "群公告" in ln for ln in detail_logs),
           "got=%r logs=%r" % (got_deny, detail_logs[-3:]))
 
     # 11255 异常路径同样静默降级
@@ -229,10 +229,10 @@ def case_fetch_and_cache():
         raise RuntimeError("code=11255 api denied")
     err_api = FakeApi(FakeHttp(_raise_11255))
     got_err = asyncio.run(br._gm_announces(err_api, GID_2, appid=BOT_A))
-    check("B7 11255 异常静默返回空不抛错", got_err == [], repr(got_err))
+    check("B7 11255 异常静默返回 None 不抛错", got_err is None, repr(got_err))
 
 
-# ── C. 写进记忆 + 截断 + 去重 + _build_messages 注入 ─────────
+# ── C. 保存快照 + 截断 + 去重 + _build_messages 注入 ─────────
 
 def case_memory_write_and_dedup():
     reset_state()
@@ -253,21 +253,21 @@ def case_memory_write_and_dedup():
          "publish_time": "2026-12-15T12:00:00+08:00", "pinned": True},
     ]
 
-    # 1) 开关关闭时不调用接口、不写记忆
+    # 1) 开关关闭时不调用接口、不写快照
     api_off = FakeApi(FakeHttp(lambda r, p: {"announces": anns, "next_cursor": ""}))
     ok_off = asyncio.run(br._gm_sync_announces(d, GID_1, api=api_off, appid=BOT_A))
     rows_off = br._memory(d).get(key) or []
-    check("C1 announces=false 时不拉接口也不写记忆",
+    check("C1 announces=false 时不拉接口也不写快照",
           ok_off is False and len(api_off._http.calls) == 0 and len(rows_off) == 2,
           "calls=%d rows=%d" % (len(api_off._http.calls), len(rows_off)))
 
-    # 2) 开启后写入记忆，保留原有对话，带「可能过期，以群内最新公告为准」语义
+    # 2) 开启后写入快照，保留原有对话，带「可能过期，以群内最新公告为准」语义
     write_admin_file(d, GID_1, {"announces": True})
     ok_on = asyncio.run(br._gm_sync_announces(d, GID_1, api=api_off, appid=BOT_A))
     rows1 = br._memory(d).get(key) or []
-    ann_text = rows1[-1][1] if len(rows1) == 3 else ""
-    check("C2 写入记忆不破坏已有对话，格式含入群须知/置顶公告与过期提示",
-          ok_on is True and len(rows1) == 3
+    ann_text = br._gm_snapshot(d, GID_1)
+    check("C2 写入快照不破坏已有对话，格式含入群须知/置顶公告与过期提示",
+          ok_on is True and rows1 == rows_off
           and rows1[0][1] == "小明：今天天气不错" and rows1[1][1] == "确实挺好"
           and "[入群须知]" in ann_text and "[置顶公告]" in ann_text
           and "可能过期" in ann_text and "以群内最新公告为准" in ann_text,
@@ -277,14 +277,16 @@ def case_memory_write_and_dedup():
     ok_dup = br._gm_remember_announces(d, GID_1, anns, appid=BOT_A)
     rows2 = br._memory(d).get(key) or []
     check("C3 相同公告重复写入自动去重，不堆叠",
-          ok_dup is False and len(rows2) == 3, "ok=%s len=%d" % (ok_dup, len(rows2)))
+          ok_dup is False and rows2 == rows_off and br._gm_snapshot(d, GID_1) == ann_text, "ok=%s len=%d" % (ok_dup, len(rows2)))
 
-    # 4) 公告内容变化时追加新记忆，不毁旧记忆
+    # 4) 公告内容变化时覆盖快照
     anns2 = [{"type": "announcement", "content": "活动改期到周日晚 8 点。"}]
     ok_chg = br._gm_remember_announces(d, GID_1, anns2, appid=BOT_A)
     rows3 = br._memory(d).get(key) or []
-    check("C4 公告更新后追加新记忆并保留旧记录",
-          ok_chg is True and len(rows3) == 4 and "活动改期到周日晚 8 点" in rows3[-1][1],
+    check("C4 公告更新后只保留最新快照",
+          ok_chg is True and rows3 == rows_off
+          and "活动改期到周日晚 8 点" in br._gm_snapshot(d, GID_1)
+          and "周末维护" not in str(br._build_messages(d, key, "", "你好")),
           "len=%d" % len(rows3))
 
     # 5) 超长截断
@@ -312,7 +314,7 @@ def case_post_compress_reload():
     key = "g" + GID_1
     write_admin_file(d, GID_1, {"announces": True})
 
-    # 写初始公告 + 30 条长对话，把初始公告挤到 rows[:-12] 之前
+    # 写初始公告 + 30 条长对话，验证快照不占历史行
     init_ann = [{"type": "instruction", "content": "压缩测试入群须知：严禁刷屏。"}]
     br._gm_remember_announces(d, GID_1, init_ann, appid=BOT_A)
     big_rows = [("user", "甲：" + "聊天气聊游戏聊日常" * 20 + " #%d" % i, "甲") for i in range(30)]
@@ -322,7 +324,8 @@ def case_post_compress_reload():
     fetch_count = {"n": 0}
     def _ann_handler(route, params):
         fetch_count["n"] += 1
-        return {"announces": init_ann, "next_cursor": ""}
+        return {"announces": init_ann if fetch_count["n"] == 1 else [{"content": "重读后新内容"}],
+                "next_cursor": ""}
 
     api = FakeApi(FakeHttp(_ann_handler))
     asyncio.run(br._gm_announces(api, GID_1, appid=BOT_A))
@@ -365,14 +368,15 @@ def case_post_compress_reload():
             br._bots.pop(BOT_A, None)
 
     rows_after = br._memory(d).get(key) or []
-    tail = rows_after[-br._SUMMARY_KEEP:]
     check("D1 _maybe_compress 落盘成功且只调 1 次摘要模型（无递归）",
           ok_cmp is True and llm_calls["n"] == 1,
           "ok=%s llm=%d" % (ok_cmp, llm_calls["n"]))
     check("D2 压缩后强制重新拉了一次群公告（绕过 10 分钟缓存）",
           fetch_count["n"] == 2, "fetch_count=%d" % fetch_count["n"])
-    check("D3 压缩后群公告重新写回到 memory 队尾（位于最近 12 条内）",
-          any(br._gm_is_announce_row(r) and "压缩测试入群须知" in r[1] for r in tail),
+    check("D3 压缩后群公告快照独立于对话",
+          not any(br._gm_is_announce_row(r) for r in rows_after)
+          and "压缩测试入群须知" not in br._gm_snapshot(d, GID_1)
+          and "重读后新内容" in br._gm_snapshot(d, GID_1),
           "tail_last=%s" % (rows_after[-1][1][:60] if rows_after else ""))
 
     # 开关关闭时，压缩不应触发公告拉取

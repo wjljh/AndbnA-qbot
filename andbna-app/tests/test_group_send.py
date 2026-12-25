@@ -210,13 +210,12 @@ def case_a_tag_parsing():
     clean4, items4 = br._gs_parse_tags(
         '<GROUP_SEND GROUP=测试群>第一行\n  第二行</GROUP_SEND><group_send group="坏">残余'
     )
-    check("A4 大小写/无引号/多行/残缺标签容错，绝不残留标签",
-          "<group_send" not in clean4.lower()
-          and "</group_send" not in clean4.lower()
-          and clean4 == "残余"
-          and len(items4) == 1
-          and items4[0]["group"] == "测试群"
-          and items4[0]["text"] == "第一行 第二行",
+    check("A4 残缺标签使整轮失效", clean4 == "" and items4 == [],
+          "clean=%r items=%r" % (clean4, items4))
+    clean4, items4 = br._gs_parse_tags(
+        '<GROUP_SEND GROUP=测试群>第一行\n  第二行</GROUP_SEND>')
+    check("A5 大小写/无引号/多行完整标签", clean4 == "" and len(items4) == 1
+          and items4[0]["group"] == "测试群" and items4[0]["text"] == "第一行 第二行",
           "clean=%r items=%r" % (clean4, items4))
 
 
@@ -316,7 +315,7 @@ def case_c_to_g_end_to_end():
               and "<group_send" not in api_d1.c2c_sent[0]["content"]
               and len(notes_d1) == 1
               and notes_d1[0]["text"] == "明天下午三点开会，记得带资料"
-              and any(r[0] == "assistant" and "已替主人发到群「测试群」" in r[1] for r in mem_d1),
+              and any(r[0] == "assistant" and r[1] == api_d1.c2c_sent[0]["content"] for r in mem_d1),
               "grp=%r c2c=%r notes=%r mem=%r" % (api_d1.group_sent, api_d1.c2c_sent, notes_d1, mem_d1))
 
         # D2: <group_send> + 正文 → 标签剥离不泄漏，群发消息 + 私聊发正文 + 顺带写备注
@@ -349,9 +348,9 @@ def case_c_to_g_end_to_end():
             BOT_APPID, d,
             make_c2c_msg("跟 11223344 说晚上九点封版", OWNER_OID, mid="d3b", api=api_d3b),
         ))
-        check("D3 子串群名与 gid 前缀均可唯一解析并发送",
-              len(api_d3a.group_sent) == 1 and api_d3a.group_sent[0]["group_openid"] == GID_DEV
-              and api_d3a.c2c_sent[0]["content"] == "已替你发到群「安卓搞机开发群」：发版前记得跑单测"
+        check("D3 拒绝子串代发，允许唯一 gid 前缀",
+              not api_d3a.group_sent
+              and api_d3a.c2c_sent[0]["content"] == "没找到「搞机开发」对应的群，没发出去。"
               and len(api_d3b.group_sent) == 1 and api_d3b.group_sent[0]["group_openid"] == GID_DEV
               and api_d3b.c2c_sent[0]["content"] == "已替你发到群「安卓搞机开发群」：晚上九点封版",
               "a=%r b=%r" % (api_d3a.c2c_sent, api_d3b.c2c_sent))

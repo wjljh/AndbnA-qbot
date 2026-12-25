@@ -221,13 +221,12 @@ def case_a_tag_parsing():
     clean4, items4 = br._gn_parse_tags(
         '<GROUP_NOTE GROUP=测试群>第一行\n  第二行</GROUP_NOTE><group_note group="坏">残余'
     )
-    check("A4 大小写/无引号/多行/残缺标签容错，绝不残留标签",
-          "<group_note" not in clean4.lower()
-          and "</group_note" not in clean4.lower()
-          and clean4 == "残余"
-          and len(items4) == 1
-          and items4[0]["group"] == "测试群"
-          and items4[0]["text"] == "第一行 第二行",
+    check("A4 残缺标签使整轮失效", clean4 == "" and items4 == [],
+          "clean=%r items=%r" % (clean4, items4))
+    clean4, items4 = br._gn_parse_tags(
+        '<GROUP_NOTE GROUP=测试群>第一行\n  第二行</GROUP_NOTE>')
+    check("A5 大小写/无引号/多行完整标签", clean4 == "" and len(items4) == 1
+          and items4[0]["group"] == "测试群" and items4[0]["text"] == "第一行 第二行",
           "clean=%r items=%r" % (clean4, items4))
 
 
@@ -375,10 +374,8 @@ def case_b_c2c_natural_language():
               and len(api8.c2c_sent) == 1 and "匹配到" in api8.c2c_sent[0]["content"]
               and len(api9.c2c_sent) == 1 and "没找到" in api9.c2c_sent[0]["content"]
               and len(api8.group_sent) == 0 and len(api9.group_sent) == 0
-              and not any(
-                  r[0] == "assistant" and ("重名群" in r[1] or "不存在的群" in r[1])
-                  for r in mem_after_amb[mem_before_amb:]
-              ),
+              and [r[1] for r in mem_after_amb[mem_before_amb:] if r[0] == "assistant"]
+              == [api8.c2c_sent[0]["content"], api9.c2c_sent[0]["content"]],
               "dup1=%r dup2=%r tail=%r" % (
                   br._gn_load(d, GID_DUP1), br._gn_load(d, GID_DUP2),
                   mem_after_amb[mem_before_amb:]))
@@ -493,7 +490,7 @@ def case_d_proactive_at():
     p2, ids2 = br._resolve_at_tags("<at>alice</at> 记得带资料", [], botdir=d, gid=GID_TEST, appid=BOT_APPID)
     p3, ids3 = br._resolve_at_tags("<at>@阿明</at> 收到没", [], botdir=d, gid=GID_TEST, appid=BOT_APPID)
     p4, ids4 = br._resolve_at_tags("<at>AAAA1111</at> 看看群", [], botdir=d, gid=GID_TEST, appid=BOT_APPID)
-    p5, ids5 = br._resolve_at_tags("<at>用户BBBB2222</at> 来一下", [], botdir=d, gid=GID_TEST, appid=BOT_APPID)
+    p5, ids5 = br._resolve_at_tags("<at>用户:BBBB2222</at> 来一下", [], botdir=d, gid=GID_TEST, appid=BOT_APPID)
     check("D2 无 mentions 时通过 group_members 解析昵称/大小写/@前缀/openid前缀/用户前缀",
           ids1 == [OID_MING] and br._at_markdown(p1, ids1) == '<qqbot-at-user id="%s"/> 明天三点开会' % OID_MING
           and ids2 == [OID_ALICE] and br._at_markdown(p2, ids2) == '<qqbot-at-user id="%s"/> 记得带资料' % OID_ALICE

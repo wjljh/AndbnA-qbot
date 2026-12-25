@@ -960,7 +960,7 @@ def test_tail_fixes():
             g2 = _GateConn(real_conn, lambda s: s.strip().upper().startswith("SELECT"))
             info["conn"] = g2
             held2, err2 = _held_during(
-                lambda gate: (setattr(g2, "_gate", gate), br.archive_search(d1, "hello"))[1])
+                lambda gate: (setattr(g2, "_gate", gate), br.archive_search(d1, "hello", "group", "g1"))[1])
             info["conn"] = real_conn
 
             g3 = _GateConn(real_conn, lambda s: "VACUUM" in s.upper())

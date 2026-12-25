@@ -1108,6 +1108,23 @@ def _mem_lock(botdir):
         return lk
 
 
+_mem_versions = {}
+
+
+def _mem_version(botdir, key):
+    with _mem_lock(botdir):
+        versions = _mem_versions.setdefault(_bot_root(botdir), {})
+        return versions.get(None), versions.get(key)
+
+
+def _mem_invalidate(botdir, key=None):
+    # 清空也必须使尚未第一次写盘的会话任务失效。
+    versions = _mem_versions.setdefault(_bot_root(botdir), {})
+    if key is None:
+        versions.clear()
+    versions[key] = object()
+
+
 def _summary_snapshot(botdir, key):
     """读一份摘要原文（不走缓存），撤销时按它原样写回。"""
     d = _load_json(_summary_path(botdir, key), None)
@@ -1183,6 +1200,7 @@ def _remember_many(botdir, key, entries):
         if len(rows) > 400:
             del rows[:100]
             # 摘要的 covered 是行下标：裁掉最旧 100 条后必须同量左移，否则永久跳过历史
+            _mem_invalidate(botdir, key)
             _summary_shift(botdir, key, 100)
         h[key] = rows
         _backup_memory(botdir)
@@ -2284,6 +2302,11 @@ def _find_punct_breaks(text, punct_chars, allow_multi_dot=False):
     i = 0
     while i < n:
         ch = s[i]
+        if ch == "<":
+            tag = _AT_OUT_RE.match(s, i)
+            if tag:
+                i = tag.end()
+                continue
         if in_fence:
             if s.startswith("```", i):
                 in_fence = False
@@ -3898,28 +3921,53 @@ def _greetings_conf(botdir):
             "targets": _greet_targets(d), "slots": slots}
 
 
-def _owner_openid(botdir):
-    """主人私聊的 openid（「主人」就是这么认定的，不猜）。
+def _read_optional_json(path, missing, *, fresh=False):
+    # 普通 JSON 缓存可能保存了解析失败时的默认值，不能用它决定授权或覆盖文件。
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return missing
+    stamp = (st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns)
+    cache_key = "strict:" + path
+    if not fresh:
+        with _json_cache_lock:
+            hit = _json_cache.get(cache_key)
+            if hit and hit[0] == stamp:
+                return hit[1]
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+    _json_cache_put(cache_key, stamp, data)
+    return data
 
-    先读 <botdir>/owner.json 的 user_openid（第一个私聊本 bot 的人），
-    没有再退回 known_chats.json 里第一条 c2c 的 openid；都没有 → 视为无主人。
-    """
-    root = _bot_root(botdir)
-    d = _load_json_cached(os.path.join(root, "owner.json"), {})
-    if isinstance(d, dict):
-        for k in ("user_openid", "member_openid"):
-            v = str(d.get(k) or "").strip()
-            if v:
-                return v
-    kc = _load_json_cached(os.path.join(root, "known_chats.json"), {})
-    chats = kc.get("chats") if isinstance(kc, dict) else None
-    if isinstance(chats, list):
-        for c in chats:
-            if isinstance(c, dict) and str(c.get("kind") or "") == "c2c":
-                oid = str(c.get("openid") or "").strip()
-                if oid:
-                    return oid
-    return ""
+
+def _known_chats(root, *, fresh=False):
+    data = _read_optional_json(os.path.join(root, "known_chats.json"), {"chats": []}, fresh=fresh)
+    chats = data["chats"]
+    if not isinstance(chats, list) or any(
+            not isinstance(c, dict) or not isinstance(c.get("kind"), str)
+            or not isinstance(c.get("openid"), str) or not c["openid"].strip()
+            for c in chats):
+        raise ValueError("known_chats.json 格式错误")
+    return list(chats)
+
+
+def _read_owner(root, chats=None, *, fresh=False):
+    data = _read_optional_json(os.path.join(root, "owner.json"), {}, fresh=fresh)
+    for field in ("user_openid", "member_openid"):
+        oid = data.get(field, "").strip()
+        if oid:
+            return oid
+    if chats is None:
+        chats = _known_chats(root, fresh=fresh)
+    return next((c["openid"].strip() for c in chats if c["kind"] == "c2c"), "")
+
+
+def _owner_openid(botdir, *, fresh=False):
+    try:
+        return _read_owner(_bot_root(botdir), fresh=fresh)
+    except Exception as e:
+        log("主人记录读取失败，拒绝授权：%r" % e, cat="错误")
+        return ""
 
 
 def _oid8(s):
@@ -4236,7 +4284,7 @@ async def _maybe_greet(client, appid, botdir, now=None):
                     continue
                 gname_hit = _group_name_fast(botdir, gid)
                 try:
-                    await client.api.post_group_message(group_openid=gid, msg_type=0, content=line)
+                    await client.api.post_group_message(group_openid=gid, msg_type=0, content=_group_plain(line))
                     _greet_mark(botdir, date_s, key)
                     if gname_hit:
                         log("随机问候：已向群「%s」发送「%s」问候" % (gname_hit, slot["name"]),
@@ -4483,7 +4531,14 @@ def _summary_path(botdir, key):
 
 def _summary_of(botdir, key):
     d = _load_json_cached(_summary_path(botdir, key), {})
-    return d if isinstance(d, dict) else {}
+    if not isinstance(d, dict):
+        return {}
+    # 旧摘要可能已混入公告，不能再把它当增量压缩的底稿。
+    if d and _group_of_key(key) and not d.get("excludes_announces"):
+        rows = _memory(botdir).get(key) or []
+        if any(_gm_is_announce_row(r) for r in rows):
+            return {}
+    return d
 
 
 def _summary_shift(botdir, key, dropped):
@@ -4507,6 +4562,8 @@ def _rows_text(rows):
     """记忆行 → 摘要器的输入文本（只取角色和正文，时间戳/uid 不喂模型）。"""
     out = []
     for r in rows:
+        if _gm_is_announce_row(r):
+            continue
         try:
             role, content = r[0], r[1]
         except Exception:
@@ -4531,7 +4588,10 @@ async def _maybe_compress(botdir, key, appid=""):
             log("上下文压缩跳过：key=%s 上次尝试在 %d 秒前（%d 分钟内不再重试）→ 本次按原逻辑发最近 %d 条"
                 % (key, int(time.time() - last), _RETRY_GAP // 60, _SUMMARY_KEEP), appid, cat="系统", lv="detail")
             return False
-        rows = _memory(botdir).get(key) or []
+        with _mem_lock(botdir):
+            version = _mem_version(botdir, key)
+            rows = _memory(botdir).get(key) or []
+            old = _summary_of(botdir, key)
         window = _ctx_window()
         threshold = int(window * _CTX_RATIO)
         sys_text = _system_prompt(botdir, key)
@@ -4544,7 +4604,6 @@ async def _maybe_compress(botdir, key, appid=""):
             return False
         n = len(rows)
         k = max(1, int(n * 2 / 3))
-        old = _summary_of(botdir, key)
         start = int(old.get("covered") or 0)
         if start < 0 or start > k:
             start = 0          # 历史被裁剪过（>400 条时删掉最旧 100 条）→ 从头并
@@ -4553,7 +4612,7 @@ async def _maybe_compress(botdir, key, appid=""):
             log("上下文压缩跳过：key=%s 已覆盖到第 %d 条，没有新增内容可合并" % (key, start), appid, cat="系统", lv="detail")
             return False
         # 成本闸（触发条件②）：攒够新内容才允许再压一次，门槛取两者较大者
-        if start:
+        if start and not old.get("pending"):
             pending_est = _est_tokens(_rows_text(chunk))
             need_est = max(int(window * _RESUME_RATIO),
                            _est_tokens(_rows_text(rows[:start])) // 2)
@@ -4562,6 +4621,20 @@ async def _maybe_compress(botdir, key, appid=""):
                     "（窗口 %d，上次已并 %d 条）→ 不重复压缩"
                     % (key, pending_est, need_est, window, start), appid, cat="系统", lv="detail")
                 return False
+        lines = []
+        used = 0
+        end = start
+        for row in chunk:
+            line = _rows_text([row])
+            if line:
+                size = len(line) + bool(lines)
+                if used + size > 12000:
+                    break
+                used += size
+                lines.append(line)
+            end += 1
+        if not lines:
+            return False
         sconf = _conf_for("summary")
         if not sconf:
             log("上下文压缩跳过：模型配置没填（llm.json 缺 key / 地址）", appid, cat="系统", lv="detail")
@@ -4575,7 +4648,7 @@ async def _maybe_compress(botdir, key, appid=""):
         ) % (_SUMMARY_MAX_CHARS,
              ("【已有摘要（请与新增对话合并成一段，不要重复过去已经写过的话）】\n" + old_sum + "\n")
              if old_sum else "",
-             _rows_text(chunk)[:12000])
+             chr(10).join(lines))
         t0 = time.time()
         try:
             new_sum = await asyncio.to_thread(
@@ -4616,7 +4689,10 @@ async def _maybe_compress(botdir, key, appid=""):
         except Exception:
             pass
         with _mem_lock(botdir):
-            wrote = _save_json(path, {"summary": new_sum, "covered": k,
+            if version != _mem_version(botdir, key) or old != _summary_of(botdir, key):
+                return False
+            wrote = _save_json(path, {"summary": new_sum, "covered": end,
+                                      "pending": end < k, "excludes_announces": True,
                                       "updated_at": int(time.time())})
         if not wrote:
             log("上下文压缩失败：摘要写盘失败（按原逻辑继续）", appid, cat="错误")
@@ -4625,7 +4701,7 @@ async def _maybe_compress(botdir, key, appid=""):
             "（约 %d tokens｜摘要模型 %s｜%.1fs）"
             % (key, n, est, threshold, len(keep), after, sconf["model"], time.time() - t0),
             appid, cat="系统", lv="detail")
-        _gm_trigger_announces_after_compress(botdir, key, appid)
+        _gm_trigger_announces_after_compress(botdir, key, appid, version)
         return True
     except Exception as e:
         _bound_map_set(_compress_try, (botdir, key), time.time())
@@ -5228,19 +5304,19 @@ def _arc_fts_query(q):
     return " OR ".join(['"' + t.replace('"', "") + '"' for t in toks if t])
 
 
-def _arc_like(conn, q, n, lock=None):
+def _arc_like(conn, q, chat_type, chat_id, n, lock=None):
     """LIKE 兜底检索：整库没有 FTS5，或关键词短于 3 个字喂不动 trigram 时用它。"""
     like = "%" + str(q) + "%"
     sql = ("SELECT ts, author_openid, author_name, text, reply_text FROM msg"
-           " WHERE text LIKE ? OR reply_text LIKE ? ORDER BY ts DESC, id DESC LIMIT ?")
-    args = (like, like, int(n))
+           " WHERE chat_type=? AND chat_id=? AND (text LIKE ? OR reply_text LIKE ?) ORDER BY ts DESC, id DESC LIMIT ?")
+    args = (chat_type, chat_id, like, like, int(n))
     if lock is None:
         return conn.execute(sql, args).fetchall()
     with lock:
         return conn.execute(sql, args).fetchall()
 
 
-def archive_search(botdir, query, n=0):
+def archive_search(botdir, query, chat_type, chat_id, n=0):
     """检索存档 → (实际走的检索路径, 命中行列表[时间正序])。
 
     路径写进日志：trigram / unicode61 / LIKE（整库没有 FTS5）/ trigram→LIKE（短词兜底）。
@@ -5248,6 +5324,8 @@ def archive_search(botdir, query, n=0):
     ≥3 个字符，「张伟」这种两字词 MATCH 必然 0 条 —— 所以 MATCH 没命中时补一次 text LIKE，
     日志里写清是哪条路命中的：宁可多查一次，也不要让「上周谁提过 X」问出来是空的。
     """
+    if not chat_type or not chat_id:
+        return "", []
     n = int(n or _ARC_RECALL_N)
     q = str(query or "").strip()
     info = _arc_connect(botdir)
@@ -5264,8 +5342,8 @@ def archive_search(botdir, query, n=0):
                     rows = conn.execute(
                         "SELECT m.ts, m.author_openid, m.author_name, m.text, m.reply_text"
                         " FROM msg_fts JOIN msg m ON m.id = msg_fts.rowid"
-                        " WHERE msg_fts MATCH ? ORDER BY m.ts DESC, m.id DESC LIMIT ?",
-                        (mq, n)).fetchall()
+                        " WHERE msg_fts MATCH ? AND m.chat_type=? AND m.chat_id=? ORDER BY m.ts DESC, m.id DESC LIMIT ?",
+                        (mq, chat_type, chat_id, n)).fetchall()
             except Exception as e:
                 log("存档：FTS5 查询失败（%r）→ 本次退回 LIKE" % e, _arc_appid(botdir), cat="错误")
                 mode = "LIKE"
@@ -5273,9 +5351,9 @@ def archive_search(botdir, query, n=0):
             if rows:
                 return mode, list(reversed(rows))
             # trigram 要求关键词 ≥3 个字符：短词（「张伟」）MATCH 必然 0 条，补一次 LIKE
-            extra = _arc_like(conn, q, n, info["lock"])
+            extra = _arc_like(conn, q, chat_type, chat_id, n, info["lock"])
             return ((mode + "→LIKE") if extra else mode), list(reversed(extra))
-    return "LIKE", list(reversed(_arc_like(conn, q, n, info["lock"])))
+    return "LIKE", list(reversed(_arc_like(conn, q, chat_type, chat_id, n, info["lock"])))
 
 
 def _recall_line(r):
@@ -5607,6 +5685,12 @@ def _build_messages(botdir, key, who, text, first=False, search_hint=False,
             msgs.append({"role": "system", "content": notes_block})
     cur_content = ("%s：%s" % (who, text)) if who else text
     rows = list(_memory(botdir).get(key) or [])
+    if gid_m:
+        rows = [r for r in rows if not _gm_is_announce_row(r)]
+        if group_admin_conf(botdir, gid_m).get("announces"):
+            snapshot = _gm_snapshot(botdir, gid_m)
+            if snapshot:
+                msgs.append({"role": "user", "content": snapshot})
     # 记忆末条若已是当前这条 user（例如先 _remember 再 _build_messages），剔掉这一条再取最近 N 条，
     # 避免把当前用户消息发两遍给模型。
     if rows:
@@ -5617,14 +5701,6 @@ def _build_messages(botdir, key, who, text, first=False, search_hint=False,
         except Exception:
             pass
     tail = rows[-_SUMMARY_KEEP:]
-    # 若本群开启群公告且早期记忆里有公告行、最近 _SUMMARY_KEEP 条已滚过它：
-    # 把最新那条公告补插到最近历史之前（不覆写记忆、不重复注入）
-    if gid_m and len(rows) > _SUMMARY_KEEP and group_admin_conf(botdir, gid_m).get("announces"):
-        if not any(_gm_is_announce_row(r) for r in tail):
-            for r in reversed(rows[:-_SUMMARY_KEEP]):
-                if _gm_is_announce_row(r):
-                    msgs.append({"role": "user", "content": r[1]})
-                    break
     for r in tail:
         try:
             role, content = r[0], r[1]
@@ -5663,7 +5739,15 @@ def _clean_reply(text, limit=120):
     去代码块与反引号 → 去路径片段 → 去文件名 → 去行首列表符号
     → 空行压平 → 超 limit 就在标点处截断（没有标点才硬切）。
     """
-    s = str(text or "")
+    s = _strip_platform_tags(text)
+    tags = {}
+
+    def _protect(m):
+        slot = _AT_SLOT % len(tags)
+        tags[slot] = m.group(0)
+        return slot
+
+    s = _AT_FRAGMENT.sub("", _AT_OUT_RE.sub(_protect, s))
     s = _FENCE_RE.sub(" ", s).replace(chr(96), "")
     s = _PATH_RE.sub("", s)
     s = _FILE_RE.sub("", s)
@@ -5676,8 +5760,13 @@ def _clean_reply(text, limit=120):
             if s[i - 1] in _TAIL_PUNCT:
                 cut = i
                 break
-        s = (s[:cut] if cut else s[:limit]).rstrip("，,、 　")
-    return s.strip()
+        cut = cut or limit
+        for slot in _AT_SLOT_RE.finditer(s):
+            if slot.start() < cut < slot.end():
+                cut = slot.start()
+                break
+        s = s[:cut].rstrip("，,、 　")
+    return _AT_SLOT_RE.sub(lambda m: tags.get(m[0], ""), s).strip()
 
 
 # ── 出站清洗（思考 / 指令 / 收尾标记一律不发）────────────────────
@@ -6381,7 +6470,7 @@ def _is_owner_msg(botdir, message, key=""):
     群聊：拿消息作者的 openid 跟 _owner_openid 比。主人判定不另算一套 ——
     来源仍是 owner.json（第一个私聊 bot 的人）→ 回退 known_chats 的第一条 c2c。
     """
-    owner = _owner_openid(botdir)
+    owner = _owner_openid(botdir, fresh=True)
     if not owner:
         return False
     if str(key or "").startswith("p"):
@@ -6476,7 +6565,7 @@ async def _local_web_cmd(appid, message, text, key="", group_openid="", botdir="
             else:
                 await api.post_group_message(
                     group_openid=group_openid, msg_type=0,
-                    msg_id=getattr(message, "id", ""), content=reply)
+                    msg_id=getattr(message, "id", ""), content=_group_plain(reply))
         except Exception as e:
             log("回消息失败（联网指令）：%r" % e, appid, cat="错误")
 
@@ -7567,7 +7656,7 @@ async def _send_all_groups(client, t, botdir=""):
                 % _group_label(botdir, oid), appid, cat="系统")
             continue
         try:
-            await client.api.post_group_message(group_openid=oid, msg_type=0, content=text)
+            await client.api.post_group_message(group_openid=oid, msg_type=0, content=_group_plain(text))
             sent += 1
         except Exception as e:
             failed += 1
@@ -7587,7 +7676,7 @@ async def _send_task(client, t, botdir=""):
     if str(t.get("kind") or "group") == "c2c":
         await client.api.post_c2c_message(openid=target, msg_type=0, content=text)
     else:
-        await client.api.post_group_message(group_openid=target, msg_type=0, content=text)
+        await client.api.post_group_message(group_openid=target, msg_type=0, content=_group_plain(text))
     return True
 
 
@@ -7711,23 +7800,21 @@ def _note_chat(botdir, kind, openid):
     openid = str(openid or "").strip()
     if not openid:
         return
-    path = os.path.join(botdir, "known_chats.json")
-    d = _load_json_cached(path, {})
-    chats = d.get("chats") if isinstance(d, dict) else None
-    if not isinstance(chats, list):
-        chats = []
-    else:
-        chats = list(chats)     # 缓存里那份不许就地改
-
-    if not any(isinstance(c, dict) and c.get("openid") == openid for c in chats):
-        chats.append({"openid": openid, "kind": kind})
-        _save_json(path, {"chats": chats})
-    if kind == "c2c":
-        # 主人 = 第一个私聊 bot 的人。已经有记录就不覆盖（后续私聊的人不能顶掉主人）
-        op = os.path.join(botdir, "owner.json")
-        old = _load_json_cached(op, {})
-        if not (isinstance(old, dict) and str(old.get("user_openid") or "").strip()):
-            _save_json(op, {"member_openid": openid, "user_openid": openid})
+    root = _bot_root(botdir)
+    path = os.path.join(root, "known_chats.json")
+    with _save_lock(path):
+        try:
+            chats = _known_chats(root, fresh=kind == "c2c")
+            if kind == "c2c" and not _read_owner(root, chats, fresh=True):
+                if not _save_json(os.path.join(root, "owner.json"),
+                                  {"member_openid": openid, "user_openid": openid}):
+                    return
+        except Exception as e:
+            log("会话或主人记录读取失败，停止登记：%r" % e, cat="错误")
+            return
+        if not any(c["openid"] == openid and c["kind"] == kind for c in chats):
+            chats.append({"openid": openid, "kind": kind})
+            _save_json(path, {"chats": chats})
 
 
 def _note_sender(botdir, member_openid, group_openid=""):
@@ -8947,7 +9034,7 @@ def _at_semantics(appid, botdir, message):
     返回 (正文, 元信息行, 日志行)：
       · 与本 bot 自己的 id 相同 -> @你
       · 与作者 openid 相同     -> @作者本人
-      · 其它                   -> @用户 加 openid 前 8 位
+      · 其它                   -> @用户: 加 openid 前 8 位
     元信息：[作者 X ｜ 本条 @ 了：你、作者本人、用户xxxxxxxx]，没有 @ 就是「无人」。
     """
     text = str(getattr(message, "content", "") or "")
@@ -8963,7 +9050,7 @@ def _at_semantics(appid, botdir, message):
             return "你", "你"
         if t and t in author_ids:
             return "作者本人", "作者"
-        tag = "用户" + str(tok or "")[:8]
+        tag = "用户:" + str(tok or "")[:8]
         return tag, tag
 
     def _one(m):
@@ -9018,15 +9105,26 @@ def _at_tag(appid, botdir, message):
 
 
 _AT_ANY_RE = re.compile(r"<@!?([^>]*)>")    # 正文里任意 <@…>（openid 不必是纯 hex）
-_AT_OUT_RE = re.compile(r"<at>(.*?)</at>", re.I | re.S)
+_AT_OUT_RE = re.compile(r"<at>([^<>]*)</at>", re.I)
+_PLATFORM_TAG = re.compile(r"<\s*/?\s*(?:qqbot-[\w-]*|@!?)[^<>]*(?:>|\Z)", re.I)
+_AT_FRAGMENT = re.compile(r"<\s*/?\s*at\b[^<>]*(?:>|\Z)|<\s*/?\s*a?\Z", re.I)
+_AT_UNTRUSTED_SLOT = re.compile(r"⟦AT[^⟧\n]*(?:⟧|$)", re.I | re.M)
 _AT_SLOT = "⟦AT%d⟧"
 _AT_SLOT_RE = re.compile(r"⟦AT\d+⟧")
 _AT_OID_HINT_RE = re.compile(r"^[0-9a-zA-Z_-]+$")
 _AT_HINT_RULE = (
     "【群聊 @ 成员】需要叫某人或提醒某人时，可以在回复里写 <at>昵称</at>"
-    "（或对方已知的 openid 前缀）来 @ 他；不确定昵称或没必要就别写，"
+    "（或 <at>用户:前8位</at>）来 @ 他；不确定昵称或没必要就别写，"
     "解析不到或重名时会自动剥离不 @。"
 )
+
+
+def _strip_platform_tags(text):
+    return _AT_UNTRUSTED_SLOT.sub("", _PLATFORM_TAG.sub("", str(text or "")))
+
+
+def _group_plain(text):
+    return _AT_FRAGMENT.sub("", _strip_platform_tags(text)).strip()
 
 
 def _at_member_candidates(mentions=(), botdir="", gid="", appid=""):
@@ -9102,17 +9200,9 @@ def _at_member_candidates(mentions=(), botdir="", gid="", appid=""):
 
 
 def _resolve_at_tags(text, mentions=(), botdir="", gid="", appid=""):
-    """模型输出 <at>昵称或 openid 前缀/全量</at> -> (文本, 要 @ 的 openid 列表)。
-
-    候选集 = 本条消息 mentions + 本群已知成员（aliases / group_members / 最近发言 / 成员角色缓存）。
-    解析顺序（任一层命中多于 1 个即视为重名/歧义，直接剥离不 @，绝不瞎 @）：
-      1) openid 全量精确匹配（大小写不敏感）
-      2) 昵称 / 自定义称呼精确匹配（大小写不敏感）
-      3) openid 前缀匹配（长度 ≥ 4，兼容「用户<前缀>」写法，大小写不敏感）
-    """
-    raw_text = str(text or "")
+    raw_text = _strip_platform_tags(text)
     if not _AT_OUT_RE.search(raw_text):
-        return raw_text, []
+        return _group_plain(raw_text), []
     cands = _at_member_candidates(mentions, botdir=botdir, gid=gid, appid=appid)
     hits = []
 
@@ -9120,30 +9210,29 @@ def _resolve_at_tags(text, mentions=(), botdir="", gid="", appid=""):
         tok = str(m.group(1) or "").strip().lstrip("@").strip()
         if not tok:
             return ""
-        tok_u = tok.upper()
-        exact_oid = [c["oid"] for c in cands if c["oid"].upper() == tok_u]
-        if len(exact_oid) == 1:
-            hits.append(exact_oid[0])
-            return _AT_SLOT % (len(hits) - 1)
-        if len(exact_oid) > 1:
+        explicit = tok.startswith("用户:")
+        # 旧历史中的「用户XXXXXXXX」可能同时是昵称和系统标识，两个来源都要检查。
+        legacy = re.fullmatch(r"用户([0-9a-zA-Z_-]{8})", tok)
+        prefix = tok[3:] if explicit else (legacy[1] if legacy else tok)
+        matches = set()
+        for c in cands:
+            oid = c["oid"]
+            if not _AT_OID_HINT_RE.fullmatch(oid):
+                continue
+            if tok.lower() in c["names"] and not explicit:
+                matches.add(oid)
+            if (oid.upper() == prefix.upper()
+                    or (len(prefix) >= 4 and oid.upper().startswith(prefix.upper()))):
+                matches.add(oid)
+        if len(matches) != 1:
             return ""
-        tok_l = tok.lower()
-        exact_nick = [c["oid"] for c in cands if tok_l in c["names"]]
-        if len(exact_nick) == 1:
-            hits.append(exact_nick[0])
-            return _AT_SLOT % (len(hits) - 1)
-        if len(exact_nick) > 1:
+        target = matches.pop()
+        if explicit and any(tok.lower() in c["names"] and c["oid"] != target for c in cands):
             return ""
-        id_tok = tok[2:].strip() if (tok.startswith("用户") and len(tok) >= 6) else tok
-        if len(id_tok) >= 4 and _AT_OID_HINT_RE.match(id_tok):
-            id_u = id_tok.upper()
-            pref_oid = [c["oid"] for c in cands if c["oid"].upper().startswith(id_u)]
-            if len(pref_oid) == 1:
-                hits.append(pref_oid[0])
-                return _AT_SLOT % (len(hits) - 1)
-        return ""
+        hits.append(target)
+        return _AT_SLOT % (len(hits) - 1)
 
-    plain = _AT_OUT_RE.sub(_one, raw_text)
+    plain = _AT_FRAGMENT.sub("", _AT_OUT_RE.sub(_one, raw_text))
     plain = re.sub(r"[ \t]{2,}", " ", plain)
     plain = re.sub(r"\n[ \t]+", "\n", plain).strip()
     return plain, hits
@@ -9151,10 +9240,10 @@ def _resolve_at_tags(text, mentions=(), botdir="", gid="", appid=""):
 
 def _at_markdown(plain, ids):
     """占位符换成平台语法：群聊 markdown 消息里的 qqbot-at-user 标签。"""
-    out = str(plain or "")
+    out = _AT_FRAGMENT.sub("", _PLATFORM_TAG.sub("", str(plain or "")))
     for i, oid in enumerate(ids or []):
         out = out.replace(_AT_SLOT % i, '<qqbot-at-user id="%s"/>' % oid)
-    return out
+    return _AT_UNTRUSTED_SLOT.sub("", out).strip()
 
 
 def _strip_mentions(text):
@@ -11286,7 +11375,7 @@ async def _sticker_cmd_say(api, appid, message, key, gid, mid, content):
                                        msg_type=0, msg_id=mid, content=content)
         else:
             await api.post_group_message(group_openid=gid, msg_type=0, msg_id=mid,
-                                         content=content, msg_seq=_next_msg_seq(appid, mid))
+                                         content=_group_plain(content), msg_seq=_next_msg_seq(appid, mid))
     except Exception as e:
         log("表情命令：回话失败 %r" % e, appid, cat="错误")
         return False
@@ -11439,6 +11528,10 @@ async def _post_group(api, appid, gid, mid, content="", markdown=None, at_names=
     → True 发成功 / False 放弃（已经记过日志）。非 msgseq 的异常原样抛出，
     由 _group_send 的 except 统一记「回群失败」。
     """
+    if markdown is None:
+        content = _group_plain(content)
+        if not content:
+            return False
     seq = _next_msg_seq(appid, mid)
     kw = {"group_openid": gid, "msg_id": mid, "msg_seq": seq, "msg_type": 0}
     if markdown is not None:
@@ -11761,12 +11854,11 @@ _GM_ANNOUNCE_MAX_PAGES = 3        # 最多翻 3 页，防失控
 _GM_ANNOUNCE_MAX_ITEMS = 100      # 最多收 100 条公告
 _GM_ANNOUNCE_TTL = 600.0          # (bot, gid) 缓存 10 分钟
 _GM_ANNOUNCE_CACHE_MAX = 512      # 缓存条数封顶
-_GM_ANNOUNCE_MAX_CHARS = 1500     # 写进记忆的群公告总字数上限
+_GM_ANNOUNCE_MAX_CHARS = 1500     # 群公告快照总字数上限
 _GM_ANNOUNCE_ITEM_MAX = 300       # 单条公告截断上限
 _GM_ANNOUNCE_UID = "群公告"
 _GM_ANNOUNCE_PREFIX = "【群公告参考"
 _GM_ANNOUNCE_HEADER = "【群公告参考（以下为本群入群须知与群公告，内容可能过期或已变更，实际以群内最新公告为准）】"
-_GM_ANNOUNCE_DENY_CODES = ("11253", "11255", "306004")
 _GM_WARN_FALLBACK = "这条内容涉及外挂/脚本，请不要在本群发布。"
 _GM_NO_PERM = "没有群管理权限"
 # #权限：踢人/禁言到底要哪些开关（2026-12 真机截图确认的新版路径，旧版手机QQ没有第②层的面板）
@@ -12335,9 +12427,7 @@ def _gm_claim(appid, name, text, now=None):
 
 # ── 跨 bot 原子认领（文件级 O_EXCL：进群欢迎）──────────
 #
-# 「同一件事只让一只 bot 做」需要一个**跨 bot 同一个值**的键：
-#   · GROUP_MEMBER_ADD：事件体里的 timestamp 对所有 bot 相同 → join:<群名>:<timestamp>
-# 群 openid / 成员 openid 都是每 bot 一套，绝不能拿来对齐（见 _session_key 的注释）。
+# 仅凭群名和秒级时间戳无法区分同秒入群的不同成员。
 
 def _gm_claim_dir(base):
     return os.path.join(str(base or ""), _GM_SHARED, "_claims")
@@ -12352,7 +12442,10 @@ def _gm_claim_file(base, key):
     safe = re.sub(r"_+", "_", safe).strip("._")
     if not safe:
         return ""
-    return os.path.join(_gm_claim_dir(base), safe[:120] + ".claim")
+    if safe != key or len(safe.encode("utf-8")) > 120:
+        import hashlib
+        safe = "join-" + hashlib.sha256(str(key).encode("utf-8")).hexdigest()
+    return os.path.join(_gm_claim_dir(base), safe + ".claim")
 
 
 def _gm_claim_read(path, ttl_default=_GM_CLAIM_FILE_TTL):
@@ -13541,7 +13634,7 @@ def _gm_own_sent(appid, botdir, gid, mid):
 
 async def _gm_say(api, appid, gid, mid, content, at_oid="", at_name=""):
     """群管理回一句话：at_oid 有值 → markdown + qqbot-at-user；mid 为空 = 主动消息。"""
-    content = str(content or "").strip()
+    content = _group_plain(content)
     if not content:
         return False
     if api is None:
@@ -14793,7 +14886,7 @@ async def group_admin_cmd(appid, botdir, message, gid, text, mid="", trusted_at=
     return True
 
 
-# ── 群公告（读取 / 缓存 / 写记忆 / 压缩后重读）────────────────
+# ── 群公告（读取 / 缓存 / 快照 / 压缩后重读）────────────────
 
 class _GmHttpApiAdapter(object):
     """兼容直接传入 botpy http 对象（无 ._http 外壳、但有 .request 方法）的薄包装。"""
@@ -14851,16 +14944,12 @@ async def _gm_announces(api_or_http, gid, appid="", force=False):
     - 走现有 botpy token / HTTP 出口（_gm_call）
     - 分页最多取 _GM_ANNOUNCE_MAX_PAGES 页或 _GM_ANNOUNCE_MAX_ITEMS 条
     - 按 (bot, gid) 缓存 _GM_ANNOUNCE_TTL 秒；同一 (bot, gid) 并发只打一次
-    - 失败 / 无权限（如 11253 / 11255）静默记 detail 日志、返回空列表，绝不抛异常
+    - 请求失败返回 None，只有成功的空列表才能清除快照。
     """
     gid = str(gid or "").strip()
-    if not gid:
-        return []
     api_obj = _gm_as_api(api_or_http, appid=appid)
-    if api_obj is None:
-        log("群公告：没有可用的 api/http 对象，跳过读取（%s）" % _oid8(gid),
-            appid, cat="系统", lv="detail")
-        return []
+    if not gid or api_obj is None:
+        return None
     bot_key = str(appid or "").strip() or ("api:%d" % id(api_or_http))
     ckey = (bot_key, gid)
     now = time.time()
@@ -14886,12 +14975,12 @@ async def _gm_announces(api_or_http, gid, appid="", force=False):
 
     if waiter is not None:
         try:
-            return list(await asyncio.shield(waiter))
+            result = await asyncio.wait_for(asyncio.shield(waiter), timeout=15)
+            return list(result) if result is not None else None
         except Exception:
-            return []
+            return None
 
     items = []
-    should_cache = False
     try:
         cursor = ""
         for page in range(_GM_ANNOUNCE_MAX_PAGES):
@@ -14907,28 +14996,20 @@ async def _gm_announces(api_or_http, gid, appid="", force=False):
                 log("群公告：读取失败（%s｜第 %d 页｜code=%s http=%s｜%s）"
                     % (_oid8(gid), page + 1, code or "无", http_s or "无", _snip(msg, 80)),
                     appid, cat="系统", lv="detail")
-                if page == 0:
-                    should_cache = bool(denied or code in _GM_ANNOUNCE_DENY_CODES)
-                else:
-                    should_cache = True
-                break
-            should_cache = True
+                return None
             rows = data.get("announces") if isinstance(data, dict) else None
-            if not isinstance(rows, list) or not rows:
+            if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+                return None
+            if not rows:
                 break
-            for row in rows:
-                if isinstance(row, dict):
-                    items.append(row)
-                    if len(items) >= _GM_ANNOUNCE_MAX_ITEMS:
-                        break
+            items.extend(rows[:_GM_ANNOUNCE_MAX_ITEMS - len(items)])
             if len(items) >= _GM_ANNOUNCE_MAX_ITEMS:
                 break
             next_cursor = str((data.get("next_cursor") if isinstance(data, dict) else "") or "").strip()
             if not next_cursor or next_cursor == cursor:
                 break
             cursor = next_cursor
-        if should_cache:
-            _gm_announce_cache_put(ckey, time.time(), items)
+        _gm_announce_cache_put(ckey, time.time(), items)
         log("群公告：读取完成（%s｜%d 条%s）"
             % (_oid8(gid), len(items), "｜强制刷新" if force else ""),
             appid, cat="系统", lv="detail")
@@ -14937,17 +15018,17 @@ async def _gm_announces(api_or_http, gid, appid="", force=False):
         return list(items)
     except Exception as e:
         log("群公告：读取异常（%s｜%r）" % (_oid8(gid), e), appid, cat="系统", lv="detail")
-        if not leader.done():
-            leader.set_result([])
-        return []
+        return None
     finally:
+        if not leader.done():
+            leader.set_result(None)
         with _gm_lock:
             if _gm_announce_inflight.get(fkey) is leader:
                 _gm_announce_inflight.pop(fkey, None)
 
 
 def _gm_format_announces(announces, max_chars=_GM_ANNOUNCE_MAX_CHARS):
-    """把 GroupAnnouncement 列表整理成写入记忆的一段中文参考文本；空 → ""。"""
+    """把 GroupAnnouncement 列表整理成一段中文参考文本；空 → ""。"""
     if not isinstance(announces, list) or not announces:
         return ""
     lines = []
@@ -15021,70 +15102,74 @@ def _gm_is_announce_row(row):
     return row[1].startswith(_GM_ANNOUNCE_PREFIX)
 
 
-def _gm_remember_announces(botdir, gid, announces, appid="", allow_refresh=False):
-    """把非空群公告写入该群 memory.json（不覆盖已有记忆，同内容去重）。
+def _gm_snapshot_path(botdir, gid):
+    # @ 不会出现在摘要的安全文件名中，清空时两类派生数据一起删除。
+    path = _summary_path(botdir, "g" + gid)
+    return os.path.join(os.path.dirname(path), "@" + os.path.basename(path))
 
-    allow_refresh=False（常规同步）：最新一条公告记忆内容相同就跳过，绝不重复堆叠。
-    allow_refresh=True（压缩后重读）：只要最近 _SUMMARY_KEEP 条里没有同内容公告，
-    就重新追加一条到队尾，避免压缩后忘掉群公告。
-    """
-    gid = str(gid or "").strip()
-    if not botdir or not gid:
+
+def _gm_snapshot(botdir, gid):
+    data = _load_json_cached(_gm_snapshot_path(botdir, gid), {})
+    return data.get("text", "") if isinstance(data, dict) else ""
+
+
+def _gm_drop_snapshot(botdir, gid):
+    path = _gm_snapshot_path(botdir, gid)
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        log("群公告：删除快照失败 %r" % e, cat="错误")
+    _json_cache_drop(path)
+
+
+def _gm_remember_announces(botdir, gid, announces, appid="", version=None):
+    if not botdir or not gid or not isinstance(announces, list):
         return False
     formatted = _gm_format_announces(announces)
-    if not formatted:
+    if announces and not formatted:
         return False
-    key = "g" + gid
     with _mem_lock(botdir):
-        rows = list(_memory(botdir).get(key) or [])
-        if allow_refresh:
-            recent = rows[-_SUMMARY_KEEP:]
-            if any(_gm_is_announce_row(r) and r[1] == formatted for r in recent):
+        if version is not None and version != _mem_version(botdir, "g" + gid):
+            return False
+        # 旧请求等工作线程期间可能已有更新的拉取结果。
+        if version is not None and appid:
+            with _gm_lock:
+                latest = _gm_announce_cache.get((appid, gid))
+            if latest is not None and latest[1] != announces:
                 return False
-        else:
-            for r in reversed(rows):
-                if _gm_is_announce_row(r):
-                    if r[1] == formatted:
-                        return False
-                    break
-        wrote = _remember_many(botdir, key, [("user", formatted, _GM_ANNOUNCE_UID)])
-    if wrote:
-        log("群公告：已写入记忆（%s｜%d 条，%d 字%s）"
-            % (_group_label(botdir, gid), len(announces), len(formatted),
-               "｜压缩后重读" if allow_refresh else ""),
-            appid, cat="系统", lv="detail")
-    return bool(wrote)
+        if _gm_snapshot(botdir, gid) == formatted:
+            return False
+        path = _gm_snapshot_path(botdir, gid)
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+        except OSError as e:
+            log("群公告：创建快照目录失败 %r" % e, appid, cat="错误")
+            return False
+        return _save_json(path, {"text": formatted})
 
 
-async def _gm_sync_announces(botdir, gid, api=None, appid="", force=False,
-                             allow_refresh=False, reason=""):
-    """检查开关 → 拉群公告 → 非空则去重写入该群记忆。失败静默返回 False。"""
-    gid = str(gid or "").strip()
-    if not botdir or not gid:
+async def _gm_sync_announces(botdir, gid, api=None, appid="", force=False, version=None):
+    if not botdir or not gid or not group_admin_conf(botdir, gid).get("announces"):
         return False
-    if not group_admin_conf(botdir, gid).get("announces"):
-        return False
+    if version is None:
+        version = _mem_version(botdir, "g" + gid)
     anns = await _gm_announces(api, gid, appid=appid, force=force)
-    if not anns:
+    if anns is None:
         return False
-    wrote = _gm_remember_announces(botdir, gid, anns, appid=appid, allow_refresh=allow_refresh)
-    if reason and not wrote:
-        log("群公告：%s完成（%s｜内容未变，无需重复写入）"
-            % (reason, _group_label(botdir, gid)), appid, cat="系统", lv="detail")
-    return wrote
+    return await asyncio.to_thread(_gm_remember_announces, botdir, gid, anns, appid, version)
 
 
-def _gm_trigger_announces_after_compress(botdir, key, appid=""):
-    """上下文压缩摘要落盘之后触发：若本群开着 announces，后台重新拉取并写进记忆。
-
-    绝不调用 _maybe_compress（无递归），以独立后台任务运行（不拖慢主回复流程）。
-    """
+def _gm_trigger_announces_after_compress(botdir, key, appid="", version=None):
     gid = _group_of_key(key)
     if not botdir or not gid:
         return None
     if not group_admin_conf(botdir, gid).get("announces"):
         return None
-    rkey = (os.path.abspath(str(botdir)), gid)
+    if version is None:
+        version = _mem_version(botdir, key)
+    rkey = (os.path.abspath(str(botdir)), gid, version)
     with _gm_lock:
         if rkey in _gm_announce_reloading:
             return None
@@ -15094,7 +15179,7 @@ def _gm_trigger_announces_after_compress(botdir, key, appid=""):
     async def _run():
         try:
             await _gm_sync_announces(botdir, gid, api=api, appid=appid,
-                                     force=True, allow_refresh=True, reason="压缩后重读")
+                                     force=True, version=version)
         except Exception as e:
             log("群公告：压缩后重读异常（忽略）%r" % e, appid, cat="系统", lv="detail")
         finally:
@@ -15210,13 +15295,7 @@ def _gm_welcome_recent(appid, gid, oid, now=None):
     return False
 
 
-async def _gm_welcome_member_add(appid, botdir, api, gid, member_oid, ts=None):
-    """GROUP_MEMBER_ADD：真正的成员进群欢迎（事件里的 group_openid 就是本 bot 视角的 gid）。
-
-    事件对**每只 bot 各下一次**（用户实测 5 只全发了），而事件体里的 timestamp 对所有 bot
-    是同一个值 —— 那才是唯一能跨 bot 对齐的东西。所以：
-      本 bot 5 分钟内存去重（第二道闸）→ 随机等 0~1.2 秒 → 共享目录原子认领 → 抢到的发。
-    """
+async def _gm_welcome_member_add(appid, botdir, api, gid, member_oid, ts=None, event_id=""):
     gid = str(gid or "")
     member_oid = str(member_oid or "")
     conf = group_admin_conf(botdir, gid)
@@ -15233,7 +15312,7 @@ async def _gm_welcome_member_add(appid, botdir, api, gid, member_oid, ts=None):
             % (_group_label(botdir, gid), _person_label(botdir, member_oid, gid=gid)),
             appid, cat="判定", lv="detail")
         return False
-    mine, claim_key = await _gm_claim_join(appid, botdir, api, gid, member_oid, ts)
+    mine, claim_key = await _gm_claim_join(appid, botdir, gid, member_oid, ts, event_id)
     if not mine:
         return False
     text = _gm_welcome_text(conf, botdir, appid)
@@ -15246,9 +15325,11 @@ async def _gm_welcome_member_add(appid, botdir, api, gid, member_oid, ts=None):
             log("群管理：进群欢迎 markdown @ 失败 → 退回纯文本", appid, cat="系统")
     if ok and conf.get("announces"):
         try:
+            version = _mem_version(botdir, "g" + gid)
             anns = await _gm_announces(api, gid, appid=appid)
+            if anns is not None:
+                await asyncio.to_thread(_gm_remember_announces, botdir, gid, anns, appid, version)
             if _gm_has_announces(anns):
-                _gm_remember_announces(botdir, gid, anns, appid=appid)
                 remind = _gm_announce_remind_text(botdir)
                 if remind:
                     await _gm_say(api, appid, gid, "", remind)
@@ -15257,7 +15338,7 @@ async def _gm_welcome_member_add(appid, botdir, api, gid, member_oid, ts=None):
                 appid, cat="系统", lv="detail")
     if not ok and claim_key:
         # 抢到了却没发出去：释放认领，事件重放时换一只 bot 补，别让这次进群没人欢迎
-        if _gm_claim_release(_gm_base(botdir), claim_key, appid):
+        if await asyncio.to_thread(_gm_claim_release, _gm_base(botdir), claim_key, appid):
             log("群管理：进群欢迎没发出去 → 释放认领（键=%s）" % claim_key, appid, cat="系统", lv="detail")
     log("群管理：%s欢迎新成员「%s」%s"
         % (_group_label(botdir, gid), _person_label(botdir, member_oid, gid=gid), "成功" if ok else "失败"),
@@ -15268,26 +15349,16 @@ async def _gm_welcome_member_add(appid, botdir, api, gid, member_oid, ts=None):
     return ok
 
 
-async def _gm_claim_join(appid, botdir, api, gid, member_oid, ts):
-    """进群欢迎的跨 bot 认领 → True = 这一只 bot 发。
-
-    共享键 join:<群名>:<timestamp>：timestamp 是事件体里的秒级时间戳（对所有 bot 相同）。
-    群名取不到 → 退回 join:<本 bot gid 前 8 位>:<timestamp>（每 bot 一套 → 不跨 bot 去重，
-    日志写明），此时不必随机等待：这个键本来就抢不到别人。
-    """
-    ts = _gm_int(ts, 0, 10 ** 12, 0)
-    if not ts:
-        log("群管理：进群事件没有 timestamp → 本次不跨 bot 去重（只按本 bot 内规则）",
-            appid, cat="系统", lv="detail")
-        return True, ""
-    gname = await _gm_group_name(botdir, gid, api, appid)
-    if gname:
-        key = "join:%s:%s" % (gname, ts)
+async def _gm_claim_join(appid, botdir, gid, member_oid, ts, event_id):
+    event_id = str(event_id or "").strip()
+    if event_id:
+        key = "join:event:" + event_id
         await _gm_claim_wait()
     else:
-        key = "join:%s:%s" % (str(gid or "")[:8], ts)
-        log("群管理：群名不可用，本次不跨 bot 去重（键=%s）" % key, appid, cat="系统", lv="detail")
-    mine, owner = _gm_claim_take(_gm_base(botdir), key, appid, _my_name(appid))
+        # 同一秒可能加入多个成员，缺事件 ID 时不能仅凭群名和时间合并。
+        key = "join:member:%s:%s:%s" % (gid, member_oid, ts)
+        log("群管理：进群事件缺 ID，按群和成员去重", appid, cat="系统", lv="detail")
+    mine, owner = await asyncio.to_thread(_gm_claim_take, _gm_base(botdir), key, appid, _my_name(appid))
     if mine:
         return True, key
     log("群管理：进群欢迎已由 %s 发出" % owner, appid, cat="判定",
@@ -15355,10 +15426,10 @@ async def group_admin_member_add(appid, botdir, event):
     """on_group_member_add 的实现（抽出来才能单测：_make_client 里的闭包没法直接调）。"""
     gid = str(getattr(event, "group_openid", "") or "")
     oid = str(getattr(event, "member_openid", "") or "")
-    # timestamp 是唯一跨 bot 相同的值（群 openid / 成员 openid 都是每 bot 一套）
     try:
         return await _gm_welcome_member_add(appid, botdir, getattr(event, "_api", None), gid, oid,
-                                            getattr(event, "timestamp", None))
+                                            getattr(event, "timestamp", None),
+                                            getattr(event, "event_id", ""))
     except Exception as e:
         log("群管理：进群欢迎异常 %r" % e, appid, cat="错误")
         return False
@@ -15419,7 +15490,7 @@ async def _gm_warn(appid, botdir, message, gid, nick, v, n, action, oid, mid):
     except Exception as e:
         log("群管理：警告生成失败 %r → 退回一句中性提醒" % e, appid, cat="错误")
         say = ""
-    say = str(say or "").strip() or _GM_WARN_FALLBACK
+    say = _group_plain(say) or _GM_WARN_FALLBACK
     return await _gm_say(getattr(message, "_api", None), appid, gid, mid, say,
                          at_oid=oid or "", at_name=nick or "")
 
@@ -15685,15 +15756,18 @@ def _gm_members_note(botdir, gid, oid, nick, role=""):
         role = ""
     if not (b and gid and oid):
         return
+    with _save_lock(_gm_members_path(b, gid)):
+        _gm_members_update(b, gid, oid, nick, role)
+
+
+def _gm_members_update(b, gid, oid, nick, role):
     now = time.time()
     key = (b, gid)
     up = oid.upper()
+    disk = _gm_members_load(b, gid) or {}
     with _gm_lock:
         pend = _gm_members_pending.setdefault(key, {})
-        prev = pend.get(up)
-        if prev is None:
-            disk = _gm_members_load(b, gid) or {}
-            prev = disk.get(up)
+        prev = pend.get(up, disk.get(up))
         known = bool(prev)
         keep_role = role or (str(prev[2] or "") if isinstance(prev, list) and len(prev) > 2 else "")
         keep_nick = nick or (str(prev[1] or "") if isinstance(prev, list) and len(prev) > 1 else "")
@@ -15707,16 +15781,20 @@ def _gm_members_note(botdir, gid, oid, nick, role=""):
         snap = dict(pend)
         _gm_members_pending[key] = {}
     # _load_json_cached 返回共享缓存对象：必须复制后再改，否则别的线程正在迭代同一份 dict
-    cur = dict(_gm_members_load(b, gid) or {})
+    cur = dict(disk)
     cur.update(snap)
     if len(cur) > _GM_MEMBERS_MAX:
         cur = dict(list(cur.items())[-_GM_MEMBERS_MAX:])
     path = _gm_members_path(b, gid)
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        _save_json(path, cur)
-    except Exception:
-        pass
+        if _save_json(path, cur):
+            return
+    except OSError as e:
+        log("群成员表写入失败：%r" % e, cat="错误")
+    with _gm_lock:
+        _gm_members_pending[key].update(snap)
+        _gm_members_last.pop(key, None)
 
 
 def _gm_known_member_oids(botdir, gid):
@@ -16135,7 +16213,8 @@ async def _handle_group(appid, botdir, message, tag):
         if author_oid and not from_bot:
             _gm_note_recent_sender(gid, author_oid, _gm_nickname(message))
             _gm_members_seed_roles(botdir, gid)
-            _gm_members_note(botdir, gid, author_oid, _gm_nickname(message), _arole or "")
+            await asyncio.to_thread(_gm_members_note, botdir, gid, author_oid,
+                                    _gm_nickname(message), _arole or "")
         for _me in _mentions_of(message):
             _moid = _mention_id(_me)
             _mrole = _role_of_obj(_me)
@@ -16144,7 +16223,8 @@ async def _handle_group(appid, botdir, message, tag):
             if (_moid and _mention_flag(_me, "is_you", "isYou") is not True
                     and _mention_flag(_me, "bot", "is_bot", "isBot") is not True):
                 _gm_note_recent_sender(gid, _moid, _mention_name([_me], _moid))
-                _gm_members_note(botdir, gid, _moid, _mention_name([_me], _moid), _mrole or "")
+                await asyncio.to_thread(_gm_members_note, botdir, gid, _moid,
+                                        _mention_name([_me], _moid), _mrole or "")
     who_log = (
         _apply_role_prefix(
             from_name,
@@ -16558,12 +16638,7 @@ _GS_TAG_ANY_RE = re.compile(
     r"""</?\s*group_send\b(?:"[^"]*"|'[^']*'|[^>"'])*/?\s*>""",
     re.I | re.S,
 )
-_GS_AT_TAG_RE = re.compile(r"</?\s*at\b[^>]*>", re.I)
 _GS_MAX_CHARS = _GN_MAX_ITEM_CHARS
-_GN_ATTR_RE = re.compile(
-    r"""([a-z_][a-z0-9_]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'/>]+))""",
-    re.I,
-)
 _gn_pending = contextvars.ContextVar("andbna_gn_pending", default=None)
 _gs_pending = contextvars.ContextVar("andbna_gs_pending", default=None)
 _c2c_owner_ctx = contextvars.ContextVar("andbna_c2c_owner", default=None)
@@ -16597,7 +16672,7 @@ def _gn_c2c_hint(botdir):
         "规则：",
         "- 标记在发给主人前会自动剥离，绝不要向主人解释或复述标记；",
         "- 记完一定要用一句话回主人（例如「记下了，已记到测试群」或「已替你去测试群说了」），让主人知道办没办成；不要只输出标记不说话（没写正文时系统会替你发一条回执）；",
-        "- 群名尽量写已知群名或群号前缀；拿不准是哪个群就先简短问主人，不要瞎写标记、更不要瞎发。",
+        "- 代发每轮最多三条，群名写完整群名或群号前缀；拿不准是哪个群就先简短问主人，不要瞎写标记、更不要瞎发。",
     ]
     if groups:
         glist = "、".join(
@@ -16610,32 +16685,33 @@ def _gn_c2c_hint(botdir):
     return "\n".join(lines)
 
 
-def _gn_parse_tags(text):
-    """解析并剥离回复里的 <group_note group="...">...</group_note> 标记 → (剥离后的正文, 条目列表)。
+_GROUP_ACTION_MARK = re.compile(r"<\s*/?\s*group_(?:send|note)\b", re.I)
+_GROUP_ACTION = re.compile(
+    r"""<\s*group_(send|note)\s+((?:group|target)\s*=\s*(?:"[^"<>]*"|'[^'<>]*'|[^\s"'<>/]+))\s*>"""
+    r"""(.*?)</\s*group_\1\s*>""", re.I | re.S)
 
-    每条为 {"group": str, "text": str, "raw": str}；残留半截标签也一律剥掉，绝不露给用户。
-    """
-    s = str(text or "")
-    if not s or not _GN_TAG_ANY_RE.search(s):
-        return s, []
-    notes = []
-    for m in _GN_TAG_RE.finditer(s):
-        attrs = {}
-        for am in _GN_ATTR_RE.finditer(m.group(1) or ""):
-            k = str(am.group(1) or "").strip().lower()
-            v = (am.group(2) if am.group(2) is not None
-                 else (am.group(3) if am.group(3) is not None else (am.group(4) or "")))
-            if k:
-                attrs[k] = str(v).strip()
-        group = _gn_strip_quotes(attrs.get("group") or attrs.get("target") or "")
-        body = re.sub(r"\s*\r?\n\s*", " ", str(m.group(2) or "").strip()).strip()
-        notes.append({"group": group, "text": body, "raw": m.group(0)})
-    clean = _GN_TAG_RE.sub("", s)
-    if _GN_TAG_ANY_RE.search(clean):
-        clean = _GN_TAG_ANY_RE.sub("", clean)
-    clean = re.sub(r"[ \t]+\n", "\n", clean)
-    clean = re.sub(r"\n{3,}", "\n\n", clean).strip()
-    return clean, notes
+
+def _group_actions(text):
+    # 每一对必须恰好消耗两个标记，嵌套、交叉、孤立标签都不能留下可执行的子集。
+    marks = list(_GROUP_ACTION_MARK.finditer(text))
+    matches = list(_GROUP_ACTION.finditer(text))
+    if len(marks) != 2 * len(matches):
+        return None
+    notes, sends = [], []
+    for m in matches:
+        group = _gn_strip_quotes(m.group(2).split("=", 1)[1].strip())
+        body = re.sub(r"\s*\r?\n\s*", " ", m.group(3).strip())
+        if not group or not body:
+            return None
+        items = sends if m.group(1).lower() == "send" else notes
+        items.append({"group": group, "text": body, "raw": m.group(0)})
+    clean = re.sub(r"[ \t]+\n", "\n", _GROUP_ACTION.sub("", text))
+    return re.sub(r"\n{3,}", "\n\n", clean).strip(), notes, sends
+
+
+def _gn_parse_tags(text):
+    parsed = _group_actions(text)
+    return (parsed[0], parsed[1]) if parsed else ("", [])
 
 
 def _gn_exec_tags(appid, botdir, message, key, notes):
@@ -16705,7 +16781,8 @@ def _gn_receipt_text(results):
                                 int(r.get("count") or 0), tail))
             continue
         status = r.get("status")
-        target = str(r.get("group") or "")
+        target = (_gn_group_disp(r["group"]) if isinstance(r.get("group"), dict)
+                  else str(r.get("group") or ""))
         if status == "ambiguous":
             cands = ([c for c in (r.get("candidates") or []) if isinstance(c, dict)])[:4]
             names = "、".join(_gn_group_disp(c) for c in cands) or "多个群"
@@ -16721,31 +16798,8 @@ def _gn_receipt_text(results):
 
 
 def _gs_parse_tags(text):
-    """解析并剥离回复里的 <group_send group="...">...</group_send> 标记 → (剥离后的正文, 条目列表)。
-
-    每条为 {"group": str, "text": str, "raw": str}；残留半截标签也一律剥掉，绝不露给用户。
-    """
-    s = str(text or "")
-    if not s or not _GS_TAG_ANY_RE.search(s):
-        return s, []
-    sends = []
-    for m in _GS_TAG_RE.finditer(s):
-        attrs = {}
-        for am in _GN_ATTR_RE.finditer(m.group(1) or ""):
-            k = str(am.group(1) or "").strip().lower()
-            v = (am.group(2) if am.group(2) is not None
-                 else (am.group(3) if am.group(3) is not None else (am.group(4) or "")))
-            if k:
-                attrs[k] = str(v).strip()
-        group = _gn_strip_quotes(attrs.get("group") or attrs.get("target") or "")
-        body = re.sub(r"\s*\r?\n\s*", " ", str(m.group(2) or "").strip()).strip()
-        sends.append({"group": group, "text": body, "raw": m.group(0)})
-    clean = _GS_TAG_RE.sub("", s)
-    if _GS_TAG_ANY_RE.search(clean):
-        clean = _GS_TAG_ANY_RE.sub("", clean)
-    clean = re.sub(r"[ \t]+\n", "\n", clean)
-    clean = re.sub(r"\n{3,}", "\n\n", clean).strip()
-    return clean, sends
+    parsed = _group_actions(text)
+    return (parsed[0], parsed[2]) if parsed else ("", [])
 
 
 def _gs_sanitize_content(text, limit=_GS_MAX_CHARS):
@@ -16769,7 +16823,7 @@ def _gs_sanitize_content(text, limit=_GS_MAX_CHARS):
     s = _AT_SLOT_RE.sub("", s)
     s = _AT_ANY_RE.sub("", s)
     # 普通文本 msg_type=0 不渲染 <at>：剥掉 <at>/</at> 外壳，保留称呼文本、不漏标签
-    s = _GS_AT_TAG_RE.sub("", s)
+    s = _group_plain(s)
     s = _redact_secrets(s)
     s = sanitize_reply(s)
     if not s:
@@ -16786,6 +16840,7 @@ async def _gs_post_group_text(api, appid, botdir, gid, content):
     """主动向目标群发送一条普通文本（msg_type=0，不带私聊 msg_id，沿用 _next_msg_seq 冲突重试）。"""
     if api is None:
         raise RuntimeError("没有可用的发送接口")
+    content = _group_plain(content)
     seq_key = "gs:" + str(gid)
     seq = _next_msg_seq(appid, seq_key)
     kw = {"group_openid": str(gid), "msg_type": 0, "content": content, "msg_seq": seq}
@@ -16820,6 +16875,7 @@ async def _gs_exec_tags(appid, botdir, message, key, sends, already_noted=None):
         with _lock:
             cli = (_bots.get(appid) or {}).get("client")
         api = getattr(cli, "api", None) if cli is not None else None
+    attempted = set()
     noted_keys = set(already_noted or ())
     results = []
     for item in sends:
@@ -16830,7 +16886,7 @@ async def _gs_exec_tags(appid, botdir, message, key, sends, already_noted=None):
                 appid, cat="判定", lv="detail")
             results.append({"ok": False, "status": "empty", "group": target, "text": raw_content})
             continue
-        st, grp, cands = _gn_resolve_group(botdir, target)
+        st, grp, cands = _gn_resolve_group(botdir, target, fuzzy=False)
         if st != "ok":
             log("群代发：<group_send> 群名解析失败（group=%r｜status=%s），未发送" % (target, st),
                 appid, cat="判定")
@@ -16844,6 +16900,18 @@ async def _gs_exec_tags(appid, botdir, message, key, sends, already_noted=None):
             results.append({"ok": False, "status": "sanitized_empty", "gid": grp["gid"],
                             "group": grp, "text": ""})
             continue
+        nkey = (grp["gid"], clean_text)
+        status = ""
+        if nkey in attempted:
+            status = "duplicate"
+        elif len(attempted) >= 3:
+            status = "limit"
+        elif not _group_conf(botdir, grp["gid"])["enabled"]:
+            status = "muted"
+        if status:
+            results.append({"ok": False, "status": status, "group": grp, "text": clean_text})
+            continue
+        attempted.add(nkey)
         try:
             await _gs_post_group_text(api, appid, botdir, grp["gid"], clean_text)
         except Exception as e:
@@ -16861,10 +16929,9 @@ async def _gs_exec_tags(appid, botdir, message, key, sends, already_noted=None):
             })
             continue
         # 发送成功：顺带写入同内容群备注，让群内 bot 知晓这是主人让说的（同轮已写过同内容则不重复叠加）
-        nkey = (grp["gid"], clean_text)
         noted = False
         if nkey not in noted_keys:
-            nres = _gn_add(botdir, grp["gid"], clean_text, by="owner")
+            nres = await asyncio.to_thread(_gn_add, botdir, grp["gid"], clean_text, by="owner")
             noted = bool(nres.get("ok"))
             if noted:
                 noted_keys.add(nkey)
@@ -16892,6 +16959,8 @@ def _gs_receipt_text(results):
         disp = _gn_group_disp(grp) if grp else ("「%s」" % str(r.get("group") or ""))
         if r.get("ok"):
             tail = ("（内容超过 %d 字，已截断）" % _GS_MAX_CHARS) if r.get("truncated") else ""
+            if not r.get("noted"):
+                tail += "（群备注写入失败）"
             lines.append("已替你发到%s：%s%s"
                          % (disp, str(r.get("text") or "")[:60], tail))
             continue
@@ -16906,6 +16975,12 @@ def _gs_receipt_text(results):
             lines.append("没找到「%s」对应的群，没发出去。" % target)
         elif status == "empty":
             lines.append("要发到群里的话没写全（缺群名或内容），没发出去。")
+        elif status == "duplicate":
+            lines.append("%s内容重复，已跳过。" % disp)
+        elif status == "limit":
+            lines.append("每轮最多代发 3 条，未发到%s。" % disp)
+        elif status == "muted":
+            lines.append("%s已静音，未发送。" % disp)
         elif status == "sanitized_empty":
             lines.append("要发到%s的内容清洗后为空，没发出去。" % disp)
         else:
@@ -16928,29 +17003,23 @@ def _gn_path(botdir, gid):
     return os.path.join(root, _GN_DIR, gid + ".json")
 
 
-def _gn_load(botdir, gid):
-    """读该群备注列表 → [{"text": str, "ts": int, "by": str}, ...]。缺失或损坏 → []。"""
+def _gn_load(botdir, gid, *, fresh=False):
     path = _gn_path(botdir, gid)
-    if not path:
-        return []
-    raw = _load_json_cached(path, {})
-    items = raw.get("items") if isinstance(raw, dict) else None
-    if not isinstance(items, list):
-        return []
-    out = []
-    for it in items:
-        if not isinstance(it, dict):
-            continue
-        txt = str(it.get("text") or "").strip()
-        if not txt:
-            continue
-        try:
-            ts = int(it.get("ts") or 0)
-        except (TypeError, ValueError):
-            ts = 0
-        by = str(it.get("by") or "owner").strip() or "owner"
-        out.append({"text": txt, "ts": ts, "by": by})
-    return out
+    try:
+        items = _read_optional_json(path, {"items": []}, fresh=fresh)["items"]
+        if not isinstance(items, list):
+            raise ValueError("items 格式错误")
+        out = []
+        for item in items:
+            text = item["text"].strip()
+            if not text:
+                raise ValueError("备注正文为空")
+            out.append({"text": text, "ts": int(item.get("ts", 0)),
+                        "by": item.get("by", "owner").strip() or "owner"})
+        return out
+    except Exception as e:
+        log("群备注：读取失败，禁止覆盖 %s：%r" % (path, e), cat="错误")
+        return None
 
 
 def _gn_save(botdir, gid, items):
@@ -16987,7 +17056,10 @@ def _gn_add(botdir, gid, text, by="owner", now=None):
     ts = int(time.time() if now is None else now)
     by_s = str(by or "owner").strip() or "owner"
     with _save_lock(path):
-        items = _gn_load(botdir, gid)
+        items = _gn_load(botdir, gid, fresh=True)
+        if items is None:
+            return {"ok": False, "status": "error", "text": clean, "count": 0,
+                    "truncated": truncated, "evicted": 0}
         hit_idx = -1
         for i, it in enumerate(items):
             if it["text"] == clean:
@@ -17024,7 +17096,10 @@ def _gn_delete(botdir, gid, selector):
                 "remaining": 0, "index": 0}
     sel = str(selector or "").strip()
     with _save_lock(path):
-        items = _gn_load(botdir, gid)
+        items = _gn_load(botdir, gid, fresh=True)
+        if items is None:
+            return {"ok": False, "status": "error", "removed": "", "removed_count": 0,
+                    "remaining": 0, "index": 0}
         if not items:
             return {"ok": False, "status": "empty", "removed": "", "removed_count": 0,
                     "remaining": 0, "index": 0}
@@ -17083,7 +17158,7 @@ def _gn_format_block(botdir, gid, max_chars=_GN_INJECT_MAX_CHARS):
     return "\n".join(out)
 
 
-def _gn_bot_groups(botdir):
+def _gn_bot_groups(botdir, aliases=None):
     """只读该 bot 自己的 group_names.json 与 known_chats.json（限定本 bot 的群）。
 
     返回 [{"gid": str, "name": str}, ...]，按 gid 去重（group_names.json 的群名优先）。
@@ -17109,6 +17184,8 @@ def _gn_bot_groups(botdir):
                 order.append(gid)
                 names[gid] = ""
             nm = str(c.get("name") or "").strip()
+            if nm and aliases is not None:
+                aliases.setdefault(gid, set()).add(nm.casefold())
             if nm and not names[gid]:
                 names[gid] = nm
 
@@ -17133,56 +17210,27 @@ def _gn_bot_groups(botdir):
     return [{"gid": g, "name": names[g]} for g in order]
 
 
-def _gn_resolve_group(botdir, query):
-    """在当前 bot 的群里解析群名或 gid 前缀，绝不瞎猜。
-
-    返回 (status, matched_or_None, candidates):
-      - ("ok", {"gid": ..., "name": ...}, [matched])
-      - ("ambiguous", None, [cand1, cand2, ...])
-      - ("not_found", None, all_known_groups)
-      - ("empty", None, all_known_groups)
-    匹配顺序：
-      1. gid 全量精确匹配（大小写不敏感）
-      2. 群名精确匹配（大小写不敏感）
-      3. gid 前缀匹配（query 长度 ≥ 4，大小写不敏感）
-      4. 群名包含匹配（大小写不敏感）
-    任一层命中多于 1 个即返回 ambiguous，回执反问，绝不瞎猜。
-    """
-    groups = _gn_bot_groups(botdir)
-    q = str(query or "").strip()
+def _gn_resolve_group(botdir, query, fuzzy=True):
+    aliases = {}
+    groups = _gn_bot_groups(botdir, aliases)
+    q = str(query or "").strip().casefold()
     if not q:
         return "empty", None, groups
-    if not groups:
-        return "not_found", None, []
-
-    qu = q.upper()
-    ql = q.lower()
-
-    exact_gid = [g for g in groups if g["gid"].upper() == qu]
-    if len(exact_gid) == 1:
-        return "ok", exact_gid[0], exact_gid
-    if len(exact_gid) > 1:
-        return "ambiguous", None, exact_gid
-
-    exact_name = [g for g in groups if g["name"] and g["name"].lower() == ql]
-    if len(exact_name) == 1:
-        return "ok", exact_name[0], exact_name
-    if len(exact_name) > 1:
-        return "ambiguous", None, exact_name
-
-    if len(q) >= 4:
-        pref_gid = [g for g in groups if g["gid"].upper().startswith(qu)]
-        if len(pref_gid) == 1:
-            return "ok", pref_gid[0], pref_gid
-        if len(pref_gid) > 1:
-            return "ambiguous", None, pref_gid
-
-    sub_name = [g for g in groups if g["name"] and ql in g["name"].lower()]
-    if len(sub_name) == 1:
-        return "ok", sub_name[0], sub_name
-    if len(sub_name) > 1:
-        return "ambiguous", None, sub_name
-
+    hits = []
+    for group in groups:
+        gid, name = group["gid"].casefold(), group["name"].casefold()
+        names = aliases.get(group["gid"], set()) | {name}
+        if (q == gid or (len(q) >= 4 and gid.startswith(q))
+                or q in names or (fuzzy and any(q in n for n in names))):
+            hits.append(group)
+    if len(hits) == 1:
+        hit = hits[0]
+        if not fuzzy and q != hit["name"].casefold() and not hit["gid"].casefold().startswith(q):
+            # 旧群名只参与歧义检查，不能凭过时记录代发或清空。
+            return "not_found", None, groups
+        return "ok", hit, hits
+    if hits:
+        return "ambiguous", None, hits
     return "not_found", None, groups
 
 
@@ -17238,7 +17286,7 @@ def _gn_cmd_parse(text):
 
 def _gn_strip_quotes(s):
     s = str(s or "").strip()
-    for lq, rq in (('"', '"'), ("“", "”"), ("「", "」")):
+    for lq, rq in (('"', '"'), ("'", "'"), ("“", "”"), ("「", "」")):
         if len(s) >= 2 and s.startswith(lq) and s.endswith(rq):
             return s[1:-1].strip()
     return s
@@ -17323,7 +17371,7 @@ async def group_notes_cmd(appid, botdir, message, text, key=""):
         if st != "ok":
             await _gn_send_c2c(appid, message, key, _gn_resolve_error_reply(target, st, cands))
             return True
-        res = _gn_add(botdir, grp["gid"], content, by="owner")
+        res = await asyncio.to_thread(_gn_add, botdir, grp["gid"], content, by="owner")
         if not res["ok"]:
             await _gn_send_c2c(appid, message, key, "保存群备注失败，请稍后重试。")
             return True
@@ -17353,7 +17401,10 @@ async def group_notes_cmd(appid, botdir, message, text, key=""):
             await _gn_send_c2c(appid, message, key, _gn_resolve_error_reply(target, st, cands))
             return True
         disp = _gn_group_disp(grp)
-        items = _gn_load(botdir, grp["gid"])
+        items = await asyncio.to_thread(_gn_load, botdir, grp["gid"])
+        if items is None:
+            await _gn_send_c2c(appid, message, key, "读取群备注失败，请检查备注文件。")
+            return True
         if not items:
             reply = "%s目前没有备注。" % disp
         else:
@@ -17368,12 +17419,12 @@ async def group_notes_cmd(appid, botdir, message, text, key=""):
     if not target or not selector:
         await _gn_send_c2c(appid, message, key, "用法：#群忘 <群名或群ID前缀> <序号 | 全部>")
         return True
-    st, grp, cands = _gn_resolve_group(botdir, target)
+    st, grp, cands = _gn_resolve_group(botdir, target, fuzzy=selector != "全部")
     if st != "ok":
         await _gn_send_c2c(appid, message, key, _gn_resolve_error_reply(target, st, cands))
         return True
     disp = _gn_group_disp(grp)
-    res = _gn_delete(botdir, grp["gid"], selector)
+    res = await asyncio.to_thread(_gn_delete, botdir, grp["gid"], selector)
     if res["status"] == "empty":
         reply = "%s目前没有备注，无需删除。" % disp
     elif res["status"] == "bad_index":
@@ -17411,8 +17462,8 @@ async def _handle_c2c(appid, botdir, message):
              (_author_ids(message) or [""])[0], text)
     try:
         # 采集：私聊对方的 user_openid；第一次私聊的人记成主人
-        for _id in _author_ids(message):
-            _note_chat(botdir, "c2c", _id)
+        if not _attr(message.author, "bot", "is_bot", "isBot"):
+            _note_chat(botdir, "c2c", getattr(message.author, "user_openid", ""))
     except Exception as e:
         log("采集 openid 失败（忽略）：%r" % e, appid, cat="错误")
     # 本地指令（#时间 / 现在几点）：不经过模型，直接回本地时间
@@ -17459,7 +17510,8 @@ async def _handle_c2c(appid, botdir, message):
         pend = _sticker_take()
         gn_items = _gn_pending_take()
         gs_items = _gs_pending_take()
-        gn_res = _gn_exec_tags(appid, botdir, message, pkey, gn_items) if gn_items else []
+        gn_res = (await asyncio.to_thread(
+            _gn_exec_tags, appid, botdir, message, pkey, gn_items)) if gn_items else []
         gn_noted_keys = {
             (r["gid"], r["text"]) for r in gn_res if r.get("ok") and r.get("gid")
         }
@@ -17468,58 +17520,24 @@ async def _handle_c2c(appid, botdir, message):
         )) if gs_items else []
         lost = "id 不在候选" if (not pend and _sticker_lost.get()) else ""
         segs = parts if parts else ([say] if say else [])
-        gs_fail = [r for r in gs_res if not r.get("ok")]
+        if gn_items or gs_items:
+            denied = (gn_items and not gn_res) or (gs_items and not gs_res)
+            sent = {(r["gid"], r["text"]) for r in gs_res if r.get("ok")}
+            notes = [r for r in gn_res if not r.get("ok") or (r["gid"], r["text"]) not in sent]
+            failed = any(not r.get("ok") or r.get("noted") is False for r in gn_res + gs_res)
+            if denied or failed or not segs:
+                receipt = "\n".join(filter(None, (_gs_receipt_text(gs_res), _gn_receipt_text(notes))))
+                if denied:
+                    receipt = (receipt + "\n部分群操作未通过主人校验，未执行。").strip()
+                segs = [receipt]
+            say = "\n".join(segs)
+            await asyncio.to_thread(_remember, botdir, pkey, "assistant", say)
+            await asyncio.to_thread(_arc_reply_by_key, botdir, pkey, say)
         if not segs and not pend:
-            rec_parts = []
-            ok_sends = [r for r in gs_res if r.get("ok")]
-            gs_ok_keys = {(r["gid"], r["text"]) for r in ok_sends if r.get("gid")}
-            if ok_sends:
-                rec_parts.append("（已替主人发到%s）" % "；".join(
-                    "%s：%s" % (_gn_group_disp(r["group"]), r["text"][:40])
-                    for r in ok_sends[:3]
-                ))
-            ok_notes = [
-                r for r in gn_res
-                if r.get("ok") and (r.get("gid"), r.get("text")) not in gs_ok_keys
-            ]
-            if ok_notes:
-                rec_parts.append("（已记给%s）" % "；".join(
-                    "%s：%s" % (_gn_group_disp(r["group"]), r["text"][:40])
-                    for r in ok_notes[:3]
-                ))
-            if rec_parts:
-                note_rec = "".join(rec_parts)
-                await asyncio.to_thread(_remember, botdir, pkey, "assistant", note_rec)
-                await asyncio.to_thread(_arc_reply_by_key, botdir, pkey, note_rec)
-            receipt_parts = []
-            if gs_res:
-                gs_rcpt = _gs_receipt_text(gs_res)
-                if gs_rcpt:
-                    receipt_parts.append(gs_rcpt)
-            if gn_res:
-                gn_show = [
-                    r for r in gn_res
-                    if not (r.get("ok") and (r.get("gid"), r.get("text")) in gs_ok_keys)
-                ]
-                gn_rcpt = _gn_receipt_text(gn_show)
-                if gn_rcpt:
-                    receipt_parts.append(gn_rcpt)
-            if receipt_parts:
-                # 主人私聊交代群备注/群代发：一定要回一句「办没办成」，不能静默
-                segs = ["\n".join(receipt_parts)]
-            if not segs:
-                if lost:
-                    await _sticker_lost_say(appid, message._api, botdir, pkey, "",
-                                            str(message.id), lost)
-                return         # 正文与回执都没有：不发私聊消息
-        elif gs_fail:
-            # 模型自带正文但群代发实际失败：补上明确失败回执，绝不误报「已发」
-            fail_rcpt = _gs_receipt_text(gs_fail)
-            if fail_rcpt:
-                if segs:
-                    segs[-1] = segs[-1] + "\n" + fail_rcpt
-                else:
-                    segs = [fail_rcpt]
+            if lost:
+                await _sticker_lost_say(appid, message._api, botdir, pkey, "",
+                                        str(message.id), lost)
+            return
         gap_base = None
         for idx, seg in enumerate(segs):
             if idx > 0:
@@ -17719,7 +17737,7 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
         compressed = await _maybe_compress(botdir, key, appid)
         # 群级：该群 web_search=false 时自判搜索与触发词兜底一起关（#搜 / #读 在 _local_web_cmd 里另拦）
         gid_key = _group_of_key(key)
-        # 群公告：开关开启时走缓存读取并去重写入该群记忆（刚压完时已由后台任务重读）
+        # 群公告：开关开启时同步当前快照（刚压完时已由后台任务重读）
         if gid_key and not compressed and group_admin_conf(botdir, gid_key).get("announces"):
             try:
                 await _gm_sync_announces(botdir, gid_key, api=_gm_api_ctx.get(), appid=appid)
@@ -17795,7 +17813,8 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
         rc = _ARC_RECALL_MARK_RE.search(text or "")
         if rc:
             rq = (rc.group(1) or "").strip()[:60]
-            rmode, rrows = await asyncio.to_thread(archive_search, botdir, rq, _ARC_RECALL_N)
+            rmode, rrows = await asyncio.to_thread(
+                archive_search, botdir, rq, {"g": "group", "p": "c2c"}.get(key[:1]), key[1:])
             log("存档召回：key=%s 「%s」→ %s" % (
                 key, rq, ("命中 %d 条（%s）" % (len(rrows), rmode)) if rrows
                 else ("未命中（%s）" % (rmode or "无库"))), appid, cat="系统", lv="detail")
@@ -17864,6 +17883,11 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
             log("本条不发：模型没有返回正文", appid, cat="错误",
                 detail="本条不发：模型返回空正文（reasoning_content 不回填，见上方丢弃日志）")
             return ""
+        if _GROUP_ACTION_MARK.search(text):
+            # 思考片段里的动作和正文一起丢弃，不能先摘出再洗正文。
+            text = re.sub(r"<(think|analysis|reasoning)\b[^>]*>.*?(?:</\1\s*>|\Z)", "",
+                          text, flags=re.I | re.S)
+            text = sanitize_reply(text)
         # bot 自主处置：<punish .../> 只在开关打开时解析并剥离（发到群里前必须去掉）；
         # 开关关闭时不解析、不剥离，保持零行为变化。
         punish_cmd = None
@@ -17871,28 +17895,18 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
             text, punish_cmd = _gm_parse_punish_tag(text)
             if punish_cmd is not None:
                 _bot_punish_pending.set(punish_cmd)
-        # 群备注 / 群代发：<group_note> 与 <group_send> 一律剥离（绝不露给用户）；
-        # 仅主人私聊时交给发送方校验并执行，非主人或群聊里直接忽略。
-        gn_items = []
-        if text and _GN_TAG_ANY_RE.search(text):
-            text, gn_items = _gn_parse_tags(text)
-            if gn_items:
+        gn_items, gs_items = [], []
+        if _GROUP_ACTION_MARK.search(text):
+            parsed = _group_actions(text)
+            if parsed is None:
+                log("群操作：标签结构错误，整轮未执行", appid, cat="判定")
+                text = "群操作格式错误，本轮未执行。" if c2c_gn_owner else ""
+            else:
+                text, notes, sends = parsed
                 if c2c_gn_owner:
-                    _gn_pending.set(gn_items)
-                else:
-                    log("群备注：非主人或非私聊输出 <group_note> 标记，已剥离并忽略",
-                        appid, cat="判定")
-                    gn_items = []
-        gs_items = []
-        if text and _GS_TAG_ANY_RE.search(text):
-            text, gs_items = _gs_parse_tags(text)
-            if gs_items:
-                if c2c_gn_owner:
-                    _gs_pending.set(gs_items)
-                else:
-                    log("群代发：非主人或非私聊输出 <group_send> 标记，已剥离并忽略",
-                        appid, cat="判定")
-                    gs_items = []
+                    gn_items, gs_items = notes, sends
+                    _gn_pending.set(notes)
+                    _gs_pending.set(sends)
         # 表情：<sticker>id</sticker> 先摘出来（剩下的正文照旧走清洗），id 再过候选 / 频率 / 冷却。
         # 标记本身永远不给用户看 —— 开关关掉时也照摘，只是不选图。
         sk = _STICKER_MARK_RE.search(text or "")
@@ -17921,6 +17935,9 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
         if multi_on and _MULTI_SPLIT_RE.search(text or ""):
             parts = _split_reply_segments(text)
             if not parts:
+                if gn_items or gs_items:
+                    _sticker_pending.set(pick)
+                    return ""
                 if pick:
                     _sticker_pending.set(pick)
                     # JSON 落盘带 fsync：放到线程里做，别卡事件循环
@@ -17933,10 +17950,6 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
                     return ""
                 if punish_cmd is not None:
                     log("群管理：回复只含自主处置标记，正文为空 → 只执行处置", appid, cat="判定", lv="detail")
-                    return ""
-                if gn_items or gs_items:
-                    log("群操作：私聊回复只含 <group_note>/<group_send> 标记，正文为空 → 交发送方执行并回执",
-                        appid, cat="回复", lv="detail")
                     return ""
                 log("出站清洗：内容为空，丢弃", appid, cat="回复")
                 return ""
@@ -17969,6 +17982,9 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
             if text != before.strip():
                 log("出站清洗：删掉指令/思考片段（%d → %d 字）" % (len(before), len(text)), appid, cat="回复")
             if not text:
+                if gn_items or gs_items:
+                    _sticker_pending.set(pick)
+                    return ""
                 if pick:
                     # 正文只剩标记：只发图。记忆里留一句占位，下一轮才知道它「说过话」。
                     _sticker_pending.set(pick)
@@ -17981,10 +17997,6 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
                     return ""
                 if punish_cmd is not None:
                     log("群管理：回复只含自主处置标记，正文为空 → 只执行处置", appid, cat="判定", lv="detail")
-                    return ""
-                if gn_items or gs_items:
-                    log("群操作：私聊回复只含 <group_note>/<group_send> 标记，正文为空 → 交发送方执行并回执",
-                        appid, cat="回复", lv="detail")
                     return ""
                 log("出站清洗：内容为空，丢弃", appid, cat="回复")
                 return ""
@@ -18028,9 +18040,10 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
                             log("称呼兜底：删除 %d 处「主人」→「你」（对方非主人，未配置称呼）"
                                 % n_fix, appid, cat="回复")
                         text = fixed
-        if not text and (gn_items or gs_items) and not pick:
-            log("群操作：清洗后正文为空 → 交发送方执行并回执", appid, cat="回复", lv="detail")
-            return ""
+        if gn_items or gs_items:
+            # 执行结果出来前不能把模型猜测的成功回执写入记忆。
+            _sticker_pending.set(pick)
+            return text
         if pick:
             _sticker_pending.set(pick)      # 交给发送方：文字先发，图后发
         await asyncio.to_thread(
@@ -18041,6 +18054,8 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
         await asyncio.to_thread(_arc_reply_by_key, botdir, key, text)
         return text
     except Exception as e:
+        _gn_pending.set(None)
+        _gs_pending.set(None)
         log("调模型失败：%r" % e, appid, cat="错误")
         # 异常文本可能带 URL query / 响应体回显的 Key：对外只给固定文案
         return "（模型调用失败，请稍后再试）"
@@ -18566,7 +18581,10 @@ def memory_delete_many(botdir, keys):
                 _memory_path(botdir), left, ",".join(x[0] for x in hits)[:120]), cat="错误")
             return "删除失败：磁盘写入错误，" + ",".join(x[0] for x in hits)[:80] + " 没删掉（剩余 %d 条）" % left
         for hit, _rows in hits:
+            _mem_invalidate(botdir, hit)
             _summary_remove(botdir, hit)
+            if _group_of_key(hit):
+                _gm_drop_snapshot(botdir, hit[1:])
         left = _memory_rows(h)
         gone = sum(len(rows) if isinstance(rows, list) else 0 for _hit, rows in hits)
         log("记忆删除：%s，剩余 %d 条（删掉 %d 条，%s）" % (
@@ -18586,6 +18604,7 @@ def memory_clear(botdir):
             return "清空失败：磁盘写入错误，%d 条还在" % _memory_rows(h)
         # 只有清空真的写成功才丢旧撤销点：写失败时旧撤销点还得留着兜底
         _clear_undo(botdir)
+        _mem_invalidate(botdir)
         _summary_clear(botdir)
         log("记忆清空：%s，清掉 %d 条" % (botdir, _memory_rows(h)), cat="系统")
         return "已清空 %d 条" % _memory_rows(h)
@@ -18684,8 +18703,11 @@ def memory_undo(botdir):
             log("记忆撤销失败：%s 写不进去，%d 段没恢复" % (_memory_path(botdir), len(items)), cat="错误")
             return "撤销失败：磁盘写入错误，%d 段没恢复" % len(items)
         for it in items:
+            _mem_invalidate(botdir, it["key"])
             if isinstance(it.get("summary"), dict):
                 _summary_restore(botdir, it["key"], it["summary"])
+            else:
+                _summary_remove(botdir, it["key"])
         _clear_undo(botdir)
         log("记忆撤销：%s 恢复 %d 段 / %d 条，剩余 %d 条" % (
             ",".join(it["key"] for it in items)[:120], len(items), back, _memory_rows(h)), cat="系统")
@@ -18701,7 +18723,7 @@ def ids_for(botdir):
       last_sender.json  member_openid / group_openid     → 群里最近的发言人
       memory.json       key = "g"/"p" + openid           → 运行期记忆的会话键
     平台本身不下发 ownerid（botpy 的 Robot 只有 name / id / avatar），
-    所以 owner 这一项来自 owner.json，没有这个文件就是空串。
+    所以 owner 与权限判定共用本地主人记录和首条私聊回落。
     """
     import json
     groups = {}   # openid -> 行
@@ -18753,12 +18775,8 @@ def ids_for(botdir):
         _add(groups, ls.get("group_openid"), "last_sender.json")
         _add(users, ls.get("member_openid"), "last_sender.json")
 
-    # 4) owner.json = 主人（第一个私聊 bot 的人）
-    oj = _load_json_cached(os.path.join(botdir, "owner.json"), {})
-    owner = ""
-    if isinstance(oj, dict):
-        owner = str(oj.get("user_openid") or oj.get("member_openid") or "").strip()
-        _add(users, owner, "owner.json")
+    owner = _owner_openid(botdir)
+    _add(users, owner, "owner.json")
 
     def _rows(b):
         out = list(b.values())

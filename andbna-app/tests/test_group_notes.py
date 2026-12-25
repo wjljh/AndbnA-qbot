@@ -252,9 +252,9 @@ def case_group_resolution():
     st, grp, _ = br._gn_resolve_group(d_a, "搞机交流")
     check("B2 唯一子串命中", st == "ok" and grp["gid"] == GID_1, "%s %r" % (st, grp))
 
-    st, grp, _ = br._gn_resolve_group(d_a, "测试群")
-    check("B3 精确群名优先于子串（测试群 不被 测试群2 干扰）",
-          st == "ok" and grp["name"] == "测试群", "%s %r" % (st, grp))
+    st, grp, hits = br._gn_resolve_group(d_a, "测试群")
+    check("B3 精确群名与子串命中不同群时拒绝猜测",
+          st == "ambiguous" and grp is None and {g["name"] for g in hits} == {"测试群", "测试群2"}, "%s %r" % (st, grp))
 
     st, grp, cands = br._gn_resolve_group(d_a, "摸鱼群")
     check("B4 重名群返回 ambiguous 并列出两个候选，绝不瞎猜",

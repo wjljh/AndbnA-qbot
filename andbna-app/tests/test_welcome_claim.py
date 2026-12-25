@@ -3,7 +3,7 @@
 
 真机现场（56a2558e / 2.0.0，用户实测并抓了日志）：
   A) 群里拉进一个人，5 只 bot 全发了欢迎语 —— GROUP_MEMBER_ADD 对**每只 bot** 各下一次，
-     群 openid / 成员 openid 都是每 bot 一套，只有事件体里的 timestamp 是跨 bot 同一个值；
+     群 openid / 成员 openid 都是每 bot 一套，同事件 ID 时才可可靠地跨 bot 去重；
   B) 欢迎 / 警告 / 禁言通知被别的 bot 当成「[其他bot] 说了话」，于是又互相接话刷屏 ——
      这些是我方主动消息，收到就该直接丢弃，不能靠总模型 skip（那是白烧 token）。
 
@@ -169,8 +169,8 @@ def check(name, cond, detail=""):
                           (" :: %s" % (detail,)) if (detail and not cond) else ""))
 
 
-def member_event(api, gid, oid, ts):
-    return br._GmMemberEvent(api, {"id": "EV_%s" % oid, "d": {
+def member_event(api, gid, oid, ts, event_id=None):
+    return br._GmMemberEvent(api, {"id": "EV_%s" % ts if event_id is None else event_id, "d": {
         "timestamp": ts, "group_openid": gid, "member_openid": oid,
         "union_group_openid": "U_" + oid}})
 
@@ -205,15 +205,15 @@ def case_join_two_bots():
     ts = 1700000000
     ok_a = asyncio.run(br.group_admin_member_add(BOT_A, dA, member_event(API_A, GID_A, "M_A", ts)))
     ok_b = asyncio.run(br.group_admin_member_add(BOT_B, dB, member_event(API_B, GID_B, "M_B", ts)))
-    check("A2 同一个 timestamp 的进群事件 → 只有一只 bot 真的发（另一只一个字节都不发）",
+    check("A2 同一个事件 ID 的进群事件 → 只有一只 bot 真的发（另一只一个字节都不发）",
           ok_a is True and ok_b is False and len(API_A.sent) == 1 and not API_B.sent,
           "A=%s(%d) B=%s(%d)" % (ok_a, len(API_A.sent), ok_b, len(API_B.sent)))
     check("A3 没抢到的 bot 记「进群欢迎由 <别的 appid> 发，本 bot 不动」",
           has("群管理：进群欢迎由 %s 发，本 bot 不动" % BOT_A),
           [x for x in logs() if "本 bot 不动" in x][:1])
-    check("A4 共享键 = join:<群名>:<timestamp>（两只 bot 算出同一个文件名）",
-          os.path.isfile(br._gm_claim_file(BASE, "join:%s:%s" % (GROUP_NAME, ts))), "")
-    rec = json.load(open(br._gm_claim_file(BASE, "join:%s:%s" % (GROUP_NAME, ts)), encoding="utf-8"))
+    check("A4 共享键 = join:event:<事件ID>（两只 bot 算出同一个文件名）",
+          os.path.isfile(br._gm_claim_file(BASE, "join:event:EV_%s" % ts)), "")
+    rec = json.load(open(br._gm_claim_file(BASE, "join:event:EV_%s" % ts), encoding="utf-8"))
     check("A5 认领文件里写着抢到的 appid（真机复盘看得到是谁发的）", rec.get("appid") == BOT_A, rec)
     check("A6 群名里的 / 与空白不会拼进路径（用户群名是自由文本）",
           "/" not in os.path.basename(br._gm_claim_file(BASE, "join:a/b c:1")), "")
@@ -227,7 +227,7 @@ def case_claim_exists():
     write_admin(dA, GID_A)
     write_names(dA, GID_A)
     ts = 1700000100
-    mine, _owner = br._gm_claim_take(BASE, "join:%s:%s" % (GROUP_NAME, ts), BOT_B, NAME_B)
+    mine, _owner = br._gm_claim_take(BASE, "join:event:EV_%s" % ts, BOT_B, NAME_B)
     ok = asyncio.run(br.group_admin_member_add(BOT_A, dA, member_event(API_A, GID_A, "M_X", ts)))
     check("B1 认领文件已存在（别的 bot 先到）→ 本 bot 不发",
           mine is True and ok is False and not API_A.sent, "mine=%s ok=%s" % (mine, ok))
@@ -241,7 +241,7 @@ def case_claim_expired():
     write_admin(dA, GID_A)
     write_names(dA, GID_A)
     ts = 1700000200
-    key = "join:%s:%s" % (GROUP_NAME, ts)
+    key = "join:event:EV_%s" % ts
     path = br._gm_claim_file(BASE, key)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
@@ -270,11 +270,11 @@ def case_claim_release():
     ts = 1700000600
     API_A.fail_send = RuntimeError("网络炸了")
     ok_a = asyncio.run(br.group_admin_member_add(BOT_A, dA, member_event(API_A, GID_A, "M_R1", ts)))
-    path = br._gm_claim_file(BASE, "join:%s:%s" % (GROUP_NAME, ts))
+    path = br._gm_claim_file(BASE, "join:event:EV_%s" % ts)
     check("B5 认领后发送失败 → 认领被释放（文件删掉）+ 日志写明",
           ok_a is False and not os.path.isfile(path) and has("释放认领"), "ok=%s path=%s" % (ok_a, path))
     ok_b = asyncio.run(br.group_admin_member_add(BOT_B, dB, member_event(API_B, GID_B, "M_R2", ts)))
-    check("B6 认领释放后，另一只 bot 收到同一个 timestamp 能补发（不会没人欢迎）",
+    check("B6 认领释放后，另一只 bot 收到同一个事件 ID 能补发（不会没人欢迎）",
           ok_b is True and len(API_B.sent) == 1, "ok=%s sent=%d" % (ok_b, len(API_B.sent)))
 
 
@@ -386,16 +386,16 @@ def case_group_name_missing():
     API_A.http.fail["/info"] = RuntimeError("info 接口 500")
     API_B.http.fail["/info"] = RuntimeError("info 接口 500")
     ts = 1700000500
-    ok_a = asyncio.run(br.group_admin_member_add(BOT_A, dA, member_event(API_A, GID_A, "M_G1", ts)))
-    ok_b = asyncio.run(br.group_admin_member_add(BOT_B, dB, member_event(API_B, GID_B, "M_G2", ts)))
-    check("F1 群名不可用 → 各发各的（退化成 bot 内去重，不会互相等）",
+    ok_a = asyncio.run(br.group_admin_member_add(BOT_A, dA, member_event(API_A, GID_A, "M_G1", ts, event_id="")))
+    ok_b = asyncio.run(br.group_admin_member_add(BOT_B, dB, member_event(API_B, GID_B, "M_G2", ts, event_id="")))
+    check("F1 缺事件 ID 且成员标识不同 → 各发各的（退化成 bot 内去重，不会互相等）",
           ok_a is True and ok_b is True and len(API_A.sent) == 1 and len(API_B.sent) == 1,
           "A=%s(%d) B=%s(%d)" % (ok_a, len(API_A.sent), ok_b, len(API_B.sent)))
-    check("F2 日志写明「群名不可用，本次不跨 bot 去重」",
-          has("群名不可用，本次不跨 bot 去重"), [x for x in logs() if "群名不可用" in x][:1])
-    check("F3 键退回 join:<本 bot 该群 id 前 8 位>:<timestamp>",
-          os.path.isfile(br._gm_claim_file(BASE, "join:%s:%s" % (GID_A[:8], ts))), "")
-    ok_a2 = asyncio.run(br.group_admin_member_add(BOT_A, dA, member_event(API_A, GID_A, "M_G1", ts)))
+    check("F2 日志写明「进群事件缺 ID，按群和成员去重」",
+          has("进群事件缺 ID，按群和成员去重"), [x for x in logs() if "进群事件缺 ID" in x][:1])
+    check("F3 键退回 join:member:<群>:<成员>:<timestamp>",
+          os.path.isfile(br._gm_claim_file(BASE, "join:member:%s:M_G1:%s" % (GID_A, ts))), "")
+    ok_a2 = asyncio.run(br.group_admin_member_add(BOT_A, dA, member_event(API_A, GID_A, "M_G1", ts, event_id="")))
     check("F4 本 bot 内的 5 分钟去重还在（第二道闸，重复下发不重发）",
           ok_a2 is False and len(API_A.sent) == 1, "ok=%s sent=%d" % (ok_a2, len(API_A.sent)))
 

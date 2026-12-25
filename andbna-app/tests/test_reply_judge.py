@@ -239,7 +239,7 @@ def main():
           "posts=%d logs=%s" % (len(API.sent), logs()[-2:]))
     br._base_dir = ""
 
-    # ── g. @ 语义：<@id> → @你 / @作者本人 / @用户xxxxxxxx + 元信息行 ──
+    # ── g. @ 语义：<@id> → @你 / @作者本人 / @用户:xxxxxxxx + 元信息行 ──
     author = "AUTHOR1234567890"
     other = "OTHERUSER9876543"
     text = "<@%s> 你说他是谁 <@%s> <@%s>" % (APPID, author, other)
@@ -249,11 +249,11 @@ def main():
         {"id": other, "is_you": False, "member_openid": other},
     ])
     body, meta, line = br._at_semantics(APPID, BOTDIR, msg)
-    check("g @ 语义替换", body == "@你 你说他是谁 @作者本人 @用户OTHERUSE",
+    check("g @ 语义替换", body == "@你 你说他是谁 @作者本人 @用户:OTHERUSE",
           "body=%r" % (body,))
-    check("g2 元信息行", meta.startswith("[作者 AUTHOR12｜本条 @ 了：你、作者本人、用户OTHERUSE"),
+    check("g2 元信息行", meta.startswith("[作者 AUTHOR12｜本条 @ 了：你、作者本人、用户:OTHERUSE"),
           "meta=%r" % (meta,))
-    check("g3 日志行", line.endswith("（3 个）") and "提及=你/作者/用户OTHERUSE" in line,
+    check("g3 日志行", line.endswith("（3 个）") and "提及=你/作者/用户:OTHERUSE" in line,
           "line=%r" % (line,))
     check("g4 提示词里没有完整 openid", author not in body and author not in meta and
           other not in body, "meta=%r body=%r" % (meta, body))
