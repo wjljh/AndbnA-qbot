@@ -432,7 +432,7 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                     ),
                 )
                 if (welcomeErr != null && wordsErr.isBlank()) {
-                    wordsErr = "进群欢迎没写进 group_admin/_default.json"
+                    wordsErr = welcomeErr
                 }
                 // 启用开关在这一页也走同一套「立刻生效」：所有配置文件写完后再起停，避免新配置还没落盘就启动
                 val justStarted = old != null && !old.enabled && enabled

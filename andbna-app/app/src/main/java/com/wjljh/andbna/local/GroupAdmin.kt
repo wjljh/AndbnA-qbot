@@ -3,6 +3,7 @@ package com.wjljh.andbna.local
 import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
+import org.json.JSONTokener
 import java.io.File
 import java.text.Normalizer
 import java.util.Locale
@@ -11,10 +12,10 @@ import java.util.Locale
  * 群管理规则：<botdir>/group_admin/<group_openid>.json。
  *
  * 契约（Python 侧按这些键名读，改格式要两边一起改）：
- * {{"enabled":true,"mode":"keyword+model",
+ * {{"enabled":false,"mode":"keyword+model",
  *  "keywords":["卖挂","开挂","外挂","挂机脚本","辅助脚本"],
  *  "steps":[{{"n":1,"mute_min":10}},{{"n":2,"mute_min":60}}],
- *  "kick_at":3,"warn_enabled":true,"recall_enabled":true,
+ *  "kick_at":0,"warn_enabled":true,"recall_enabled":true,
  *  "welcome":{{"enabled":false,"at":true,"text":""}}}}
  *
  * 三条约定：
@@ -52,9 +53,6 @@ object GroupAdmin {
     /** 停用踢出（不踢出）。 */
     const val KICK_DISABLED = 0
 
-    /** 默认踢出档。 */
-    const val DEFAULT_KICK_AT = 3
-
     const val MODE_KEYWORD = "keyword"
     const val MODE_KEYWORD_MODEL = "keyword+model"
     const val MODE_MODEL = "model"
@@ -67,11 +65,11 @@ object GroupAdmin {
 
     /** 一个群的完整规则（缺省值 = 契约里的默认值）。 */
     data class Rule(
-        val enabled: Boolean = true,
+        val enabled: Boolean = false,
         val mode: String = MODE_KEYWORD_MODEL,
         val keywords: List<String> = DEFAULT_KEYWORDS,
         val steps: List<Step> = DEFAULT_STEPS,
-        val kickAt: Int = DEFAULT_KICK_AT,
+        val kickAt: Int = KICK_DISABLED,
         val warnEnabled: Boolean = true,
         val recallEnabled: Boolean = true,
         /** bot 自主踢人：默认关。禁言不受它控制（常开）。 */
@@ -93,12 +91,14 @@ object GroupAdmin {
     fun has(ctx: Context, appid: String, gid: String): Boolean =
         gid.trim().isNotBlank() && file(ctx, appid, gid).isFile
 
-    /** 已经配过规则的群（目录里的 <gid>.json，跳过 _default / _stats 这类下划线文件）。 */
+    private val GID_RE = Regex("[0-9a-fA-F]{8}|[0-9a-fA-F]{16,64}")
+
+    /** 只列出完整或旧版 8 位群 ID 的规则文件，排除默认配置、统计和违规计数。 */
     fun configured(ctx: Context, appid: String): List<String> {
         val fs = runCatching { dir(ctx, appid).listFiles() }.getOrNull().orEmpty()
-        return fs.filter { it.isFile && it.name.endsWith(".json") && !it.name.startsWith("_") }
+        return fs.filter { it.isFile && it.name.endsWith(".json") && !it.name.endsWith(".$VIOLATIONS_FILE") }
             .map { it.name.removeSuffix(".json") }
-            .filter { it.isNotBlank() }
+            .filter { GID_RE.matches(it) }
             .sorted()
     }
 
@@ -177,15 +177,24 @@ object GroupAdmin {
      * welcome 键，不同步的话在详情页改完对它们不生效 —— 而这一页本来就是「一改全群生效」。
      */
     fun saveWelcome(ctx: Context, appid: String, w: Welcome): String? {
-        val d = dir(ctx, appid)
-        val body = JSONObject().put("welcome", welcomeJson(w))
-        if (!AtomicFile.write(File(d, DEFAULT_FILE), body.toString(2))) {
+        val defaults = File(dir(ctx, appid), DEFAULT_FILE)
+        val body = if (defaults.exists()) {
+            runCatching {
+                val input = JSONTokener(defaults.readText(Charsets.UTF_8))
+                val obj = input.nextValue() as JSONObject
+                require(input.nextClean() == '\u0000')
+                obj
+            }.getOrNull() ?: return "无法读取或解析 $DIR/$DEFAULT_FILE，未更新进群欢迎"
+        } else JSONObject()
+        body.put("welcome", welcomeJson(w, body.optJSONObject("welcome")))
+        if (!AtomicFile.write(defaults, body.toString(2))) {
             return "写入 " + DIR + "/" + DEFAULT_FILE + " 失败"
         }
         configured(ctx, appid).forEach { gid ->
             val f = file(ctx, appid, gid)
             val o = runCatching { JSONObject(f.readText(Charsets.UTF_8)) }.getOrNull() ?: return@forEach
-            AtomicFile.write(f, o.put("welcome", welcomeJson(w)).toString(2))
+            o.put("welcome", welcomeJson(w, o.optJSONObject("welcome")))
+            AtomicFile.write(f, o.toString(2))
         }
         return null
     }
@@ -350,7 +359,7 @@ object GroupAdmin {
         )
     }
 
-    private fun welcomeJson(w: Welcome): JSONObject = JSONObject()
+    private fun welcomeJson(w: Welcome, existing: JSONObject? = null): JSONObject = (existing ?: JSONObject())
         .put("enabled", w.enabled)
         .put("at", w.at)
         .put("text", w.text.trim())
