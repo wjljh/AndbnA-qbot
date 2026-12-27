@@ -184,6 +184,24 @@ def test_preset_suffix():
     check("A5 奥黛塔-完整 → 命中预设",
           bool(fixed) and fixed == br._PRESET_GREETINGS["奥黛塔"], fixed)
 
+    # Gemini-完整 → 命中「Gemini」（早上 08:00 / 午间 12:00 / 深夜 22:00，window_min=60，每段 2~3 句）
+    d = mkbot("g_gem", name="Gemini-完整", meta={"builtin": True, "name": "Gemini-完整"})
+    clear_logs()
+    fixed = br._greet_preset(d)
+    check("A5b Gemini-完整 → 命中预设",
+          bool(fixed) and fixed == br._PRESET_GREETINGS["Gemini"]
+          and [(s["name"], s["at"], s["window_min"]) for s in fixed]
+          == [("早上", "08:00", 60), ("午间", "12:00", 60), ("深夜", "22:00", 60)]
+          and all(2 <= len(s["lines"]) <= 3 for s in fixed),
+          fixed)
+    check("A5c Gemini 命中预设日志不含「没有预设问候」",
+          "问候判定：命中内置预设「Gemini」" in logtext() and "按文件槽位" not in logtext(),
+          logtext())
+
+    # 无人格 → 不命中预设问候
+    d = mkbot("g_nopersona", name="无人格", meta={"builtin": False, "name": "无人格"})
+    check("A5d 无人格 → 无预设问候", br._greet_preset(d) is None)
+
     # meta 名字查不到（改名）→ 再按 persona_name.txt 查一次
     d = mkbot("g_alt", name="鲸鱼娘-精华", meta={"builtin": True, "name": "旧名字"})
     clear_logs()

@@ -234,7 +234,8 @@ class SlotTests(unittest.TestCase):
         conf = br._conf_for("reply")
         self.assertEqual({k: conf[k] for k in overrides}, overrides)
         self.assertEqual((conf["local_model"], conf["local_quota_limit_percent"]), ("", 0))
-        self.assertEqual(br._conf_for("search")["provider"], "codex-local")
+        # 主回复为本地 CLI 时，辅助槽位 inherit 不复用本地，改走可用 HTTP API
+        self.assertEqual(br._conf_for("search")["provider"], "http")
 
         br.set_llm(*old)
         conf = br._conf_for("reply")
@@ -282,16 +283,19 @@ class SlotTests(unittest.TestCase):
             http.assert_not_called()
 
     def test_local_models_by_slot_and_legacy_fallback(self):
-        self.configure(provider="codex-local", judge_provider="agy-local", local_model="shared",
-                       local_model_codex=" code ", local_model_agy=" agent ", **LOCAL_ENABLED)
+        # 主回复为 HTTP 时，辅助槽位可分别指向 codex-local / agy-local，按槽位独立选本地模型名
+        self.configure(provider="http", api="https://example.org", key="k",
+                       judge_provider="codex-local", summary_provider="agy-local",
+                       local_model="shared", local_model_codex=" code ", local_model_agy=" agent ",
+                       **LOCAL_ENABLED)
         with patch.object(llm_local, "_bridge_call", return_value={"ok": True, "text": "好"}) as bridge:
             for overrides, expected in [
                 ({}, ("code", "agent")),
                 ({"local_model_codex": "", "local_model_agy": "new"}, ("shared", "new")),
                 ({"local_model": "", "local_model_agy": "  "}, ("code", "")),
             ]:
-                br.set_llm("", "", "", **overrides)
-                for kind, want in zip(("reply", "judge"), expected):
+                br.set_llm("k", "https://example.org", "main", **overrides)
+                for kind, want in zip(("judge", "summary"), expected):
                     with self.subTest(overrides=overrides, kind=kind):
                         br._call_llm_sync(br._conf_for(kind), [QUESTION])
                         self.assertEqual(bridge.call_args.args[0]["model"], want)
@@ -453,6 +457,10 @@ class SlotTests(unittest.TestCase):
                         self.configure(**defaults, **{field: choice, kind + "_model": model})
                         slot = br._conf_for(kind)
                         want = main if choice in ("", "inherit") else choice
+                        # 主回复为本地 CLI 时，judge/summary/search 解析到本地 → 自动改走可用 HTTP API；
+                        # vision 保持现状（本地主回复 + inherit/本地仍视为不可用，不强制改 HTTP）
+                        if kind != "vision" and main in ("codex-local", "agy-local") and want in ("codex-local", "agy-local"):
+                            want = "http"
                         if want == "off" or (kind == "vision" and want != "http"):
                             self.assertIsNone(slot)
                         else:
@@ -463,32 +471,63 @@ class SlotTests(unittest.TestCase):
                         self.assertEqual((reply["provider"], reply["model"]), (main, "main"))
 
     def test_credentials_follow_selected_provider(self):
+        # 主回复为本地 CLI 且无 HTTP 凭据时，四个辅助槽位全部兜底关闭（不重复调度本地 CLI）
         self.configure(provider="codex-local", judge_provider="agy-local", summary_provider="http",
                        search_llm_provider="http", vision_provider="http", judge_model="judge-m",
                        **LOCAL_ENABLED)
         self.assertEqual(br._conf_for("reply")["provider"], "codex-local")
+        for kind in ("judge", "summary", "search", "vision"):
+            self.assertIsNone(br._conf_for(kind))
+        # 主回复为 HTTP（缺 key → reply 不可用）时，独立本地辅助槽位仍按自身凭据可用
+        self.configure(provider="http", judge_provider="agy-local", summary_provider="codex-local",
+                       judge_model="judge-m", **LOCAL_ENABLED)
+        self.assertIsNone(br._conf_for("reply"))
         judge = br._conf_for("judge")
         self.assertEqual((judge["provider"], judge["model"]), ("agy-local", "judge-m"))
-        for kind in ("summary", "search", "vision"):
-            self.assertIsNone(br._conf_for(kind))
-        self.configure(summary_provider="codex-local", enabled_codex_local=True)
-        self.assertIsNone(br._conf_for("reply"))
         self.assertEqual(br._conf_for("summary")["provider"], "codex-local")
 
     def test_three_providers_dispatch_in_one_config(self):
-        self.configure(provider="codex-local", judge_provider="agy-local", summary_provider="http",
-                       api="https://example.org", key="k", summary_model="small", **LOCAL_ENABLED)
+        self.configure(provider="http", judge_provider="agy-local", summary_provider="codex-local",
+                       api="https://example.org", key="k", model="main-m", **LOCAL_ENABLED)
         conf = br._llm_conf(str(self.base))
         with patch.object(llm_local, "_bridge_call", side_effect=[
-                {"ok": True, "text": "0"}, {"ok": True, "text": "你好"}]) as bridge, \
-                patch.object(br, "_call_http_sync", return_value="摘要") as http:
+                {"ok": True, "text": "0"}, {"ok": True, "text": "摘要"}]) as bridge, \
+                patch.object(br, "_call_http_sync", return_value="你好") as http:
             self.assertFalse(asyncio.run(br._should_reply(conf, "你好")))
             self.assertEqual(br._video_points("bot", ["字幕"]), ["摘要"])
             self.assertEqual(br._call_llm_sync(conf, [QUESTION]), "你好")
         self.assertEqual([c.args[0]["provider"] for c in bridge.call_args_list],
                          ["agy-local", "codex-local"])
         http.assert_called_once()
-        self.assertEqual(http.call_args.args[0]["model"], "small")
+        self.assertEqual(http.call_args.args[0]["model"], "main-m")
+
+    def test_local_main_forces_aux_slots_to_first_enabled_http_or_off(self):
+        apis = [
+            {"id": "http-1", "name": "主站", "api": "https://a.example.org/v1", "model": "m-a", "key": "sk-a"},
+            {"id": "http-2", "name": "副站", "api": "https://b.example.org/v1", "model": "m-b", "key": "sk-b"},
+        ]
+        # 有已启用 HTTP API：主回复 agy-local，judge/summary/search 均回落 http:http-1，
+        # vision=inherit 保持现状（None，不强制改 HTTP），显式 http:http-2 与 off 保留原样。
+        self.configure(provider="agy-local", judge_provider="inherit", summary_provider="agy-local",
+                       search_llm_provider="codex-local", vision_provider="inherit",
+                       enabled_http=True, **LOCAL_ENABLED)
+        br.set_llm("sk-a", "https://a.example.org/v1", "m-a", http_apis=apis)
+        self.assertEqual(br._conf_for("reply")["provider"], "agy-local")
+        for kind in ("judge", "summary", "search"):
+            sc = br._conf_for(kind)
+            self.assertEqual((sc["provider"], sc["key"]), ("http:http-1", "sk-a"), kind)
+        self.assertIsNone(br._conf_for("vision"))
+
+        self.configure(provider="agy-local", judge_provider="http:http-2", summary_provider="off",
+                       enabled_http=True, **LOCAL_ENABLED)
+        self.assertEqual(br._conf_for("judge")["provider"], "http:http-2")
+        self.assertIsNone(br._conf_for("summary"))
+
+        # 关闭 HTTP：主回复仍走 agy-local，所有辅助槽位均 off
+        br.set_llm("sk-a", "https://a.example.org/v1", "m-a", enabled_http=False, http_apis=apis)
+        self.assertEqual(br._conf_for("reply")["provider"], "agy-local")
+        for kind in ("judge", "summary", "search", "vision"):
+            self.assertIsNone(br._conf_for(kind), kind)
 
     def test_off_skips_model_calls_and_image_prefetch(self):
         self.configure(api="https://example.org", key="k", judge_provider="off",
@@ -559,8 +598,26 @@ class DispatchTests(unittest.TestCase):
                     self.assertEqual(br._call_llm_sync(conf, [QUESTION], 80, 0.2), "好")
                 bridge.assert_called_once_with({
                     "provider": provider, "timeoutSec": 75, "model": "本地", "quotaLimitPercent": 0,
-                    "prompt": llm_local.flatten_messages([QUESTION], 80),
+                    "webSearch": True,
+                    "prompt": llm_local.flatten_messages([QUESTION], 80, web_search=True),
                 })
+
+    def test_local_web_search_flag_tracks_web_search_enabled(self):
+        for enabled in (True, False):
+            with self.subTest(web_search_enabled=enabled):
+                conf = self.read_conf({**LOCAL_ENABLED, "provider": "agy-local",
+                                       "web_search_enabled": enabled})
+                with patch.object(llm_local, "_bridge_call", return_value={"ok": True, "text": "好"}) as bridge:
+                    self.assertEqual(br._call_llm_sync(conf, [QUESTION], 80, 0.2), "好")
+                req = bridge.call_args.args[0]
+                self.assertIs(req["webSearch"], enabled)
+                head = req["prompt"].splitlines()[0]
+                self.assertIn("不得执行命令或代码", head)
+                self.assertIn("不得访问、搜索、读取、创建、修改或删除本机文件", head)
+                if enabled:
+                    self.assertIn("只读联网搜索", head)
+                else:
+                    self.assertIn("不得访问环境变量、凭据、配置、日志、进程、设备或网络", head)
 
     def test_http_fallback(self):
         for config in ({}, {"provider": "http"}, {"provider": "other"}):
@@ -582,7 +639,8 @@ class DispatchTests(unittest.TestCase):
         self.assertIn("现在呢", payload)
         self.assertEqual(json.loads(payload), {
             "provider": "agy-local", "timeoutSec": 60, "model": "", "quotaLimitPercent": 0,
-            "prompt": llm_local.flatten_messages([QUESTION]),
+            "webSearch": True,
+            "prompt": llm_local.flatten_messages([QUESTION], web_search=True),
         })
 
     def assert_error(self, code):
@@ -727,7 +785,7 @@ class MultiHttpAndPerBotTests(unittest.TestCase):
         self.assertEqual((c1["provider"], c1["model"], c1["key"]), ("http:http-1", "m-a", "key-a"))
         self.assertEqual((c2["provider"], c2["model"], c2["key"]), ("http:http-2", "m-b", "key-b"))
         self.assertEqual(c3["provider"], "codex-local")
-        # bot3 走本地且 vision=inherit → 识图不可用；bot2 走 http:http-2 且 vision=inherit → 识图走 http-2
+        # bot3 走本地且 vision=inherit → 保持现状（识图不可用，不强制改 HTTP）；bot2 走 http:http-2 且 vision=inherit → 识图走 http-2
         self.assertIsNone(br._conf_for("vision", appid="bot3"))
         v2 = br._conf_for("vision", appid="bot2")
         self.assertEqual((v2["provider"], v2["model"], v2["key"]), ("http:http-2", "m-b", "key-b"))
@@ -808,9 +866,10 @@ class MultiHttpAndPerBotTests(unittest.TestCase):
         self.assertEqual(br._conf_for("search", appid="bot1")["provider"], "http:http-1")
         self.assertEqual(br._conf_for("vision", appid="bot1")["provider"], "http:http-1")
 
-        # bot2：每个槽位各自独立覆盖
+        # bot2：主回复 codex-local，judge 写了 agy-local → 兜底改走第一个可用 HTTP API（http:http-1）；
+        # summary=off 保持关闭，search/vision 保持独立 http:http-2
         self.assertEqual(br._conf_for("reply", appid="bot2")["provider"], "codex-local")
-        self.assertEqual(br._conf_for("judge", appid="bot2")["provider"], "agy-local")
+        self.assertEqual(br._conf_for("judge", appid="bot2")["provider"], "http:http-1")
         self.assertIsNone(br._conf_for("summary", appid="bot2"))
         s2 = br._conf_for("search", appid="bot2")
         v2 = br._conf_for("vision", appid="bot2")

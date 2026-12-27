@@ -474,15 +474,18 @@ private fun botSlotSummary(
     apis: List<HttpApiConfig>,
 ): String = when (value) {
     BotStore.SLOT_PROVIDER_INHERIT -> {
+        val effMain = if (botMain != BotStore.SLOT_PROVIDER_INHERIT) botMain else globalMain
         val effGlobal = if (globalSlot == BotStore.SLOT_PROVIDER_INHERIT) {
-            val effMain = if (botMain != BotStore.SLOT_PROVIDER_INHERIT) botMain else globalMain
-            if (!allowLocal && !BotStore.isHttpSource(effMain)) {
-                "本地不支持识图，将视为关闭"
+            if (BotStore.isLocalSource(effMain)) {
+                if (!allowLocal) "本地不支持识图，将视为关闭"
+                else "主回复为本地 CLI，将自动改用 HTTP API 或关闭"
             } else {
                 BotStore.sourceDisplayName(effMain, apis)
             }
         } else if (globalSlot == BotStore.SLOT_PROVIDER_OFF) {
             "关闭"
+        } else if (BotStore.isLocalSource(effMain) && BotStore.isLocalSource(globalSlot)) {
+            "主回复为本地 CLI，将自动改用 HTTP API 或关闭"
         } else {
             BotStore.sourceDisplayName(globalSlot, apis)
         }
@@ -591,6 +594,17 @@ fun BotFormModelSection(
                 list.any { it.value == v && !it.enabled }
         }
 
+        val firstEnabledHttp = options.choices
+            .firstOrNull { !it.isLocal && it.enabled }
+            ?.value
+            ?: BotStore.SLOT_PROVIDER_OFF
+        val effectiveMain = if (allocation.main != BotStore.SLOT_PROVIDER_INHERIT) {
+            allocation.main
+        } else {
+            options.globalMain
+        }
+        val mainIsLocal = BotStore.isLocalSource(effectiveMain)
+
         PrefSection(
             title = "来源分配",
             modifier = if (bottomGap > 0.dp) Modifier.padding(bottom = bottomGap) else Modifier,
@@ -608,7 +622,25 @@ fun BotFormModelSection(
                 selectedIndex = mainOpts.indexOfFirst { it.value == allocation.main }.coerceAtLeast(0),
                 onSelectedIndexChange = { i ->
                     val picked = mainOpts.getOrNull(i) ?: return@PrefDropdownRow
-                    onAllocationChange(allocation.copy(main = picked.value))
+                    if (BotStore.isLocalSource(picked.value)) {
+                        // 主回复切到本地 CLI 时，避免 judge / summary / search 留在 inherit 或本地导致频繁调度本地 CLI
+                        fun adjustAux(cur: String): String =
+                            if (cur == BotStore.SLOT_PROVIDER_INHERIT || BotStore.isLocalSource(cur)) {
+                                firstEnabledHttp
+                            } else {
+                                cur
+                            }
+                        onAllocationChange(
+                            allocation.copy(
+                                main = picked.value,
+                                judge = adjustAux(allocation.judge),
+                                summary = adjustAux(allocation.summary),
+                                search = adjustAux(allocation.search),
+                            )
+                        )
+                    } else {
+                        onAllocationChange(allocation.copy(main = picked.value))
+                    }
                 },
             )
             PrefDivider()
@@ -692,6 +724,11 @@ fun BotFormModelSection(
                 PrefNote(
                     text = "部分已选来源已不存在，请重新选择",
                     color = PanelTokens.ErrorColor,
+                )
+            } else if (mainIsLocal && firstEnabledHttp == BotStore.SLOT_PROVIDER_OFF) {
+                PrefNote(
+                    text = "本地 CLI 作主回复时，判定 / 摘要 / 搜索-LLM 需用 HTTP API 或关闭",
+                    color = PanelColors.primary,
                 )
             } else {
                 PrefNote(text = "仅影响本 bot，不会改动全局配置；不可用的来源已灰显，可前往「设置 → 模型配置」启用或新建 HTTP API。")

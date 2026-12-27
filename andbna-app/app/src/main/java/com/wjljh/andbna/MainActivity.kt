@@ -93,6 +93,7 @@ class MainActivity : ComponentActivity() {
         val timeoutSec = intent.getIntExtra(EXTRA_SELFTEST_TIMEOUT, 60)
         val model = intent.getStringExtra(EXTRA_SELFTEST_MODEL).orEmpty().trim()
         val quotaLimitPercent = intent.getIntExtra(EXTRA_SELFTEST_QUOTA_LIMIT, 0).coerceIn(0, 100)
+        val webSearch = intent.getBooleanExtra(EXTRA_SELFTEST_WEB_SEARCH, false)
         // 忽略外部传入的 backend（不允许通过自检入口选 su）
         val outName = sanitizeSelftestOutName(intent.getStringExtra(EXTRA_SELFTEST_OUT))
 
@@ -106,6 +107,7 @@ class MainActivity : ComponentActivity() {
         intent.removeExtra(EXTRA_SELFTEST_TIMEOUT)
         intent.removeExtra(EXTRA_SELFTEST_MODEL)
         intent.removeExtra(EXTRA_SELFTEST_QUOTA_LIMIT)
+        intent.removeExtra(EXTRA_SELFTEST_WEB_SEARCH)
         intent.removeExtra(EXTRA_SELFTEST_BACKEND)
         intent.removeExtra(EXTRA_SELFTEST_OUT)
 
@@ -230,12 +232,14 @@ class MainActivity : ComponentActivity() {
                 .put("model", model)
                 .put("requestId", requestId)
                 .put("quotaLimitPercent", quotaLimitPercent)
+                .put("webSearch", webSearch)
                 .toString()
 
             val report = JSONObject()
                 .put("requestId", requestId)
                 .put("provider", provider)
                 .put("quotaLimitPercent", quotaLimitPercent)
+                .put("webSearch", webSearch)
                 .put("backendRequested", "auto")
                 .put("uid", android.os.Process.myUid())
                 .put("pid", android.os.Process.myPid())
@@ -438,6 +442,7 @@ class MainActivity : ComponentActivity() {
         private const val EXTRA_SELFTEST_TIMEOUT = "local_cli_selftest_timeout"
         private const val EXTRA_SELFTEST_MODEL = "local_cli_selftest_model"
         private const val EXTRA_SELFTEST_QUOTA_LIMIT = "local_cli_selftest_quota_limit"
+        private const val EXTRA_SELFTEST_WEB_SEARCH = "local_cli_selftest_web_search"
         private const val EXTRA_SELFTEST_BACKEND = "local_cli_selftest_backend"
         private const val EXTRA_SELFTEST_OUT = "local_cli_selftest_out"
     }

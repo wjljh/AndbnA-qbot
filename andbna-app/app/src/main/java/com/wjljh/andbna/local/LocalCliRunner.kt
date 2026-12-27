@@ -19,7 +19,7 @@ import java.security.SecureRandom
 import java.util.Locale
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.ReentrantLock
 import kotlin.math.roundToInt
 
 /**
@@ -29,7 +29,7 @@ import kotlin.math.roundToInt
  * home/codex/、home/agy/）。
  * 固定仅通过 jniLibs 解压出的 proot（免 root、PROOT_ONLY）执行，彻底禁用 su + chroot 回退；
  * 仅挂载 `/dev` 与 `/proc`，使用严格白名单环境变量，并为 codex 与 agy 分别隔离 HOME 与空工作目录。
- * 同一时刻只允许一个请求在跑，并发调用直接返回 BUSY。
+ * 同一时刻只允许一个 CLI 子进程在跑；并发请求按 FIFO 公平锁排队等待，直到本次请求 deadline 超时才返回 TIMEOUT。
  */
 object LocalCliRunner {
 
@@ -79,19 +79,34 @@ object LocalCliRunner {
     private const val MODE_DIR_0700 = 0b111_000_000
     private const val MODE_FILE_0600 = 0b110_000_000
 
-    private val AGY_DENY_RULES = listOf(
+    private val AGY_BASE_DENY_RULES = listOf(
         "command(*)",
         "read_file(*)",
         "read_file(/)",
         "write_file(*)",
         "write_file(/)",
-        "read_url(*)",
-        "execute_url(*)",
         "mcp(*)",
     )
-    private const val AGY_DENY_ALL_SETTINGS_JSON =
-        """{"permissions":{"allow":[],"ask":[],"deny":["command(*)","read_file(*)","read_file(/)","write_file(*)","write_file(/)","read_url(*)","execute_url(*)","mcp(*)"]},"toolPermission":"request-review"}"""
+    private val AGY_WEB_DENY_RULES = listOf(
+        "read_url(*)",
+        "execute_url(*)",
+    )
     private const val AGY_EMPTY_MCP_CONFIG_JSON = """{"mcpServers":{}}"""
+
+    internal fun agyDenyRules(webSearch: Boolean): List<String> =
+        if (webSearch) AGY_BASE_DENY_RULES else AGY_BASE_DENY_RULES + AGY_WEB_DENY_RULES
+
+    internal fun agySettingsJson(webSearch: Boolean): String =
+        JSONObject()
+            .put(
+                "permissions",
+                JSONObject()
+                    .put("allow", JSONArray())
+                    .put("ask", JSONArray())
+                    .put("deny", JSONArray(agyDenyRules(webSearch))),
+            )
+            .put("toolPermission", "request-review")
+            .toString()
 
     private val homePrepLock = Any()
 
@@ -116,6 +131,7 @@ object LocalCliRunner {
         val allowSu: Boolean = false,
         val requestId: String = "",
         val quotaLimitPercent: Int = 0,
+        val webSearch: Boolean = false,
     )
 
     data class Diagnostic(
@@ -152,7 +168,8 @@ object LocalCliRunner {
         val error: String = "",
     )
 
-    private val busy = AtomicBoolean(false)
+    // 公平互斥锁：串行执行 CLI 子进程，并发调用按 FIFO 排队等待，不直接返回 BUSY
+    private val execLock = ReentrantLock(true)
 
     private data class QuotaCacheEntry(
         val usedPercent: Double,
@@ -263,29 +280,67 @@ object LocalCliRunner {
             )
         }
 
-        if (!busy.compareAndSet(false, true)) {
-            val busyResult = Result(
-                ok = false,
-                code = CODE_BUSY,
-                message = "已有本地模型请求正在执行",
-                diag = Diagnostic(elapsedMs = System.currentTimeMillis() - startedAt),
+        val timeoutSec = req.timeoutSec.coerceIn(5, 600)
+        val deadlineNs = System.nanoTime() + timeoutSec.toLong() * 1_000_000_000L
+
+        // 防同线程重入死锁（正常调用链不会嵌套，但显式保护避免意外重入）
+        if (execLock.isHeldByCurrentThread) {
+            return finishWithoutClobberingActive(
+                reqId,
+                Result(
+                    ok = false,
+                    code = CODE_BUSY,
+                    message = "同一线程内不允许重入调用本地模型",
+                    diag = Diagnostic(elapsedMs = System.currentTimeMillis() - startedAt),
+                ),
             )
-            // BUSY 不得覆盖正在执行的请求诊断（包括误用同一 requestId 的情况）
-            if (reqId.isNotEmpty()) {
-                synchronized(diagLock) {
-                    if (reqId != activeRequestId) {
-                        diagByRequestId[reqId] = busyResult.diag
-                    }
-                }
+        }
+
+        val waitMs = remainingMs(deadlineNs)
+        val acquired = try {
+            if (waitMs <= 0L) {
+                execLock.tryLock()
+            } else {
+                execLock.tryLock(waitMs, TimeUnit.MILLISECONDS)
             }
-            return busyResult
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            return finishWithoutClobberingActive(
+                reqId,
+                Result(
+                    ok = false,
+                    code = CODE_CANCELLED,
+                    message = "等待本地模型队列时被中断",
+                    diag = Diagnostic(elapsedMs = System.currentTimeMillis() - startedAt),
+                ),
+            )
+        }
+
+        if (!acquired) {
+            return finishWithoutClobberingActive(
+                reqId,
+                Result(
+                    ok = false,
+                    code = CODE_TIMEOUT,
+                    message = "等待前序本地模型请求完成超时（${timeoutSec}s）",
+                    diag = Diagnostic(
+                        backendUsed = "queue-wait",
+                        elapsedMs = System.currentTimeMillis() - startedAt,
+                    ),
+                ),
+            )
+        }
+
+        val waitedMs = System.currentTimeMillis() - startedAt
+        if (waitedMs >= 50L) {
+            Log.i(TAG, "本地模型排队等待完成: provider=${req.provider}, waitedMs=$waitedMs")
         }
 
         synchronized(diagLock) {
             activeRequestId = reqId
         }
         return try {
-            val res = executeLocked(ctx, req, mode, startedAt)
+            val res = executeLocked(ctx, req, mode, startedAt, timeoutSec, deadlineNs)
             finish(reqId, res)
         } catch (t: Throwable) {
             Log.e(TAG, "本地模型执行异常", t)
@@ -304,8 +359,19 @@ object LocalCliRunner {
                     activeRequestId = ""
                 }
             }
-            busy.set(false)
+            execLock.unlock()
         }
+    }
+
+    private fun finishWithoutClobberingActive(requestId: String, r: Result): Result {
+        if (requestId.isNotEmpty()) {
+            synchronized(diagLock) {
+                if (requestId != activeRequestId) {
+                    diagByRequestId[requestId] = r.diag
+                }
+            }
+        }
+        return r
     }
 
     private fun finish(requestId: String, r: Result): Result {
@@ -322,6 +388,8 @@ object LocalCliRunner {
         req: Request,
         mode: BackendMode,
         startedAt: Long,
+        timeoutSec: Int,
+        deadlineNs: Long,
     ): Result {
         val rtDir = runtimeDir(ctx)
         val rootfs = File(rtDir, ROOTFS_DIR_NAME)
@@ -344,11 +412,9 @@ object LocalCliRunner {
         }
 
         ensureRuntimeDirs(rootfs, prootTmp, prootL2s)
-        ensureProviderHomePrepared(rootfs, req.provider)
+        ensureProviderHomePrepared(rootfs, req.provider, webSearch = req.webSearch)
         RuntimeInstaller.updateResolvConf(ctx)
 
-        val timeoutSec = req.timeoutSec.coerceIn(5, 600)
-        val deadlineNs = System.nanoTime() + timeoutSec.toLong() * 1_000_000_000L
         val sanitizedPrompt = req.prompt.replace("\u0000", "")
         val model = req.model.trim()
 
@@ -387,6 +453,7 @@ object LocalCliRunner {
             provider = req.provider,
             prompt = sanitizedPrompt,
             model = model,
+            webSearch = req.webSearch,
             timeoutSec = timeoutSec,
             deadlineNs = deadlineNs,
             startedAt = startedAt,
@@ -401,7 +468,7 @@ object LocalCliRunner {
 
     internal fun codexAuthFile(rootfs: File): File = File(rootfs, "home/codex/.codex/auth.json")
 
-    internal fun ensureProviderHomePrepared(rootfs: File, provider: String) {
+    internal fun ensureProviderHomePrepared(rootfs: File, provider: String, webSearch: Boolean = false) {
         synchronized(homePrepLock) {
             ensureDir0700(File(rootfs, "home"))
             when (provider) {
@@ -415,7 +482,7 @@ object LocalCliRunner {
                     val homeDir = ensureDir0700(File(rootfs, "home/agy"))
                     ensureDir0700(File(homeDir, "work"))
                     migrateLegacyAgyState(rootfs, homeDir)
-                    ensureAgySecurityPolicy(homeDir)
+                    ensureAgySecurityPolicy(homeDir, webSearch)
                 }
             }
         }
@@ -553,9 +620,10 @@ object LocalCliRunner {
 
     /**
      * 强制写入 agy 1.5.32 拒绝策略到 `home/agy/.gemini/config/config.json` 与 `mcp_config.json`，
-     * 关闭内置 swarm 插件、清空 MCP 配置并拒绝所有工具权限（command/read_file/write_file/read_url/execute_url/mcp）。
+     * 关闭内置 swarm 插件、清空 MCP 配置并拒绝本机工具权限（command/read_file/write_file/mcp）；
+     * 仅在 `webSearch=false` 时一并拒绝 `read_url(*)` / `execute_url(*)`。
      */
-    private fun ensureAgySecurityPolicy(agyHome: File) {
+    private fun ensureAgySecurityPolicy(agyHome: File, webSearch: Boolean = false) {
         val geminiDir = ensureDir0700(File(agyHome, ".gemini"))
         val configDir = ensureDir0700(File(geminiDir, "config"))
 
@@ -574,7 +642,7 @@ object LocalCliRunner {
         val grantsObj = JSONObject()
             .put("allow", JSONArray())
             .put("ask", JSONArray())
-            .put("deny", JSONArray(AGY_DENY_RULES))
+            .put("deny", JSONArray(agyDenyRules(webSearch)))
         userSettingsObj.put("globalPermissionGrants", grantsObj)
         userSettingsObj.put("permissionGrantsV2Migrated", true)
         existingObj.put("userSettings", userSettingsObj)
@@ -609,6 +677,7 @@ object LocalCliRunner {
         ctx: Context,
         provider: String,
         guestArgs: List<String>,
+        webSearch: Boolean = false,
     ): ProcessBuilder? {
         val rtDir = runtimeDir(ctx)
         val rootfs = File(rtDir, ROOTFS_DIR_NAME)
@@ -621,7 +690,7 @@ object LocalCliRunner {
             return null
         }
         ensureRuntimeDirs(rootfs, prootTmp, prootL2s)
-        ensureProviderHomePrepared(rootfs, provider)
+        ensureProviderHomePrepared(rootfs, provider, webSearch = webSearch)
         RuntimeInstaller.updateResolvConf(ctx)
 
         val guestHome = when (provider) {
@@ -685,12 +754,20 @@ object LocalCliRunner {
         File(rootfs, "home").mkdirs()
     }
 
-    private fun buildGuestArgs(provider: String, prompt: String, model: String, codexOutGuestPath: String): List<String> {
+    internal fun buildGuestArgs(
+        provider: String,
+        prompt: String,
+        model: String,
+        codexOutGuestPath: String,
+        webSearch: Boolean = false,
+    ): List<String> {
         return when (provider) {
             PROVIDER_CODEX -> buildList {
                 add("/opt/codex")
                 add("exec")
-                // P0-2：忽略用户配置与规则，临时无落盘会话，只读沙箱 + 禁用联网与全部本机工具能力
+                // P0-2：忽略用户配置与规则，临时无落盘会话，只读沙箱 + 禁用本机工具能力；
+                // 联网搜索按 qbot「联网搜索」开关控制（codex 0.179 支持 live/cached/disabled）。
+                // 下方 --disable 列表均为本机/桌面浏览器/子代理/MCP 功能，不影响服务端 web_search，保持全禁。
                 add("--ignore-user-config")
                 add("--ignore-rules")
                 add("--ephemeral")
@@ -699,7 +776,7 @@ object LocalCliRunner {
                 add("--no-subagents")
                 add("--skip-git-repo-check")
                 add("-c"); add("sandbox_mode=read-only")
-                add("-c"); add("web_search=disabled")
+                add("-c"); add(if (webSearch) "web_search=live" else "web_search=disabled")
                 add("--disable"); add("shell_tool")
                 add("--disable"); add("unified_exec")
                 add("--disable"); add("code_mode_host")
@@ -740,9 +817,10 @@ object LocalCliRunner {
                 add("--mode")
                 add("plan")
                 add("--disable-slash-commands")
-                // P0-3：会话级覆盖 permissions.deny，与 home/agy/.gemini/config/config.json 双层拒绝全部工具
+                // P0-3：会话级覆盖 permissions.deny，与 home/agy/.gemini/config/config.json 双层一致；
+                // webSearch=true 时放开 read_url/execute_url（--mode plan 本身允许 search_web），其余 deny 保持不动。
                 add("--settings")
-                add(AGY_DENY_ALL_SETTINGS_JSON)
+                add(agySettingsJson(webSearch))
                 if (model.isNotEmpty()) {
                     add("--model")
                     add(model)
@@ -760,6 +838,7 @@ object LocalCliRunner {
         provider: String,
         prompt: String,
         model: String,
+        webSearch: Boolean,
         timeoutSec: Int,
         deadlineNs: Long,
         startedAt: Long,
@@ -810,8 +889,8 @@ object LocalCliRunner {
             val outGuestPath = "/$GUEST_IO_DIR_NAME/${reqDir.name}/$outFileName"
             val outHostFile = File(reqDir, outFileName)
 
-            val guestArgs = buildGuestArgs(provider, prompt, model, outGuestPath)
-            val pb = createProotProcessBuilder(ctx, provider, guestArgs)
+            val guestArgs = buildGuestArgs(provider, prompt, model, outGuestPath, webSearch = webSearch)
+            val pb = createProotProcessBuilder(ctx, provider, guestArgs, webSearch = webSearch)
                 ?: return Result(
                     ok = false,
                     code = CODE_NOT_INSTALLED,

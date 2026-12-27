@@ -532,6 +532,12 @@ object BotStore {
             (norm.startsWith(HTTP_SOURCE_PREFIX) && isValidHttpApiId(norm.removePrefix(HTTP_SOURCE_PREFIX)))
     }
 
+    /** 判断来源值是否为本地 CLI（codex-local / agy-local）。 */
+    fun isLocalSource(raw: String?): Boolean {
+        val norm = raw?.trim()?.lowercase(Locale.US).orEmpty()
+        return norm == LocalCliRunner.PROVIDER_CODEX || norm == LocalCliRunner.PROVIDER_AGY
+    }
+
     /** 校验 HTTP API id 是否合法。 */
     fun isValidHttpApiId(id: String?): Boolean {
         val clean = id?.trim()?.lowercase(Locale.US).orEmpty()

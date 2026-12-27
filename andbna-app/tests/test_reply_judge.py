@@ -112,7 +112,7 @@ def restore_conf():
 
 
 def judge_conf(level="normal"):
-    return {"provider": "codex-local", "enabled_codex_local": True,
+    return {"provider": "http", "api": "http://127.0.0.1:1/v1/chat/completions", "key": "k",
             "model": "judge-stub", "judge_level": level}
 
 

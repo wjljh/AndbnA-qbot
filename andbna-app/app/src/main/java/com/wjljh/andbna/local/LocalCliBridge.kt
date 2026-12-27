@@ -11,7 +11,7 @@ import org.json.JSONObject
  *   res = jclass("com.wjljh.andbna.local.LocalCliBridge").complete(json.dumps(req))
  *
  * request:
- *   {"provider":"codex-local"|"agy-local","prompt":"...","timeoutSec":60,"model":"","allowSu":false,"requestId":""}
+ *   {"provider":"codex-local"|"agy-local","prompt":"...","timeoutSec":60,"model":"","allowSu":false,"requestId":"","webSearch":false}
  * response:
  *   {"ok":true,"text":"..."}
  *   | {"ok":false,"code":"NOT_INSTALLED|ROOT_DENIED|AUTH_REQUIRED|QUOTA_EXCEEDED|TIMEOUT|EMPTY|BAD_OUTPUT|BUSY|CANCELLED|UNKNOWN","message":"..."}
@@ -34,6 +34,8 @@ object LocalCliBridge {
         val model = reqObj.optString("model", "").trim()
         val requestId = reqObj.optString("requestId", "").trim()
         val quotaLimitPercent = reqObj.optInt("quotaLimitPercent", 0).coerceIn(0, 100)
+        // 未传时按关闭处理（fail-closed）；Python 侧会按 llm.json 的 web_search_enabled（默认 true）显式传入
+        val webSearch = reqObj.optBoolean("webSearch", false)
 
         // 固定 PROOT_ONLY：忽略任何外部传入的 allowSu
         val result = LocalCliRunner.complete(
@@ -45,6 +47,7 @@ object LocalCliBridge {
                 allowSu = false,
                 requestId = requestId,
                 quotaLimitPercent = quotaLimitPercent,
+                webSearch = webSearch,
             ),
             mode = LocalCliRunner.BackendMode.PROOT_ONLY,
         )

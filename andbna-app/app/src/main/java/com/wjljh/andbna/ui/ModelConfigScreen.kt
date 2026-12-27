@@ -368,17 +368,31 @@ fun ModelConfigScreen(
             llmProvider = remainingKeys.firstOrNull() ?: BotStore.DEFAULT_LLM_PROVIDER
             mainSwitched = true
         }
+        val slotResetTarget = if (BotStore.isLocalSource(llmProvider)) {
+            defaultAuxSlotForLocalMain(nextHttp, httpApis, httpKeyStates)
+        } else {
+            BotStore.SLOT_PROVIDER_INHERIT
+        }
         var slotsReset = false
-        if (matchesGroup(judgeProvider)) {
-            judgeProvider = BotStore.SLOT_PROVIDER_INHERIT
+        if (matchesGroup(judgeProvider) ||
+            (BotStore.isLocalSource(llmProvider) &&
+                (judgeProvider == BotStore.SLOT_PROVIDER_INHERIT || BotStore.isLocalSource(judgeProvider)))
+        ) {
+            judgeProvider = slotResetTarget
             slotsReset = true
         }
-        if (matchesGroup(summaryProvider)) {
-            summaryProvider = BotStore.SLOT_PROVIDER_INHERIT
+        if (matchesGroup(summaryProvider) ||
+            (BotStore.isLocalSource(llmProvider) &&
+                (summaryProvider == BotStore.SLOT_PROVIDER_INHERIT || BotStore.isLocalSource(summaryProvider)))
+        ) {
+            summaryProvider = slotResetTarget
             slotsReset = true
         }
-        if (matchesGroup(searchLlmProvider)) {
-            searchLlmProvider = BotStore.SLOT_PROVIDER_INHERIT
+        if (matchesGroup(searchLlmProvider) ||
+            (BotStore.isLocalSource(llmProvider) &&
+                (searchLlmProvider == BotStore.SLOT_PROVIDER_INHERIT || BotStore.isLocalSource(searchLlmProvider)))
+        ) {
+            searchLlmProvider = slotResetTarget
             slotsReset = true
         }
         if (matchesGroup(visionProvider)) {
@@ -387,13 +401,18 @@ fun ModelConfigScreen(
         }
         val closedLabel = sourceGroupLabel(sourceGroup)
         val newMainLabel = BotStore.sourceDisplayName(llmProvider, httpApis)
+        val resetDesc = when (slotResetTarget) {
+            BotStore.SLOT_PROVIDER_INHERIT -> "改回跟随主来源"
+            BotStore.SLOT_PROVIDER_OFF -> "关闭（本地 CLI 作主回复时不复用本地）"
+            else -> "切到「${BotStore.sourceDisplayName(slotResetTarget, httpApis)}」"
+        }
         val toast = when {
             mainSwitched && slotsReset ->
-                "已关闭「$closedLabel」，主回复来源已自动改为「$newMainLabel」，相关槽位已改回跟随主来源"
+                "已关闭「$closedLabel」，主回复来源已自动改为「$newMainLabel」，相关槽位已$resetDesc"
             mainSwitched ->
                 "已关闭「$closedLabel」，主回复来源已自动改为「$newMainLabel」"
             slotsReset ->
-                "已关闭「$closedLabel」，相关槽位已改回跟随主来源"
+                "已关闭「$closedLabel」，相关槽位已$resetDesc"
             else ->
                 "已关闭「$closedLabel」，点保存才落盘"
         }
@@ -642,8 +661,30 @@ fun ModelConfigScreen(
                             items = mainSourceLabels,
                             selectedIndex = mainSourceIndex,
                             onSelectedIndexChange = { i ->
-                                llmProvider = enabledSourceKeys[i]
-                                AppToast.show("主回复来源已选「${mainSourceLabels[i]}」，点保存才落盘")
+                                val picked = enabledSourceKeys[i]
+                                llmProvider = picked
+                                if (BotStore.isLocalSource(picked)) {
+                                    // 避免 codex / 反重力被判定/摘要/搜索-LLM 频繁调度：切到本地主回复时，
+                                    // 这三个辅助槽位默认切到第一个已启用的 HTTP API，没有 HTTP 就关闭（vision 保持现状待本地识图）。
+                                    val auxDefault = defaultAuxSlotForLocalMain(enabledHttp, httpApis, httpKeyStates)
+                                    if (judgeProvider == BotStore.SLOT_PROVIDER_INHERIT || BotStore.isLocalSource(judgeProvider)) {
+                                        judgeProvider = auxDefault
+                                    }
+                                    if (summaryProvider == BotStore.SLOT_PROVIDER_INHERIT || BotStore.isLocalSource(summaryProvider)) {
+                                        summaryProvider = auxDefault
+                                    }
+                                    if (searchLlmProvider == BotStore.SLOT_PROVIDER_INHERIT || BotStore.isLocalSource(searchLlmProvider)) {
+                                        searchLlmProvider = auxDefault
+                                    }
+                                    if (auxDefault == BotStore.SLOT_PROVIDER_OFF) {
+                                        AppToast.show("本地 CLI 作主回复时，判定 / 摘要 / 搜索-LLM 需用 HTTP API 或关闭")
+                                    } else {
+                                        val auxLabel = BotStore.sourceDisplayName(auxDefault, httpApis)
+                                        AppToast.show("主回复已选「${mainSourceLabels[i]}」，判定 / 摘要 / 搜索-LLM 已默认切到「$auxLabel」，点保存才落盘")
+                                    }
+                                } else {
+                                    AppToast.show("主回复来源已选「${mainSourceLabels[i]}」，点保存才落盘")
+                                }
                             },
                         )
                     }
@@ -688,6 +729,17 @@ fun ModelConfigScreen(
                             AppToast.show("识图来源已选「${visionSlotLabels[i]}」，点保存才落盘")
                         },
                     )
+                    if (BotStore.isLocalSource(llmProvider)) {
+                        val auxDefault = defaultAuxSlotForLocalMain(enabledHttp, httpApis, httpKeyStates)
+                        PrefNote(
+                            text = if (auxDefault == BotStore.SLOT_PROVIDER_OFF) {
+                                "本地 CLI 作主回复时，判定 / 摘要 / 搜索-LLM 需用 HTTP API 或关闭"
+                            } else {
+                                "为避免频繁调度本地 CLI，主回复选本地时，判定 / 摘要 / 搜索-LLM 不复用本地 CLI，默认使用 HTTP API 或关闭。"
+                            },
+                            color = PanelColors.primary,
+                        )
+                    }
                 }
 
                 // ③′ 思考强度（全局 llm.json 的 reasoning_effort）：仅 HTTP API 生效，本地 CLI 不适用
@@ -1418,6 +1470,21 @@ private fun sanitizeSlotForEnabled(
     }
 }
 
+/** 主回复选本地 CLI 时，四个辅助槽位的默认非本地来源：优先第一个已启用且可用的 HTTP API，否则关闭。 */
+private fun defaultAuxSlotForLocalMain(
+    enabledHttp: Boolean,
+    apis: List<HttpApiConfig>,
+    keyStates: Map<String, SecureStore.PrefState>,
+): String {
+    if (!enabledHttp || apis.isEmpty()) return BotStore.SLOT_PROVIDER_OFF
+    val usable = apis.firstOrNull { item ->
+        item.api.isNotBlank() &&
+            keyStates[item.id]?.let { it.plain.isNotBlank() || it.broken } == true
+    }
+    val chosen = usable ?: apis.first()
+    return BotStore.httpSourceValue(chosen.id)
+}
+
 private fun slotProviderSummary(
     slot: String,
     main: String,
@@ -1425,8 +1492,12 @@ private fun slotProviderSummary(
     apis: List<HttpApiConfig>,
 ): String = when (slot) {
     BotStore.SLOT_PROVIDER_INHERIT -> {
-        if (!allowLocal && !BotStore.isHttpSource(main)) {
-            "跟随主来源（本地不支持识图，将视为关闭）"
+        if (BotStore.isLocalSource(main)) {
+            if (!allowLocal) {
+                "跟随主来源（本地不支持识图，将视为关闭）"
+            } else {
+                "跟随主来源（主回复为本地 CLI，运行时自动改用 HTTP API 或关闭）"
+            }
         } else {
             "跟随主来源（当前：${BotStore.sourceDisplayName(main, apis)}）"
         }

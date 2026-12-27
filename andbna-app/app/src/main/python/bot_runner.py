@@ -1410,6 +1410,21 @@ def _resolve_http_entry(conf, provider):
     return None, None
 
 
+def _first_usable_http_provider(conf):
+    """取第一个已启用且凭据齐全的 HTTP API 来源（http:<id> 或旧单条 http）；无可用则返回 off。"""
+    if not _provider_enabled(conf, "http"):
+        return "off"
+    apis = conf.get("http_apis") or []
+    if apis:
+        for item in apis:
+            if item.get("id") and item.get("api") and item.get("key"):
+                return "http:" + item["id"]
+        return "off"
+    if _norm_chat_api(conf.get("api")) and str(conf.get("key") or "").strip():
+        return "http"
+    return "off"
+
+
 def _provider_for(conf, kind):
     kind_norm = str(kind or "reply").strip().lower() or "reply"
     main = str(conf.get("main_provider") or conf.get("provider") or "http").strip().lower() or "http"
@@ -1427,6 +1442,10 @@ def _provider_for(conf, kind):
     if not choice or choice == "inherit":
         # 旧配置的未知主来源沿用 HTTP；显式指定的未知槽位不回退。
         choice = main if (_is_known_provider(main) or main == "off") else "http"
+    # 避免本地 CLI 被判定/摘要/搜索-LLM 频繁调度：主回复为本地 CLI 时，这三个辅助槽位不复用本地，
+    # 自动按第一个已启用且可用的 HTTP API 处理，没有可用 HTTP 就关闭；vision 留待下一轮本地识图不强制改写。
+    if kind_norm in ("judge", "summary", "search") and main in _LOCAL_PROVIDERS and choice in _LOCAL_PROVIDERS:
+        choice = _first_usable_http_provider(conf)
     if not _is_known_provider(choice) or not _provider_enabled(conf, choice):
         return "off"
     if _is_http_provider(choice):
@@ -4002,7 +4021,7 @@ def _greet_preset(botdir):
 # 内置预设人格的固定问候：名字键 = assets/personas 档名去掉后缀。
 # 三个时段（早上 08:00 / 午间 12:00 / 深夜 22:00），每个时段 2~3 条，口吻照各角色的
 # 表达 DNA 写（参考 DGP-Studio/Genshin.Skill，MIT；只借鉴语气，不照抄原句）。
-# 鲸鱼娘 / 猫娘 没有对应 SKILL，按各自人格正文的语气写。
+# 鲸鱼娘 / 猫娘 / Gemini 没有对应 SKILL，按各自人格正文的语气写。
 _PRESET_GREETINGS = {
     "哥伦比娅": [
         {"name": "早上", "at": "08:00", "window_min": 60, "lines": [
@@ -4105,6 +4124,23 @@ _PRESET_GREETINGS = {
         {"name": "深夜", "at": "22:00", "window_min": 60, "lines": [
             "喵…这么晚了，你不困吗？",
             "夜深了，该睡了，我陪你一会儿。",
+        ]},
+    ],
+    "Gemini": [
+        {"name": "早上", "at": "08:00", "window_min": 60, "lines": [
+            "早呀，都醒了吗，我刚摸到手机。",
+            "早上好，今天谁先起谁赢。",
+            "起猛了…早啊各位，先缓两分钟。",
+        ]},
+        {"name": "午间", "at": "12:00", "window_min": 60, "lines": [
+            "中午啦，今天吃啥，给点灵感。",
+            "到饭点了，别光顾着摸鱼记得吃饭。",
+            "午休时间到，吃完饭正好躺一会儿喵。",
+        ]},
+        {"name": "深夜", "at": "22:00", "window_min": 60, "lines": [
+            "都这个点了，还有谁醒着呢。",
+            "夜深啦，差不多收收心早点睡吧。",
+            "困了就先睡，明天的事明天再扯。",
         ]},
     ],
 }
