@@ -2262,6 +2262,7 @@ async def _should_reply(conf, text, level="", appid=""):
 # 其它人插话按 (appid, gid, sender) 独立计数，互不干扰。
 
 _TURN_SILENCE_SEC = 2.5     # 短静默窗口（秒）
+_TURN_SKIP_ON_AT = True      # 被 @ 是明确找本 bot：跳过攒批/完整度判断直接回
 _TURN_MAX_WAIT_SEC = 60.0   # 单批最长等待硬上限（秒，从首条消息起算）
 _TURN_RECENT_MAX = 8        # 交给判断模型的该发送者最近 N 条消息上限
 
@@ -16883,7 +16884,8 @@ async def _handle_group(appid, botdir, message, tag):
                         "→ 默认只回 @（%s）" % (why_at, auto_src_pre, brief))
                     return
     conf_turn = _llm_conf(_base_dir) if _base_dir else None
-    if conf_turn is not None:
+    # 被 @（平台 @ 事件 / _at_me=yes）是明确找本 bot：不再等完整度判断/攒批，直接回
+    if conf_turn is not None and not (_TURN_SKIP_ON_AT and at_state == "yes"):
         batch_item = {
             "message": message, "tag": tag, "mid": mid,
             "text": text, "body": body, "trusted_at": trusted_at,

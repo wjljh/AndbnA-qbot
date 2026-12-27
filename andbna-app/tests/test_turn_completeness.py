@@ -174,6 +174,7 @@ def reset(**llm_over):
     br._turn_clock = CLOCK.now
     br._turn_wait_fn = CLOCK.wait
     br._TURN_SILENCE_SEC = 2.5
+    br._TURN_SKIP_ON_AT = False   # 本文件测攒批；@ 直回的新行为见文件末尾 13
     br._TURN_MAX_WAIT_SEC = 60.0
     br._multi_sleep = CLOCK.multi_sleep
     br._call_llm_sync = fake_llm
@@ -395,6 +396,14 @@ def main():
           2 <= len(c12) <= 3 and c12[0] == "小伙伴你好呀"
           and all(len(x) <= 60 for x in c12) and "思考" not in c12[0],
           "sent=%s lens=%s" % (c12, [len(x) for x in c12]))
+
+    # ── 13. 被 @ 直接回：跳过攒批/完整度判断（新行为） ───────────
+    reset()
+    br._TURN_SKIP_ON_AT = True
+    asyncio.run(br._handle_group(APPID, BOT, FakeMsg("t13_1", "在吗", oid="user_Z", mentions=at_me()), "群@"))
+    check("13a 被 @ 直接回：不调完整度判断、不等静默",
+          len(API.sent) == 1 and len(JUDGE_CALLS) == 0,
+          "posts=%d judge=%d" % (len(API.sent), len(JUDGE_CALLS)))
 
     shutil.rmtree(TMP, ignore_errors=True)
     ok = sum(1 for _n, c, _d in RESULTS if c)
