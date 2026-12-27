@@ -1,5 +1,6 @@
 package com.wjljh.andbna
 
+import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import android.system.Os
@@ -18,6 +19,10 @@ import com.wjljh.andbna.ui.AndbnATheme
 import com.wjljh.andbna.ui.PanelApp
 import org.json.JSONObject
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.net.URI
+import java.security.MessageDigest
 import java.util.UUID
 
 class MainActivity : ComponentActivity() {
@@ -44,6 +49,12 @@ class MainActivity : ComponentActivity() {
         }
         // 下载完成通知点下来：带着安装包路径进 Activity（前台）→ 校验 + 安装
         handleUpdateIntent(intent)
+        // 启动时后台清理过期的自检报告文件
+        val rtDir = LocalCliRunner.runtimeDir(applicationContext)
+        Thread({ cleanupExpiredSelftestReports(rtDir) }, "selftest-sweep").apply {
+            isDaemon = true
+            start()
+        }
         handleLocalCliSelftestIntent(intent)
     }
 
@@ -55,23 +66,24 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
-     * 临时自检入口：通过 adb am start 传入 local_cli_selftest_provider 触发本地模型调用或登录自检，
-     * 将结果与诊断信息落盘到 files/model-runtime/<outName>（默认 selftest.json）。
+     * 临时自检入口：通过 adb am start 传入 local_cli_selftest_provider + local_cli_selftest_token
+     * 触发本地模型调用或登录自检，将脱敏后的结果与诊断信息落盘到 files/model-runtime/<outName>（默认 selftest.json）。
+     *
+     * 安全要求：
+     * - `files/model-runtime/selftest.enabled` 必须为本应用 UID 属主的普通文件，内容为 16~128 位随机 token；
+     * - Intent extra `local_cli_selftest_token` 必须与开关文件内 token 常量时间匹配，命中后立即原子删除开关文件；
+     * - `auth_*` 自检结果默认不落盘 `rawJson`、`url`、`userCode`、`loginId` 原文，仅记录存在性与安全状态字段；
+     * - 自检报告以 0600 落盘并按短 TTL（10 分钟）自动清理。
      *
      * 可选 extra `local_cli_selftest_action`：
      * - 缺省：走原模型补全自检
      * - auth_status / auth_start / auth_poll / auth_submit / auth_cancel / auth_logout / auth_start_cancel：
-     *   调用 LocalAuthManager 对应方法并落盘 JSON 结果
+     *   调用 LocalAuthManager 对应方法并落盘脱敏 JSON 结果
      */
     private fun handleLocalCliSelftestIntent(intent: Intent?) {
         if (intent == null || !intent.hasExtra(EXTRA_SELFTEST_PROVIDER)) return
-        // exported Activity 防外部拉起：一次性开关文件，命中即原子删除（非普通文件或删不掉则拒绝执行）
-        val switchFile = File(LocalCliRunner.runtimeDir(applicationContext), "selftest.enabled")
-        val isSwitchReg = runCatching {
-            OsConstants.S_ISREG(Os.lstat(switchFile.absolutePath).st_mode)
-        }.getOrDefault(false)
-        if (!isSwitchReg || !switchFile.delete()) return
 
+        val providedToken = intent.getStringExtra(EXTRA_SELFTEST_TOKEN).orEmpty().trim()
         val provider = intent.getStringExtra(EXTRA_SELFTEST_PROVIDER).orEmpty().trim()
         val action = intent.getStringExtra(EXTRA_SELFTEST_ACTION).orEmpty().trim().lowercase()
         val code = intent.getStringExtra(EXTRA_SELFTEST_CODE).orEmpty()
@@ -81,6 +93,8 @@ class MainActivity : ComponentActivity() {
         // 忽略外部传入的 backend（不允许通过自检入口选 su）
         val outName = sanitizeSelftestOutName(intent.getStringExtra(EXTRA_SELFTEST_OUT))
 
+        // 无论校验是否通过，均立刻移除所有自检 extra，避免 Activity 重建或被拒后残留
+        intent.removeExtra(EXTRA_SELFTEST_TOKEN)
         intent.removeExtra(EXTRA_SELFTEST_PROVIDER)
         intent.removeExtra(EXTRA_SELFTEST_ACTION)
         intent.removeExtra(EXTRA_SELFTEST_CODE)
@@ -89,11 +103,15 @@ class MainActivity : ComponentActivity() {
         intent.removeExtra(EXTRA_SELFTEST_MODEL)
         intent.removeExtra(EXTRA_SELFTEST_BACKEND)
         intent.removeExtra(EXTRA_SELFTEST_OUT)
+
         if (provider.isBlank()) return
+        // exported Activity 防外部拉起：一次性随机 token 开关文件（O_NOFOLLOW + UID 校验 + 常量时间比对 + 原子删除）
+        if (!consumeSelftestSwitchToken(applicationContext, providedToken)) return
 
         val app = applicationContext
         Thread({
             val rtDir = LocalCliRunner.runtimeDir(app).apply { mkdirs() }
+            cleanupExpiredSelftestReports(rtDir, excludeName = outName)
             val outFile = File(rtDir, outName)
             val startedAt = System.currentTimeMillis()
 
@@ -110,55 +128,50 @@ class MainActivity : ComponentActivity() {
                     when (action) {
                         "auth_status" -> {
                             val raw = LocalAuthManager.status(provider)
-                            report.put("rawJson", raw)
-                            runCatching { JSONObject(raw) }.getOrNull()?.let { report.put("result", it) }
+                            report.put("result", redactAuthResultForSelftest(raw, includeLoginFields = false))
                         }
                         "auth_start" -> {
                             val raw = LocalAuthManager.startLogin(provider)
-                            report.put("rawJson", raw)
-                            runCatching { JSONObject(raw) }.getOrNull()?.let { report.put("result", it) }
+                            report.put("result", redactAuthResultForSelftest(raw, includeLoginFields = true))
                         }
                         "auth_poll" -> {
                             val raw = LocalAuthManager.pollLogin(provider)
-                            report.put("rawJson", raw)
-                            runCatching { JSONObject(raw) }.getOrNull()?.let { report.put("result", it) }
+                            report.put("result", redactAuthResultForSelftest(raw, includeLoginFields = false))
                         }
                         "auth_submit" -> {
                             val raw = LocalAuthManager.submitCode(provider, code)
-                            report.put("rawJson", raw)
-                            runCatching { JSONObject(raw) }.getOrNull()?.let { report.put("result", it) }
+                            report.put("result", redactAuthResultForSelftest(raw, includeLoginFields = false))
                         }
                         "auth_cancel" -> {
                             val raw = LocalAuthManager.cancelLogin(provider)
-                            report.put("rawJson", raw)
-                            runCatching { JSONObject(raw) }.getOrNull()?.let { report.put("result", it) }
+                            report.put("result", redactAuthResultForSelftest(raw, includeLoginFields = false))
                         }
                         "auth_logout" -> {
                             val raw = LocalAuthManager.logout(provider)
-                            report.put("rawJson", raw)
-                            runCatching { JSONObject(raw) }.getOrNull()?.let { report.put("result", it) }
+                            report.put("result", redactAuthResultForSelftest(raw, includeLoginFields = false))
                         }
                         "auth_start_cancel" -> {
                             val startRaw = LocalAuthManager.startLogin(provider)
                             val pollPendingRaw = LocalAuthManager.pollLogin(provider)
                             val cancelRaw = LocalAuthManager.cancelLogin(provider)
                             val pollAfterRaw = LocalAuthManager.pollLogin(provider)
-                            report.put("startLogin", runCatching { JSONObject(startRaw) }.getOrDefault(startRaw))
-                            report.put("pollPending", runCatching { JSONObject(pollPendingRaw) }.getOrDefault(pollPendingRaw))
-                            report.put("cancelLogin", runCatching { JSONObject(cancelRaw) }.getOrDefault(cancelRaw))
-                            report.put("pollAfterCancel", runCatching { JSONObject(pollAfterRaw) }.getOrDefault(pollAfterRaw))
+                            report.put("startLogin", redactAuthResultForSelftest(startRaw, includeLoginFields = true))
+                            report.put("pollPending", redactAuthResultForSelftest(pollPendingRaw, includeLoginFields = false))
+                            report.put("cancelLogin", redactAuthResultForSelftest(cancelRaw, includeLoginFields = false))
+                            report.put("pollAfterCancel", redactAuthResultForSelftest(pollAfterRaw, includeLoginFields = false))
                         }
                         else -> {
-                            report.put("ok", false).put("error", "unknown action: $action")
+                            report.put("ok", false).put("error", "unknown action")
                         }
                     }
                 } catch (t: Throwable) {
-                    report.put("ok", false).put("error", t.toString())
+                    report.put("ok", false).put("error", t.javaClass.simpleName)
                 }
 
                 report.put("elapsedMs", System.currentTimeMillis() - startedAt)
-                runCatching { outFile.writeText(report.toString(2), Charsets.UTF_8) }
-                android.util.Log.i("LocalCliSelftest", "auth action=$action provider=$provider -> ${outFile.absolutePath}")
+                writePrivateReport0600(outFile, report.toString(2))
+                scheduleShortTermReportCleanup(outFile)
+                android.util.Log.i("LocalCliSelftest", "auth action=$action provider=$provider -> ${outFile.name}")
                 return@Thread
             }
 
@@ -198,12 +211,152 @@ class MainActivity : ComponentActivity() {
             } catch (t: Throwable) {
                 report.put("ok", false)
                     .put("code", "EXCEPTION")
-                    .put("message", t.toString())
+                    .put("message", t.javaClass.simpleName)
             }
 
-            runCatching { outFile.writeText(report.toString(2), Charsets.UTF_8) }
-            android.util.Log.i("LocalCliSelftest", "done -> ${outFile.absolutePath}: ok=${report.optBoolean("ok")}")
+            writePrivateReport0600(outFile, report.toString(2))
+            scheduleShortTermReportCleanup(outFile)
+            android.util.Log.i("LocalCliSelftest", "done -> ${outFile.name}: ok=${report.optBoolean("ok")}")
         }, "local-cli-selftest").start()
+    }
+
+    private fun consumeSelftestSwitchToken(ctx: Context, providedToken: String): Boolean {
+        if (!SAFE_SELFTEST_TOKEN_REGEX.matches(providedToken)) return false
+        val switchFile = File(LocalCliRunner.runtimeDir(ctx), "selftest.enabled")
+        synchronized(selftestSwitchLock) {
+            val fd = try {
+                Os.open(switchFile.absolutePath, OsConstants.O_RDONLY or OsConstants.O_NOFOLLOW, 0)
+            } catch (_: Throwable) {
+                return false
+            }
+            var closeManually = true
+            try {
+                val st = Os.fstat(fd)
+                if (!OsConstants.S_ISREG(st.st_mode)) return false
+                if (st.st_uid != android.os.Process.myUid()) return false
+                val ageMs = System.currentTimeMillis() - st.st_mtime * 1000L
+                if (ageMs > SELFTEST_SWITCH_TTL_MS) {
+                    runCatching { switchFile.delete() }
+                    return false
+                }
+                if (st.st_size < 16L || st.st_size > 256L) return false
+                closeManually = false
+                val rawBytes = FileInputStream(fd).use { fis ->
+                    val buf = ByteArray(257)
+                    val n = fis.read(buf)
+                    if (n <= 0 || n > 256) return false
+                    buf.copyOf(n)
+                }
+                val expectedToken = String(rawBytes, Charsets.UTF_8).trim()
+                if (!SAFE_SELFTEST_TOKEN_REGEX.matches(expectedToken)) return false
+                val matched = MessageDigest.isEqual(
+                    expectedToken.toByteArray(Charsets.UTF_8),
+                    providedToken.toByteArray(Charsets.UTF_8),
+                )
+                if (!matched) return false
+                return switchFile.delete()
+            } catch (_: Throwable) {
+                return false
+            } finally {
+                if (closeManually) {
+                    runCatching { Os.close(fd) }
+                }
+            }
+        }
+    }
+
+    private fun redactAuthResultForSelftest(rawJson: String, includeLoginFields: Boolean): JSONObject {
+        val parsed = runCatching { JSONObject(rawJson) }.getOrNull()
+            ?: return JSONObject().put("parseOk", false)
+        val out = JSONObject()
+        val safeKeys = listOf("ok", "code", "message", "installed", "loggedIn", "authState", "state", "detail", "cancelled")
+        for (k in safeKeys) {
+            if (parsed.has(k) && !parsed.isNull(k)) {
+                out.put(k, parsed.opt(k))
+            }
+        }
+        val hasAnyLoginField = includeLoginFields ||
+            parsed.has("url") ||
+            parsed.has("userCode") ||
+            parsed.has("loginId")
+        if (hasAnyLoginField) {
+            val url = parsed.optString("url", "").trim()
+            val userCode = parsed.optString("userCode", "").trim()
+            val loginId = parsed.optString("loginId", "").trim()
+            out.put("hasUrl", url.isNotEmpty())
+            out.put("hasUserCode", userCode.isNotEmpty())
+            out.put("hasLoginId", loginId.isNotEmpty())
+            if (url.isNotEmpty()) {
+                val safeHost = runCatching { URI(url).host.orEmpty() }.getOrDefault("")
+                if (safeHost.isNotEmpty()) {
+                    out.put("urlHost", safeHost)
+                }
+            }
+        }
+        return out
+    }
+
+    private fun writePrivateReport0600(file: File, content: String) {
+        runCatching {
+            // 若已有符号链接或旧文件，先 unlink 再以 O_NOFOLLOW | 0600 写入
+            val existing = runCatching { Os.lstat(file.absolutePath) }.getOrNull()
+            if (existing != null && !OsConstants.S_ISREG(existing.st_mode)) {
+                Os.remove(file.absolutePath)
+            }
+            val fd = Os.open(
+                file.absolutePath,
+                OsConstants.O_WRONLY or OsConstants.O_CREAT or OsConstants.O_TRUNC or OsConstants.O_NOFOLLOW,
+                0b110_000_000,
+            )
+            var closeManually = true
+            try {
+                val st = Os.fstat(fd)
+                if (!OsConstants.S_ISREG(st.st_mode)) return
+                closeManually = false
+                FileOutputStream(fd).use { fos ->
+                    fos.write(content.toByteArray(Charsets.UTF_8))
+                    fos.flush()
+                }
+                runCatching { Os.chmod(file.absolutePath, 0b110_000_000) }
+            } finally {
+                if (closeManually) {
+                    runCatching { Os.close(fd) }
+                }
+            }
+        }
+    }
+
+    private fun cleanupExpiredSelftestReports(rtDir: File, excludeName: String? = null) {
+        val now = System.currentTimeMillis()
+        val files = runCatching { rtDir.listFiles() }.getOrNull() ?: return
+        for (f in files) {
+            val name = f.name
+            if (name == excludeName || name == "selftest.enabled" || !name.endsWith(".json")) continue
+            val st = runCatching { Os.lstat(f.absolutePath) }.getOrNull() ?: continue
+            if (!OsConstants.S_ISREG(st.st_mode)) continue
+            if (now - st.st_mtime * 1000L >= SELFTEST_REPORT_TTL_MS) {
+                runCatching { f.delete() }
+            }
+        }
+    }
+
+    private fun scheduleShortTermReportCleanup(outFile: File) {
+        val writtenMtime = runCatching { outFile.lastModified() }.getOrDefault(0L)
+        Thread({
+            runCatching { Thread.sleep(SELFTEST_REPORT_TTL_MS) }
+            runCatching {
+                val st = Os.lstat(outFile.absolutePath)
+                if (OsConstants.S_ISREG(st.st_mode)) {
+                    val curMtime = outFile.lastModified()
+                    if (writtenMtime == 0L || curMtime == writtenMtime) {
+                        outFile.delete()
+                    }
+                }
+            }
+        }, "selftest-expire").apply {
+            isDaemon = true
+            start()
+        }
     }
 
     private fun sanitizeSelftestOutName(raw: String?): String {
@@ -213,6 +366,7 @@ class MainActivity : ComponentActivity() {
             trimmed == "." ||
             trimmed == ".." ||
             trimmed == "selftest.enabled" ||
+            !trimmed.endsWith(".json") ||
             !SAFE_SELFTEST_OUT_REGEX.matches(trimmed)
         ) {
             return "selftest.json"
@@ -221,7 +375,12 @@ class MainActivity : ComponentActivity() {
     }
 
     companion object {
+        private val selftestSwitchLock = Any()
+        private const val SELFTEST_SWITCH_TTL_MS = 10L * 60L * 1000L
+        private const val SELFTEST_REPORT_TTL_MS = 10L * 60L * 1000L
         private val SAFE_SELFTEST_OUT_REGEX = Regex("^[A-Za-z0-9._-]+$")
+        private val SAFE_SELFTEST_TOKEN_REGEX = Regex("^[A-Za-z0-9._-]{16,128}$")
+        private const val EXTRA_SELFTEST_TOKEN = "local_cli_selftest_token"
         private const val EXTRA_SELFTEST_PROVIDER = "local_cli_selftest_provider"
         private const val EXTRA_SELFTEST_ACTION = "local_cli_selftest_action"
         private const val EXTRA_SELFTEST_CODE = "local_cli_selftest_code"

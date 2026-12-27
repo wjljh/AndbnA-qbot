@@ -373,6 +373,57 @@ object LocalCliRunner {
         )
     }
 
+    internal fun hasProotBinaries(ctx: Context): Boolean {
+        val nativeLibDir = File(ctx.applicationInfo.nativeLibraryDir)
+        return File(nativeLibDir, "libproot.so").isFile &&
+            File(nativeLibDir, "libproot-loader.so").isFile
+    }
+
+    internal fun createProotProcessBuilder(ctx: Context, guestArgs: List<String>): ProcessBuilder? {
+        val rtDir = runtimeDir(ctx)
+        val rootfs = File(rtDir, ROOTFS_DIR_NAME)
+        val prootTmp = File(rtDir, PROOT_TMP_DIR_NAME)
+        val prootL2s = File(rtDir, PROOT_L2S_DIR_NAME)
+        val nativeLibDir = File(ctx.applicationInfo.nativeLibraryDir)
+        val prootBin = File(nativeLibDir, "libproot.so")
+        val loaderBin = File(nativeLibDir, "libproot-loader.so")
+        if (!prootBin.isFile || !loaderBin.isFile) {
+            return null
+        }
+        ensureRuntimeDirs(rootfs, prootTmp, prootL2s)
+        val useSetsid = File(SETSID_BIN).canExecute()
+        // 注意：proot 不认 "--" 分隔符，客体命令直接接在绑定挂载之后
+        val cmd = ArrayList<String>(20 + guestArgs.size).apply {
+            if (useSetsid) {
+                add(SETSID_BIN)
+                add("-w")
+            }
+            add(prootBin.absolutePath)
+            add("--kill-on-exit")
+            add("--link2symlink")
+            add("--sysvipc")
+            add("-L")
+            add("-0")
+            add("--rootfs=${rootfs.absolutePath}")
+            add("--cwd=/root")
+            add("-b"); add("/dev")
+            add("-b"); add("/proc")
+            add("-b"); add("/system")
+            add("-b"); add("/apex")
+            addAll(guestArgs)
+        }
+        return ProcessBuilder(cmd).apply {
+            val env = environment()
+            env["HOME"] = "/root"
+            env["PROOT_LOADER"] = loaderBin.absolutePath
+            env["LD_LIBRARY_PATH"] = nativeLibDir.absolutePath
+            env["PROOT_TMP_DIR"] = prootTmp.absolutePath
+            env["PROOT_L2S_DIR"] = prootL2s.absolutePath
+            env["SSL_CERT_FILE"] = "/etc/ssl/certs/ca-certificates.crt"
+            env["TMPDIR"] = "/tmp"
+        }
+    }
+
     private fun ensureRuntimeDirs(rootfs: File, prootTmp: File, prootL2s: File) {
         prootTmp.mkdirs()
         prootL2s.mkdirs()
@@ -484,38 +535,19 @@ object LocalCliRunner {
             val outHostFile = File(reqDir, outFileName)
 
             val guestArgs = buildGuestArgs(provider, prompt, model, outGuestPath)
-            val useSetsid = File(SETSID_BIN).canExecute()
-
-            // 注意：proot 不认 "--" 分隔符，客体命令直接接在绑定挂载之后
-            val cmd = ArrayList<String>(20 + guestArgs.size).apply {
-                if (useSetsid) {
-                    add(SETSID_BIN)
-                    add("-w")
-                }
-                add(prootBin.absolutePath)
-                add("--kill-on-exit")
-                add("--link2symlink")
-                add("--sysvipc")
-                add("-L")
-                add("-0")
-                add("--rootfs=${rootfs.absolutePath}")
-                add("--cwd=/root")
-                add("-b"); add("/dev")
-                add("-b"); add("/proc")
-                add("-b"); add("/system")
-                add("-b"); add("/apex")
-                addAll(guestArgs)
-            }
-
-            val pb = ProcessBuilder(cmd)
-            val env = pb.environment()
-            env["HOME"] = "/root"
-            env["PROOT_LOADER"] = loaderBin.absolutePath
-            env["LD_LIBRARY_PATH"] = nativeLibDir.absolutePath
-            env["PROOT_TMP_DIR"] = prootTmp.absolutePath
-            env["PROOT_L2S_DIR"] = prootL2s.absolutePath
-            env["SSL_CERT_FILE"] = "/etc/ssl/certs/ca-certificates.crt"
-            env["TMPDIR"] = "/tmp"
+            val pb = createProotProcessBuilder(ctx, guestArgs)
+                ?: return ProotAttempt(
+                    result = Result(
+                        ok = false,
+                        code = CODE_NOT_INSTALLED,
+                        message = "缺少 proot 原生库（${nativeLibDir.absolutePath}）",
+                        diag = Diagnostic(
+                            backendUsed = "proot",
+                            elapsedMs = System.currentTimeMillis() - startedAt,
+                        ),
+                    ),
+                    preLaunchFailure = true,
+                )
 
             val p = try {
                 pb.start()
@@ -1492,27 +1524,51 @@ object LocalCliRunner {
         }.getOrDefault(emptyList())
     }
 
-    private fun probeIsolatedPgrp(p: Process): Int {
+    private fun collectDescendants(rootPid: Int, maxDepth: Int = 4, maxNodes: Int = 128): List<Int> {
+        if (rootPid <= 1) return emptyList()
+        val visited = LinkedHashSet<Int>()
+        val queue = ArrayDeque<Pair<Int, Int>>()
+        queue.add(rootPid to 0)
+        while (queue.isNotEmpty() && visited.size < maxNodes) {
+            val (cur, depth) = queue.removeFirst()
+            if (depth >= maxDepth) continue
+            for (c in readDirectChildren(cur)) {
+                if (c > 1 && c != rootPid && visited.add(c)) {
+                    queue.add(c to (depth + 1))
+                    if (visited.size >= maxNodes) break
+                }
+            }
+        }
+        return visited.toList()
+    }
+
+    internal fun probeIsolatedPgrp(p: Process): Int {
         val pid = extractPid(p)
         if (pid <= 1) return -1
         val ownPgrp = readPgrp(0)
         val myPid = android.os.Process.myPid()
         val pg = readPgrp(pid)
-        return if (pg > 1 && pg != ownPgrp && pg != myPid) pg else -1
+        if (pg > 1 && pg != ownPgrp && pg != myPid) return pg
+        // setsid -w 本身可能仍留在父进程组，其子进程才是新会话/新进程组首领
+        for (c in readDirectChildren(pid)) {
+            val cpg = readPgrp(c)
+            if (cpg > 1 && cpg != ownPgrp && cpg != myPid) return cpg
+        }
+        return -1
     }
 
-    private fun killProcessAndGroup(p: Process, verifiedPgrp: Int) {
+    internal fun killProcessAndGroup(p: Process, verifiedPgrp: Int) {
         val pid = extractPid(p)
         val ownPgrp = readPgrp(0)
         val myPid = android.os.Process.myPid()
 
         val pgrps = LinkedHashSet<Int>()
-        val childPids = LinkedHashSet<Int>()
+        val descendantPids = LinkedHashSet<Int>()
 
         if (pid > 1) {
-            // 先查子进程与 PGID，再发信号，避免先杀父进程导致子进程过继到 PID 1
-            for (c in readDirectChildren(pid)) {
-                childPids.add(c)
+            // 先查子进程树与各自 PGID，再发信号，避免先杀父进程导致子进程过继到 PID 1
+            for (c in collectDescendants(pid)) {
+                descendantPids.add(c)
                 val cpg = readPgrp(c)
                 if (cpg > 1 && cpg != ownPgrp && cpg != myPid) {
                     pgrps.add(cpg)
@@ -1530,7 +1586,7 @@ object LocalCliRunner {
         for (pg in pgrps) {
             runCatching { Os.kill(-pg, OsConstants.SIGKILL) }
         }
-        for (c in childPids) {
+        for (c in descendantPids) {
             if (c != myPid) {
                 runCatching { Os.kill(c, OsConstants.SIGKILL) }
             }
@@ -1581,22 +1637,22 @@ object LocalCliRunner {
         }
     }
 
-    private fun closeProcessPipes(p: Process) {
+    internal fun closeProcessPipes(p: Process) {
         runCatching { p.outputStream.close() }
         runCatching { p.inputStream.close() }
         runCatching { p.errorStream.close() }
     }
 
-    private fun waitProcessQuietly(p: Process, timeoutMs: Long) {
+    internal fun waitProcessQuietly(p: Process, timeoutMs: Long) {
         runCatching { p.waitFor(timeoutMs, TimeUnit.MILLISECONDS) }
     }
 
-    private fun joinThreadQuietly(t: Thread?, timeoutMs: Long) {
+    internal fun joinThreadQuietly(t: Thread?, timeoutMs: Long) {
         if (t == null) return
         runCatching { t.join(timeoutMs) }
     }
 
-    private fun runUninterruptibly(block: () -> Unit) {
+    internal fun runUninterruptibly(block: () -> Unit) {
         val wasInterrupted = Thread.interrupted()
         try {
             block()

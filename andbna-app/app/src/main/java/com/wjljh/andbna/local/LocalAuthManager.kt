@@ -2,12 +2,10 @@ package com.wjljh.andbna.local
 
 import android.content.Context
 import android.system.Os
-import android.system.OsConstants
 import android.util.Log
 import androidx.annotation.Keep
 import com.wjljh.andbna.data.appContext
 import org.json.JSONObject
-import java.io.BufferedReader
 import java.io.BufferedWriter
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -15,39 +13,61 @@ import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.OutputStream
 import java.io.OutputStreamWriter
+import java.net.URI
+import java.util.Locale
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * 本地模型 CLI 登录状态与交互式登录管理器（codex-local / agy-local）。
  *
- * 所有子进程均通过 nativeLibraryDir 里的 proot 在 files/model-runtime/rootfs 中运行：
+ * 所有子进程均复用 [LocalCliRunner] 的 proot + setsid 隔离进程组运行在
+ * `files/model-runtime/rootfs` 中（永不调用 su）：
  * - codex-local: `codex app-server --stdio` JSON-RPC 2.0（chatgptDeviceCode / account/read / account/logout）
  * - agy-local: `agy login --status` / `agy login --no-browser`（stdin 接收授权码）/ `agy logout`
  *
- * 进程与会话状态保存在本单例（App 进程内），登录会话最长存活 10 分钟，超时自动终止子进程。
- * 注意：日志与返回明细中不记录任何 token、授权码或 auth.json 原始内容。
+ * 凭据目录属主说明：
+ * - 若此前曾开启 `allowSu=true` 通过 `su + chroot` 运行过 CLI，`rootfs/root/.codex` 或
+ *   `rootfs/root/.gemini` 等凭据目录/文件可能变成 `uid=0 (root)` 属主并带 `0600/0700` 权限，
+ *   导致后续免 root 的 proot 进程访问凭据失败（EACCES）。
+ * - 本管理器不会自动提权修改属主；检测到属主与当前应用 UID 不一致时会返回明确诊断，
+ *   运维侧需在部署/恢复时统一 `chown -R <appUid>:<appUid>` + `restorecon` 修复凭据目录属主。
+ *
+ * 安全约束：
+ * - 日志与错误返回值统一白名单化，不透传 CLI 原始错误文本或异常 message，不记录 token、授权 URL 或设备码。
+ * - 登录会话最长存活 10 分钟，按 provider 原子登记代际（generation），支持启动期取消与隔离进程组回收。
  */
 @Keep
 object LocalAuthManager {
 
     private const val TAG = "LocalAuthManager"
 
-    private const val PROOT_TMP_DIR_NAME = "proot-tmp"
-    private const val PROOT_L2S_DIR_NAME = "proot-l2s"
-
     private const val LOGIN_TIMEOUT_MS = 10L * 60L * 1000L
     private const val STARTUP_TIMEOUT_MS = 30L * 1000L
     private const val STATUS_TIMEOUT_SEC = 15L
     private const val LOGOUT_TIMEOUT_SEC = 20L
+    private const val SUBMIT_WRITE_TIMEOUT_MS = 5L * 1000L
     private const val SUBMIT_EXIT_TIMEOUT_SEC = 30L
     private const val ACCOUNT_READ_TIMEOUT_MS = 15L * 1000L
+    private const val CANCEL_RPC_GRACE_MS = 200L
+    private const val AGY_URL_SETTLE_MS = 250L
 
     private const val MAX_STDOUT_BYTES = 256 * 1024
     private const val MAX_STDERR_BYTES = 128 * 1024
+    private const val MAX_JSONL_FRAME_BYTES = 4 * 1024 * 1024
+    private const val MAX_SUBMIT_CODE_BYTES = 8192
+    private const val MAX_AGY_SCAN_BUFFER_CHARS = 16 * 1024
+    private const val MAX_PENDING_NOTIFICATIONS = 16
+    private const val MAX_URL_LENGTH = 4096
+
+    const val AUTH_STATE_LOGGED_IN = "loggedIn"
+    const val AUTH_STATE_NOT_LOGGED_IN = "notLoggedIn"
+    const val AUTH_STATE_UNKNOWN = "unknown"
 
     private const val STATE_PENDING = "pending"
     private const val STATE_LOGGED_IN = "loggedIn"
@@ -65,52 +85,168 @@ object LocalAuthManager {
     private const val CODE_ALREADY_SUBMITTED = "ALREADY_SUBMITTED"
     private const val CODE_UNSUPPORTED = "UNSUPPORTED"
 
-    private val URL_REGEX = Regex("""https://[^\s"'<>]+""")
+    private val ANSI_ESCAPE_REGEX =
+        Regex("""\u001B(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001B]*(?:\u0007|\u001B\\)|[@-Z\\-_])""")
+    private val URL_CANDIDATE_REGEX = Regex("""https://[^\s"'<>)\]}]+""")
+    private val SAFE_ACCOUNT_TOKEN_REGEX = Regex("""^[A-Za-z0-9._-]{1,32}$""")
+    private val SIMPLE_EMAIL_REGEX = Regex("""^[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,128}$""")
 
+    // 锁顺序约定：始终先获取 stateLock，再获取 session.lock（绝不反向嵌套，且不在锁内执行阻塞 I/O 或 kill）
     private val stateLock = Any()
+    private val generationSeq = AtomicLong(0L)
     private val sessions = mutableMapOf<String, LoginSession>()
+
+    private enum class Phase {
+        STARTING,
+        ACTIVE,
+        TERMINAL,
+    }
+
+    private data class SessionSnapshot(
+        val phase: Phase,
+        val state: String,
+        val detail: String,
+        val cancelled: Boolean,
+        val codeSubmitted: Boolean,
+        val awaitingVerify: Boolean,
+    )
+
+    private sealed class RpcReadEvent {
+        data class Response(val payload: JSONObject) : RpcReadEvent()
+        object FrameTooLarge : RpcReadEvent()
+        object Eof : RpcReadEvent()
+        object Cancelled : RpcReadEvent()
+        object IoFailed : RpcReadEvent()
+    }
+
+    private sealed class UrlWaitEvent {
+        data class Found(val url: String) : UrlWaitEvent()
+        object Eof : UrlWaitEvent()
+        object Cancelled : UrlWaitEvent()
+    }
+
+    private sealed class BoundedLineResult {
+        data class Line(val text: String) : BoundedLineResult()
+        object Eof : BoundedLineResult()
+        object FrameTooLarge : BoundedLineResult()
+        data class IoError(val cause: Throwable) : BoundedLineResult()
+    }
 
     private class LoginSession(
         val provider: String,
-        val process: Process,
+        val generation: Long,
         val startedAtMs: Long,
         val deadlineMs: Long,
-        val loginId: String = "",
-        val url: String = "",
-        val userCode: String = "",
-        val stdinWriter: BufferedWriter? = null,
-        val stdinStream: OutputStream? = null,
     ) {
+        val lock = Any()
         val writeLock = Any()
+        val cleanupLock = Any()
         val doneLatch = CountDownLatch(1)
+        val bindingLatch = CountDownLatch(1)
         val cleanedUp = AtomicBoolean(false)
-        val cancelled = AtomicBoolean(false)
-        val codeSubmitted = AtomicBoolean(false)
 
-        @Volatile
-        var submittedFinished: Boolean = false
-
-        @Volatile
+        // 以下字段均由 lock 保护
+        var phase: Phase = Phase.STARTING
         var state: String = STATE_PENDING
+        var detail: String = "正在启动登录会话"
+        var cancelled: Boolean = false
+        var codeSubmitted: Boolean = false
+        var awaitingVerify: Boolean = false
+        var eofSeen: Boolean = false
 
-        @Volatile
-        var detail: String = "等待完成授权"
+        var process: Process? = null
+        var verifiedPgrp: Int = -1
+        var loginId: String = ""
+        var url: String = ""
+        var userCode: String = ""
+        var stdinWriter: BufferedWriter? = null
+        var stdinStream: OutputStream? = null
 
-        val stderrTail = StringBuilder()
+        val pendingNotifications = ArrayDeque<JSONObject>()
+        private val startupCancelHooks = mutableListOf<() -> Unit>()
 
-        fun appendStderr(line: String) {
-            synchronized(stderrTail) {
-                if (stderrTail.length < 4096) {
-                    if (stderrTail.isNotEmpty()) stderrTail.append('\n')
-                    stderrTail.append(line.take(512))
+        // 仅用于内部分类，绝不透传原始文本给外部调用方
+        private val stderrInternal = StringBuilder()
+
+        fun registerStartupCancelHook(hook: () -> Unit) {
+            val fireImmediately = synchronized(lock) {
+                if (cancelled || phase == Phase.TERMINAL) {
+                    true
+                } else {
+                    startupCancelHooks.add(hook)
+                    false
+                }
+            }
+            if (fireImmediately) {
+                runCatching { hook() }
+            }
+        }
+
+        fun fireStartupCancelHooks() {
+            val hooks = synchronized(lock) {
+                val copy = startupCancelHooks.toList()
+                startupCancelHooks.clear()
+                copy
+            }
+            for (h in hooks) {
+                runCatching { h() }
+            }
+            bindingLatch.countDown()
+        }
+
+        fun clearStartupCancelHooks() {
+            synchronized(lock) {
+                startupCancelHooks.clear()
+            }
+        }
+
+        fun attachProcess(
+            proc: Process,
+            pgrp: Int,
+            writer: BufferedWriter? = null,
+            stream: OutputStream? = null,
+        ): Boolean = synchronized(lock) {
+            if (cancelled || phase == Phase.TERMINAL) {
+                false
+            } else {
+                process = proc
+                verifiedPgrp = pgrp
+                stdinWriter = writer
+                stdinStream = stream
+                true
+            }
+        }
+
+        fun snapshot(): SessionSnapshot = synchronized(lock) {
+            SessionSnapshot(
+                phase = phase,
+                state = state,
+                detail = detail,
+                cancelled = cancelled,
+                codeSubmitted = codeSubmitted,
+                awaitingVerify = awaitingVerify,
+            )
+        }
+
+        fun processSnapshot(): Pair<Process?, Int> = synchronized(lock) {
+            process to verifiedPgrp
+        }
+
+        fun appendStderrInternal(chunk: String) {
+            if (chunk.isEmpty()) return
+            synchronized(stderrInternal) {
+                if (stderrInternal.length < 4096) {
+                    val remaining = 4096 - stderrInternal.length
+                    if (stderrInternal.isNotEmpty() && remaining > 1) {
+                        stderrInternal.append('\n')
+                    }
+                    stderrInternal.append(chunk.take((4096 - stderrInternal.length).coerceAtLeast(0)))
                 }
             }
         }
 
-        fun stderrSummary(): String {
-            synchronized(stderrTail) {
-                return sanitizeErrorSnippet(stderrTail.toString())
-            }
+        fun rawStderrInternal(): String = synchronized(stderrInternal) {
+            stderrInternal.toString()
         }
     }
 
@@ -120,7 +256,7 @@ object LocalAuthManager {
         val stdout: String,
         val stderr: String,
         val timedOut: Boolean = false,
-        val launchError: String = "",
+        val launchFailed: Boolean = false,
     )
 
     private data class AccountReadResult(
@@ -136,25 +272,24 @@ object LocalAuthManager {
     fun status(provider: String): String {
         val p = provider.trim()
         if (!isSupportedProvider(p)) {
-            return statusJson(installed = false, loggedIn = false, detail = "不支持的 provider: $p")
+            return statusJson(installed = false, authState = AUTH_STATE_UNKNOWN, detail = "不支持的 provider")
         }
         val ctx = getAppContextOrNull()
-            ?: return statusJson(installed = false, loggedIn = false, detail = "appContext 未初始化")
+            ?: return statusJson(installed = false, authState = AUTH_STATE_UNKNOWN, detail = "应用上下文未初始化")
 
         if (!isProviderInstalled(ctx, p)) {
-            val bin = providerBinaryRelPath(p)
-            return statusJson(installed = false, loggedIn = false, detail = "未安装 /$bin")
+            return statusJson(installed = false, authState = AUTH_STATE_NOT_LOGGED_IN, detail = "本地 CLI 未安装")
         }
 
         return try {
             when (p) {
                 LocalCliRunner.PROVIDER_CODEX -> checkCodexStatus(ctx)
                 LocalCliRunner.PROVIDER_AGY -> checkAgyStatus(ctx)
-                else -> statusJson(installed = false, loggedIn = false, detail = "不支持的 provider: $p")
+                else -> statusJson(installed = false, authState = AUTH_STATE_UNKNOWN, detail = "不支持的 provider")
             }
         } catch (t: Throwable) {
             Log.e(TAG, "status($p) 异常: ${t.javaClass.simpleName}")
-            statusJson(installed = true, loggedIn = false, detail = "状态检查异常: ${t.message ?: t.javaClass.simpleName}")
+            statusJson(installed = true, authState = AUTH_STATE_UNKNOWN, detail = "状态检查发生内部异常")
         }
     }
 
@@ -163,30 +298,50 @@ object LocalAuthManager {
     fun startLogin(provider: String): String {
         val p = provider.trim()
         if (!isSupportedProvider(p)) {
-            return errorJson(CODE_UNSUPPORTED_PROVIDER, "不支持的 provider: $p")
+            return errorJson(CODE_UNSUPPORTED_PROVIDER, "不支持的 provider")
         }
         val ctx = getAppContextOrNull()
-            ?: return errorJson(CODE_UNKNOWN, "appContext 未初始化")
+            ?: return errorJson(CODE_UNKNOWN, "应用上下文未初始化")
 
         if (!isProviderInstalled(ctx, p)) {
-            return errorJson(CODE_NOT_INSTALLED, "未安装 /${providerBinaryRelPath(p)}")
+            return errorJson(CODE_NOT_INSTALLED, "本地 CLI 未安装")
         }
-        if (!hasProotBinaries(ctx)) {
-            return errorJson(CODE_NOT_INSTALLED, "缺少 proot 原生库（libproot.so / libproot-loader.so）")
+        if (!LocalCliRunner.hasProotBinaries(ctx)) {
+            return errorJson(CODE_NOT_INSTALLED, "缺少 proot 原生库")
         }
 
-        // 先终止同 provider 的旧会话，避免残留进程
-        cleanupExistingSession(p, markCancelled = true, reason = "已启动新的登录会话")
+        val startedAt = System.currentTimeMillis()
+        val deadline = startedAt + LOGIN_TIMEOUT_MS
+        val session = LoginSession(
+            provider = p,
+            generation = generationSeq.incrementAndGet(),
+            startedAtMs = startedAt,
+            deadlineMs = deadline,
+        )
+
+        // 原子登记 STARTING 会话，同时取出并作废同 provider 的旧代会话
+        val previous = synchronized(stateLock) {
+            val old = sessions[p]
+            sessions[p] = session
+            old
+        }
+        if (previous != null) {
+            cancelSession(previous, reason = "已启动新的登录会话")
+        }
 
         return try {
             when (p) {
-                LocalCliRunner.PROVIDER_CODEX -> startCodexLogin(ctx)
-                LocalCliRunner.PROVIDER_AGY -> startAgyLogin(ctx)
-                else -> errorJson(CODE_UNSUPPORTED_PROVIDER, "不支持的 provider: $p")
+                LocalCliRunner.PROVIDER_CODEX -> startCodexLogin(ctx, session)
+                LocalCliRunner.PROVIDER_AGY -> startAgyLogin(ctx, session)
+                else -> {
+                    failStartupSession(session, "不支持的 provider")
+                    errorJson(CODE_UNSUPPORTED_PROVIDER, "不支持的 provider")
+                }
             }
         } catch (t: Throwable) {
             Log.e(TAG, "startLogin($p) 异常: ${t.javaClass.simpleName}")
-            errorJson(CODE_UNKNOWN, "启动登录失败: ${t.message ?: t.javaClass.simpleName}")
+            failStartupSession(session, "启动登录发生内部异常")
+            errorJson(CODE_UNKNOWN, "启动登录发生内部异常")
         }
     }
 
@@ -195,46 +350,88 @@ object LocalAuthManager {
     fun pollLogin(provider: String): String {
         val p = provider.trim()
         if (!isSupportedProvider(p)) {
-            return pollJson(STATE_FAILED, "不支持的 provider: $p")
+            return pollJson(STATE_FAILED, "不支持的 provider")
         }
 
         val session = synchronized(stateLock) { sessions[p] }
             ?: return pollJson(STATE_FAILED, "当前无进行中的登录会话")
 
-        if (session.state == STATE_PENDING && System.currentTimeMillis() > session.deadlineMs) {
-            finishSession(session, STATE_FAILED, "登录超时（超过 10 分钟）")
-            return pollJson(STATE_FAILED, session.detail)
+        val snap = session.snapshot()
+        if (snap.phase == Phase.TERMINAL) {
+            return pollJson(snap.state, snap.detail)
         }
 
-        if (p == LocalCliRunner.PROVIDER_AGY && session.state == STATE_PENDING) {
-            if (session.submittedFinished) {
+        if (System.currentTimeMillis() > session.deadlineMs) {
+            val finalSnap = finishSession(session, STATE_FAILED, "登录超时（超过 10 分钟）")
+            return pollJson(finalSnap.state, finalSnap.detail)
+        }
+
+        if (p == LocalCliRunner.PROVIDER_AGY && snap.phase == Phase.ACTIVE) {
+            if (snap.awaitingVerify) {
                 val ctx = getAppContextOrNull()
-                    ?: return pollJson(STATE_FAILED, "appContext 未初始化")
+                    ?: return pollJson(STATE_FAILED, "应用上下文未初始化")
                 val statusRes = runProotCommand(
                     ctx = ctx,
                     guestArgs = listOf("/usr/local/bin/agy", "login", "--status"),
                     timeoutSec = STATUS_TIMEOUT_SEC,
                 )
-                return if (statusRes.ok && statusRes.exitCode == 0) {
-                    val info = sanitizeStatusLine(statusRes.stdout).ifBlank { "agy 登录成功" }
-                    finishSession(session, STATE_LOGGED_IN, info)
-                    pollJson(STATE_LOGGED_IN, info)
-                } else {
-                    val err = sanitizeErrorSnippet(
-                        statusRes.stderr.ifBlank { statusRes.stdout }.ifBlank { session.stderrSummary() }
-                    ).ifBlank { "agy 登录未完成" }
-                    finishSession(session, STATE_FAILED, err)
-                    pollJson(STATE_FAILED, err)
+
+                // 执行 --status 之后重新核对会话身份、取消与终态，并提交唯一终态快照
+                val isCurrent = synchronized(stateLock) { sessions[p] === session }
+                val postSnap = session.snapshot()
+                if (!isCurrent || postSnap.phase == Phase.TERMINAL || postSnap.cancelled) {
+                    return pollJson(postSnap.state, postSnap.detail)
                 }
-            } else if (!session.process.isAlive && !session.codeSubmitted.get()) {
-                val exit = runCatching { session.process.exitValue() }.getOrDefault(-1)
-                val err = session.stderrSummary().ifBlank { "agy 登录进程已退出 (exit=$exit)" }
-                finishSession(session, STATE_FAILED, err)
-                return pollJson(STATE_FAILED, err)
+
+                val ownershipConflict = hasCredentialOwnershipConflict(ctx, p)
+                val (newState, newDetail) = if (statusRes.ok && statusRes.exitCode == 0 && !looksNotLoggedInText(statusRes.stdout)) {
+                    STATE_LOGGED_IN to "agy 登录成功"
+                } else if (!statusRes.ok) {
+                    val reason = if (statusRes.timedOut) {
+                        "确认 agy 登录状态超时"
+                    } else if (ownershipConflict) {
+                        CREDENTIAL_OWNER_CONFLICT_MSG
+                    } else {
+                        "确认 agy 登录状态失败"
+                    }
+                    STATE_FAILED to reason
+                } else {
+                    val combined = statusRes.stderr.ifBlank { statusRes.stdout }.ifBlank { session.rawStderrInternal() }
+                    val reason = classifyCliErrorReason(
+                        rawText = combined,
+                        exitCode = statusRes.exitCode,
+                        defaultReason = "agy 登录未完成",
+                        ownershipConflict = ownershipConflict,
+                    )
+                    STATE_FAILED to reason
+                }
+                val finalSnap = finishSession(session, newState, newDetail)
+                return pollJson(finalSnap.state, finalSnap.detail)
+            }
+
+            val proc = session.processSnapshot().first
+            if (proc != null && !proc.isAlive) {
+                // 仅当在锁内再次确认尚未提交授权码且未进入验证阶段时，才判提前退出
+                val shouldFailEarlyExit = synchronized(session.lock) {
+                    session.phase == Phase.ACTIVE && !session.cancelled && !session.codeSubmitted && !session.awaitingVerify
+                }
+                if (shouldFailEarlyExit) {
+                    val exit = runCatching { proc.exitValue() }.getOrDefault(-1)
+                    val ctx = getAppContextOrNull()
+                    val reason = classifyCliErrorReason(
+                        rawText = session.rawStderrInternal(),
+                        exitCode = exit,
+                        defaultReason = "agy 登录进程已提前退出",
+                        ownershipConflict = ctx?.let { hasCredentialOwnershipConflict(it, p) } == true,
+                    )
+                    val finalSnap = finishSession(session, STATE_FAILED, reason)
+                    return pollJson(finalSnap.state, finalSnap.detail)
+                }
             }
         }
 
-        return pollJson(session.state, session.detail)
+        val finalSnap = session.snapshot()
+        return pollJson(finalSnap.state, finalSnap.detail)
     }
 
     @Keep
@@ -242,74 +439,176 @@ object LocalAuthManager {
     fun submitCode(provider: String, code: String): String {
         val p = provider.trim()
         if (!isSupportedProvider(p)) {
-            return errorJson(CODE_UNSUPPORTED_PROVIDER, "不支持的 provider: $p")
+            return errorJson(CODE_UNSUPPORTED_PROVIDER, "不支持的 provider")
         }
         if (p != LocalCliRunner.PROVIDER_AGY) {
-            return errorJson(CODE_UNSUPPORTED, "$p 不需要提交授权码")
+            return errorJson(CODE_UNSUPPORTED, "该 provider 不需要提交授权码")
         }
 
         val sanitizedCode = code.replace("\r", "").replace("\n", "").trim()
         if (sanitizedCode.isEmpty()) {
             return errorJson(CODE_INVALID_CODE, "授权码不能为空")
         }
+        if (sanitizedCode.any { it.code < 0x20 || it.code == 0x7F }) {
+            return errorJson(CODE_INVALID_CODE, "授权码包含非法控制字符")
+        }
+        val codeBytes = (sanitizedCode + "\n").toByteArray(Charsets.UTF_8)
+        if (sanitizedCode.length > MAX_SUBMIT_CODE_BYTES || codeBytes.size > MAX_SUBMIT_CODE_BYTES + 1) {
+            return errorJson(CODE_INVALID_CODE, "授权码长度超过上限")
+        }
 
         val session = synchronized(stateLock) { sessions[p] }
             ?: return errorJson(CODE_NO_ACTIVE_LOGIN, "当前无进行中的 agy 登录会话")
 
-        if (session.state != STATE_PENDING || session.cancelled.get()) {
-            return errorJson(CODE_NO_ACTIVE_LOGIN, "agy 登录会话已结束（${session.state}）")
+        // 原子校验并抢占 codeSubmitted：先查状态与重复提交，再查超时与进程存活
+        var earlyError: String? = null
+        var needTimeoutFinish = false
+        var needDeadFinish = false
+        var targetProc: Process? = null
+        var targetStream: OutputStream? = null
+
+        synchronized(session.lock) {
+            when {
+                session.phase == Phase.STARTING -> {
+                    earlyError = errorJson(CODE_NO_ACTIVE_LOGIN, "agy 登录会话仍在启动中")
+                }
+                session.phase == Phase.TERMINAL || session.cancelled -> {
+                    earlyError = errorJson(CODE_NO_ACTIVE_LOGIN, "agy 登录会话已结束")
+                }
+                session.codeSubmitted || session.awaitingVerify -> {
+                    earlyError = errorJson(CODE_ALREADY_SUBMITTED, "授权码已提交，请轮询登录状态")
+                }
+                System.currentTimeMillis() > session.deadlineMs -> {
+                    needTimeoutFinish = true
+                }
+                session.process == null || session.process?.isAlive != true -> {
+                    needDeadFinish = true
+                }
+                session.stdinStream == null -> {
+                    needDeadFinish = true
+                }
+                else -> {
+                    session.codeSubmitted = true
+                    targetProc = session.process
+                    targetStream = session.stdinStream
+                }
+            }
         }
-        if (System.currentTimeMillis() > session.deadlineMs) {
+
+        earlyError?.let { return it }
+        if (needTimeoutFinish) {
             finishSession(session, STATE_FAILED, "登录超时（超过 10 分钟）")
             return errorJson(CODE_TIMEOUT, "登录超时（超过 10 分钟）")
         }
-        if (!session.process.isAlive) {
-            val err = session.stderrSummary().ifBlank { "agy 登录进程已退出" }
+        if (needDeadFinish) {
+            val ctx = getAppContextOrNull()
+            val err = classifyCliErrorReason(
+                rawText = session.rawStderrInternal(),
+                exitCode = null,
+                defaultReason = "agy 登录进程已退出",
+                ownershipConflict = ctx?.let { hasCredentialOwnershipConflict(it, p) } == true,
+            )
             finishSession(session, STATE_FAILED, err)
             return errorJson(CODE_NO_ACTIVE_LOGIN, err)
         }
-        if (!session.codeSubmitted.compareAndSet(false, true)) {
-            return errorJson(CODE_ALREADY_SUBMITTED, "授权码已提交，请轮询登录状态")
-        }
+
+        val proc = targetProc!!
+        val out = targetStream!!
 
         return try {
-            val out = session.stdinStream
-                ?: throw IllegalStateException("stdin 不可用")
-            synchronized(session.writeLock) {
-                out.write((sanitizedCode + "\n").toByteArray(Charsets.UTF_8))
-                out.flush()
-                runCatching { out.close() }
+            // 独立写线程 + 写超时，防止 stdin 管道满阻塞取消/看门狗
+            val writeFuture = CompletableFuture<Throwable?>()
+            val writeThread = Thread({
+                try {
+                    synchronized(session.writeLock) {
+                        out.write(codeBytes)
+                        out.flush()
+                        runCatching { out.close() }
+                    }
+                    writeFuture.complete(null)
+                } catch (t: Throwable) {
+                    writeFuture.complete(t)
+                }
+            }, "agy-submit-write").apply {
+                isDaemon = true
+                start()
+            }
+
+            val writeTimeoutMs = (session.deadlineMs - System.currentTimeMillis())
+                .coerceIn(500L, SUBMIT_WRITE_TIMEOUT_MS)
+            val writeOutcome = try {
+                writeFuture.get(writeTimeoutMs, TimeUnit.MILLISECONDS) to true
+            } catch (_: java.util.concurrent.TimeoutException) {
+                null to false
+            }
+
+            if (!writeOutcome.second) {
+                finishSession(session, STATE_FAILED, "写入 agy 授权码超时")
+                LocalCliRunner.joinThreadQuietly(writeThread, 500L)
+                return errorJson(CODE_TIMEOUT, "写入 agy 授权码超时")
+            }
+            if (writeOutcome.first != null) {
+                val snap = session.snapshot()
+                if (snap.cancelled || snap.phase == Phase.TERMINAL) {
+                    LocalCliRunner.joinThreadQuietly(writeThread, 500L)
+                    return errorJson(CODE_NO_ACTIVE_LOGIN, "agy 登录会话已取消或结束")
+                }
+                finishSession(session, STATE_FAILED, "写入 agy 授权码失败")
+                LocalCliRunner.joinThreadQuietly(writeThread, 500L)
+                return errorJson(CODE_LOGIN_FAILED, "写入 agy 授权码失败")
             }
 
             val remainingSec = ((session.deadlineMs - System.currentTimeMillis()) / 1000L)
                 .coerceIn(1L, SUBMIT_EXIT_TIMEOUT_SEC)
-            val exited = session.process.waitFor(remainingSec, TimeUnit.SECONDS)
+            val exited = proc.waitFor(remainingSec, TimeUnit.SECONDS)
             if (!exited) {
                 finishSession(session, STATE_FAILED, "等待 agy 校验授权码超时")
                 return errorJson(CODE_TIMEOUT, "等待 agy 校验授权码超时")
             }
 
-            val exitCode = runCatching { session.process.exitValue() }.getOrDefault(-1)
-            session.submittedFinished = true
-            cleanupProcessOnly(session)
+            val postWaitSnap = session.snapshot()
+            if (postWaitSnap.phase == Phase.TERMINAL || postWaitSnap.cancelled) {
+                cleanupProcessOnly(session)
+                return errorJson(CODE_NO_ACTIVE_LOGIN, "agy 登录会话已取消或结束")
+            }
 
+            val exitCode = runCatching { proc.exitValue() }.getOrDefault(-1)
             if (exitCode == 0) {
+                val enteredVerify = synchronized(session.lock) {
+                    if (session.phase == Phase.ACTIVE && !session.cancelled) {
+                        session.awaitingVerify = true
+                        session.detail = "授权码已提交，请通过 pollLogin 确认登录状态"
+                        true
+                    } else {
+                        false
+                    }
+                }
+                cleanupProcessOnly(session)
+                if (!enteredVerify) {
+                    return errorJson(CODE_NO_ACTIVE_LOGIN, "agy 登录会话已取消或结束")
+                }
                 Log.i(TAG, "agy submitCode 进程正常退出 (exit=0)")
                 JSONObject()
                     .put("ok", true)
                     .put("detail", "授权码已提交，请通过 pollLogin 确认登录状态")
                     .toString()
             } else {
-                val err = session.stderrSummary().ifBlank { "agy 登录失败 (exit=$exitCode)" }
+                // 非零退出绝不置 awaitingVerify=true
+                val ctx = getAppContextOrNull()
+                val err = classifyCliErrorReason(
+                    rawText = session.rawStderrInternal(),
+                    exitCode = exitCode,
+                    defaultReason = "agy 登录失败",
+                    ownershipConflict = ctx?.let { hasCredentialOwnershipConflict(it, p) } == true,
+                )
                 finishSession(session, STATE_FAILED, err)
                 Log.w(TAG, "agy submitCode 失败 (exit=$exitCode)")
                 errorJson(CODE_LOGIN_FAILED, err)
             }
         } catch (t: Throwable) {
-            val msg = "提交授权码失败: ${t.javaClass.simpleName}"
-            finishSession(session, STATE_FAILED, msg)
+            finishSession(session, STATE_FAILED, "提交授权码发生内部异常")
             Log.e(TAG, "agy submitCode 异常: ${t.javaClass.simpleName}")
-            errorJson(CODE_UNKNOWN, msg)
+            errorJson(CODE_UNKNOWN, "提交授权码发生内部异常")
         }
     }
 
@@ -318,9 +617,14 @@ object LocalAuthManager {
     fun cancelLogin(provider: String): String {
         val p = provider.trim()
         if (!isSupportedProvider(p)) {
-            return errorJson(CODE_UNSUPPORTED_PROVIDER, "不支持的 provider: $p")
+            return errorJson(CODE_UNSUPPORTED_PROVIDER, "不支持的 provider")
         }
-        val existed = cleanupExistingSession(p, markCancelled = true, reason = "已取消登录")
+        val target = synchronized(stateLock) { sessions[p] }
+        val existed = if (target != null) {
+            cancelSession(target, reason = "已取消登录")
+        } else {
+            false
+        }
         return JSONObject()
             .put("ok", true)
             .put("cancelled", existed)
@@ -333,32 +637,32 @@ object LocalAuthManager {
     fun logout(provider: String): String {
         val p = provider.trim()
         if (!isSupportedProvider(p)) {
-            return errorJson(CODE_UNSUPPORTED_PROVIDER, "不支持的 provider: $p")
+            return errorJson(CODE_UNSUPPORTED_PROVIDER, "不支持的 provider")
         }
         val ctx = getAppContextOrNull()
-            ?: return errorJson(CODE_UNKNOWN, "appContext 未初始化")
+            ?: return errorJson(CODE_UNKNOWN, "应用上下文未初始化")
         if (!isProviderInstalled(ctx, p)) {
-            return errorJson(CODE_NOT_INSTALLED, "未安装 /${providerBinaryRelPath(p)}")
+            return errorJson(CODE_NOT_INSTALLED, "本地 CLI 未安装")
         }
-        if (!hasProotBinaries(ctx)) {
-            return errorJson(CODE_NOT_INSTALLED, "缺少 proot 原生库（libproot.so / libproot-loader.so）")
+        if (!LocalCliRunner.hasProotBinaries(ctx)) {
+            return errorJson(CODE_NOT_INSTALLED, "缺少 proot 原生库")
         }
 
-        // 先停止正在进行的登录会话
-        cleanupExistingSession(p, markCancelled = true, reason = "已退出登录")
-        synchronized(stateLock) {
-            sessions.remove(p)
+        // 原子移除并作废当前（包括 STARTING 中）的登录会话
+        val old = synchronized(stateLock) { sessions.remove(p) }
+        if (old != null) {
+            cancelSession(old, reason = "已退出登录")
         }
 
         return try {
             when (p) {
                 LocalCliRunner.PROVIDER_CODEX -> logoutCodex(ctx)
                 LocalCliRunner.PROVIDER_AGY -> logoutAgy(ctx)
-                else -> errorJson(CODE_UNSUPPORTED_PROVIDER, "不支持的 provider: $p")
+                else -> errorJson(CODE_UNSUPPORTED_PROVIDER, "不支持的 provider")
             }
         } catch (t: Throwable) {
             Log.e(TAG, "logout($p) 异常: ${t.javaClass.simpleName}")
-            errorJson(CODE_LOGOUT_FAILED, "退出登录失败: ${t.message ?: t.javaClass.simpleName}")
+            errorJson(CODE_LOGOUT_FAILED, "退出登录发生内部异常")
         }
     }
 
@@ -367,62 +671,98 @@ object LocalAuthManager {
     private fun checkCodexStatus(ctx: Context): String {
         val rootfs = LocalCliRunner.rootfsDir(ctx)
         val authFile = File(rootfs, "root/.codex/auth.json")
-        if (!authFile.isFile || authFile.length() == 0L) {
-            return statusJson(installed = true, loggedIn = false, detail = "未找到 auth.json")
-        }
-        if (!hasProotBinaries(ctx)) {
-            return statusJson(installed = true, loggedIn = true, detail = "已检测到 auth.json")
+        val hasAuthFile = authFile.isFile && authFile.length() > 0L
+
+        if (!LocalCliRunner.hasProotBinaries(ctx)) {
+            val diag = if (hasAuthFile) "缺少 proot 原生库，无法校验登录状态（检测到 auth.json，仅诊断）"
+            else "缺少 proot 原生库，无法校验登录状态"
+            return statusJson(installed = true, authState = AUTH_STATE_UNKNOWN, detail = diag)
         }
 
         val readRes = runCodexAccountRead(ctx)
-        return if (readRes.ok) {
-            statusJson(installed = true, loggedIn = readRes.loggedIn, detail = readRes.detail)
-        } else {
-            // app-server 校验异常时回退到 auth.json 文件存在性
-            statusJson(
-                installed = true,
-                loggedIn = true,
-                detail = "已检测到 auth.json（account/read 未确认: ${readRes.detail}）",
-            )
+        return when {
+            readRes.ok && readRes.loggedIn -> {
+                statusJson(installed = true, authState = AUTH_STATE_LOGGED_IN, detail = readRes.detail)
+            }
+            readRes.ok && !readRes.loggedIn -> {
+                val detail = if (hasAuthFile) {
+                    "未登录（检测到 auth.json，但 account/read 返回空账号）"
+                } else {
+                    "未登录"
+                }
+                statusJson(installed = true, authState = AUTH_STATE_NOT_LOGGED_IN, detail = detail)
+            }
+            else -> {
+                val ownerHint = if (hasCredentialOwnershipConflict(ctx, LocalCliRunner.PROVIDER_CODEX)) {
+                    "；$CREDENTIAL_OWNER_CONFLICT_MSG"
+                } else {
+                    ""
+                }
+                val fileHint = if (hasAuthFile) "（检测到 auth.json，仅诊断）" else ""
+                statusJson(
+                    installed = true,
+                    authState = AUTH_STATE_UNKNOWN,
+                    detail = "无法确认登录状态：${readRes.detail}$fileHint$ownerHint",
+                )
+            }
         }
     }
 
     private fun runCodexAccountRead(ctx: Context): AccountReadResult {
-        val pb = createProotProcessBuilder(ctx, listOf("/opt/codex", "app-server", "--stdio"))
+        val pb = LocalCliRunner.createProotProcessBuilder(ctx, listOf("/opt/codex", "app-server", "--stdio"))
             ?: return AccountReadResult(ok = false, loggedIn = false, detail = "缺少 proot 原生库")
 
         var proc: Process? = null
+        var verifiedPgrp = -1
+        var tOut: Thread? = null
+        var tErr: Thread? = null
         try {
             val p = pb.start()
             proc = p
+            verifiedPgrp = LocalCliRunner.probeIsolatedPgrp(p)
             val stderrBuf = ByteArrayOutputStream()
-            val tErr = startDrainThread(p.errorStream, stderrBuf, MAX_STDERR_BYTES, "codex-status-err")
+            tErr = startDrainThread(p.errorStream, stderrBuf, MAX_STDERR_BYTES, "codex-status-err")
 
             val writer = BufferedWriter(OutputStreamWriter(p.outputStream, Charsets.UTF_8))
-            val reader = BufferedReader(InputStreamReader(p.inputStream, Charsets.UTF_8))
+            val initFuture = CompletableFuture<RpcReadEvent>()
+            val readFuture = CompletableFuture<RpcReadEvent>()
 
-            val initFuture = CompletableFuture<JSONObject?>()
-            val readFuture = CompletableFuture<JSONObject?>()
-
-            val tOut = Thread({
+            tOut = Thread({
+                val lineReader = BoundedLineReader(p.inputStream, MAX_JSONL_FRAME_BYTES)
                 try {
                     while (true) {
-                        val line = reader.readLine() ?: break
-                        val trimmed = line.trim()
-                        if (!trimmed.startsWith("{")) continue
-                        val obj = runCatching { JSONObject(trimmed) }.getOrNull() ?: continue
-                        val id = obj.optInt("id", -1)
-                        if (id == 1 && !initFuture.isDone) {
-                            initFuture.complete(obj)
-                        } else if (id == 2 && !readFuture.isDone) {
-                            readFuture.complete(obj)
-                            break
+                        when (val res = lineReader.readLine()) {
+                            is BoundedLineResult.Line -> {
+                                val obj = parseJsonObjectOrNull(res.text) ?: continue
+                                if (!isRpcResponse(obj)) continue
+                                val id = exactIntId(obj) ?: continue
+                                if (id == 1 && !initFuture.isDone) {
+                                    initFuture.complete(RpcReadEvent.Response(obj))
+                                } else if (id == 2 && !readFuture.isDone) {
+                                    readFuture.complete(RpcReadEvent.Response(obj))
+                                    break
+                                }
+                            }
+                            BoundedLineResult.FrameTooLarge -> {
+                                initFuture.complete(RpcReadEvent.FrameTooLarge)
+                                readFuture.complete(RpcReadEvent.FrameTooLarge)
+                                break
+                            }
+                            BoundedLineResult.Eof -> {
+                                initFuture.complete(RpcReadEvent.Eof)
+                                readFuture.complete(RpcReadEvent.Eof)
+                                break
+                            }
+                            is BoundedLineResult.IoError -> {
+                                initFuture.complete(RpcReadEvent.IoFailed)
+                                readFuture.complete(RpcReadEvent.IoFailed)
+                                break
+                            }
                         }
                     }
-                } catch (_: Throwable) {
                 } finally {
-                    if (!initFuture.isDone) initFuture.complete(null)
-                    if (!readFuture.isDone) readFuture.complete(null)
+                    initFuture.complete(RpcReadEvent.Eof)
+                    readFuture.complete(RpcReadEvent.Eof)
                 }
             }, "codex-status-out").apply {
                 isDaemon = true
@@ -430,182 +770,278 @@ object LocalAuthManager {
             }
 
             writeJsonRpcLine(writer, buildInitializeRequest(1))
-            val initResp = runCatching {
-                initFuture.get(STATUS_TIMEOUT_SEC, TimeUnit.SECONDS)
-            }.getOrNull()
-                ?: return AccountReadResult(ok = false, loggedIn = false, detail = "initialize 超时或无响应")
-
-            if (initResp.has("error") && !initResp.isNull("error")) {
-                return AccountReadResult(
-                    ok = false,
-                    loggedIn = false,
-                    detail = extractRpcError(initResp),
-                )
+            val initEv = runCatching { initFuture.get(STATUS_TIMEOUT_SEC, TimeUnit.SECONDS) }.getOrNull()
+                ?: return AccountReadResult(ok = false, loggedIn = false, detail = "initialize 超时")
+            val initResp = when (initEv) {
+                is RpcReadEvent.Response -> initEv.payload
+                RpcReadEvent.FrameTooLarge -> return AccountReadResult(ok = false, loggedIn = false, detail = "initialize 响应帧超过上限")
+                RpcReadEvent.Eof -> return AccountReadResult(ok = false, loggedIn = false, detail = "app-server 提前退出")
+                RpcReadEvent.Cancelled -> return AccountReadResult(ok = false, loggedIn = false, detail = "请求已取消")
+                RpcReadEvent.IoFailed -> return AccountReadResult(ok = false, loggedIn = false, detail = "读取 initialize 响应失败")
+            }
+            if (isRpcErrorResponse(initResp)) {
+                return AccountReadResult(ok = false, loggedIn = false, detail = classifyRpcErrorReason(initResp))
             }
 
             writeJsonRpcLine(writer, buildInitializedNotification())
             writeJsonRpcLine(writer, buildAccountReadRequest(2))
 
-            val readResp = runCatching {
-                readFuture.get(STATUS_TIMEOUT_SEC, TimeUnit.SECONDS)
-            }.getOrNull()
-                ?: return AccountReadResult(ok = false, loggedIn = false, detail = "account/read 超时或无响应")
-
-            tOut.join(500)
-            tErr.join(200)
-
-            if (readResp.has("error") && !readResp.isNull("error")) {
-                return AccountReadResult(ok = false, loggedIn = false, detail = extractRpcError(readResp))
+            val readEv = runCatching { readFuture.get(STATUS_TIMEOUT_SEC, TimeUnit.SECONDS) }.getOrNull()
+                ?: return AccountReadResult(ok = false, loggedIn = false, detail = "account/read 超时")
+            val readResp = when (readEv) {
+                is RpcReadEvent.Response -> readEv.payload
+                RpcReadEvent.FrameTooLarge -> return AccountReadResult(ok = false, loggedIn = false, detail = "account/read 响应帧超过上限")
+                RpcReadEvent.Eof -> return AccountReadResult(ok = false, loggedIn = false, detail = "app-server 提前退出")
+                RpcReadEvent.Cancelled -> return AccountReadResult(ok = false, loggedIn = false, detail = "请求已取消")
+                RpcReadEvent.IoFailed -> return AccountReadResult(ok = false, loggedIn = false, detail = "读取 account/read 响应失败")
+            }
+            if (isRpcErrorResponse(readResp)) {
+                return AccountReadResult(ok = false, loggedIn = false, detail = classifyRpcErrorReason(readResp))
             }
 
             val result = readResp.optJSONObject("result")
-            val account = result?.optJSONObject("account")
+                ?: return AccountReadResult(ok = false, loggedIn = false, detail = "account/read 响应结构无效")
+            val account = result.optJSONObject("account")
             return if (account != null) {
                 AccountReadResult(ok = true, loggedIn = true, detail = summarizeCodexAccount(account))
             } else {
-                AccountReadResult(ok = true, loggedIn = false, detail = "account 为空（未登录）")
+                AccountReadResult(ok = true, loggedIn = false, detail = "未登录")
             }
         } catch (t: Throwable) {
-            return AccountReadResult(ok = false, loggedIn = false, detail = t.javaClass.simpleName)
+            Log.w(TAG, "runCodexAccountRead 异常: ${t.javaClass.simpleName}")
+            return AccountReadResult(ok = false, loggedIn = false, detail = "account/read 调用异常")
         } finally {
-            proc?.let { killProcessAndGroup(it) }
+            LocalCliRunner.runUninterruptibly {
+                proc?.let { p ->
+                    LocalCliRunner.killProcessAndGroup(p, verifiedPgrp)
+                    LocalCliRunner.closeProcessPipes(p)
+                    LocalCliRunner.waitProcessQuietly(p, 1000L)
+                }
+                LocalCliRunner.joinThreadQuietly(tOut, 500L)
+                LocalCliRunner.joinThreadQuietly(tErr, 300L)
+            }
         }
     }
 
-    private fun startCodexLogin(ctx: Context): String {
-        val pb = createProotProcessBuilder(ctx, listOf("/opt/codex", "app-server", "--stdio"))
-            ?: return errorJson(CODE_NOT_INSTALLED, "缺少 proot 原生库")
+    private fun startCodexLogin(ctx: Context, session: LoginSession): String {
+        val pb = LocalCliRunner.createProotProcessBuilder(ctx, listOf("/opt/codex", "app-server", "--stdio"))
+            ?: run {
+                failStartupSession(session, "缺少 proot 原生库")
+                return errorJson(CODE_NOT_INSTALLED, "缺少 proot 原生库")
+            }
 
-        val startedAt = System.currentTimeMillis()
-        val deadline = startedAt + LOGIN_TIMEOUT_MS
-        val proc = pb.start()
+        if (!isSessionStillStarting(session)) {
+            return errorJson(CODE_LOGIN_FAILED, "登录会话已取消或被新会话取代")
+        }
+
+        val proc = try {
+            pb.start()
+        } catch (t: Throwable) {
+            Log.e(TAG, "codex proot 启动异常: ${t.javaClass.simpleName}")
+            failStartupSession(session, "proot 启动失败")
+            return errorJson(CODE_LOGIN_FAILED, "proot 启动失败")
+        }
+        val verifiedPgrp = LocalCliRunner.probeIsolatedPgrp(proc)
         val writer = BufferedWriter(OutputStreamWriter(proc.outputStream, Charsets.UTF_8))
-        val reader = BufferedReader(InputStreamReader(proc.inputStream, Charsets.UTF_8))
 
-        val initFuture = CompletableFuture<JSONObject?>()
-        val startFuture = CompletableFuture<JSONObject?>()
-        val sessionRef = java.util.concurrent.atomic.AtomicReference<LoginSession?>(null)
+        if (!session.attachProcess(proc, verifiedPgrp, writer = writer, stream = proc.outputStream)) {
+            LocalCliRunner.runUninterruptibly {
+                LocalCliRunner.killProcessAndGroup(proc, verifiedPgrp)
+                LocalCliRunner.closeProcessPipes(proc)
+                LocalCliRunner.waitProcessQuietly(proc, 1000L)
+            }
+            return errorJson(CODE_LOGIN_FAILED, "登录会话已取消或被新会话取代")
+        }
+
+        val initFuture = CompletableFuture<RpcReadEvent>()
+        val startFuture = CompletableFuture<RpcReadEvent>()
         val awaitingAccountReadId = AtomicInteger(0)
-        val stderrHead = StringBuilder()
+
+        session.registerStartupCancelHook {
+            initFuture.complete(RpcReadEvent.Cancelled)
+            startFuture.complete(RpcReadEvent.Cancelled)
+        }
 
         val tErr = Thread({
-            try {
-                BufferedReader(InputStreamReader(proc.errorStream, Charsets.UTF_8)).use { br ->
-                    while (true) {
-                        val line = br.readLine() ?: break
-                        val s = sessionRef.get()
-                        if (s != null) {
-                            s.appendStderr(line)
-                        } else {
-                            synchronized(stderrHead) {
-                                if (stderrHead.length < 4096) {
-                                    if (stderrHead.isNotEmpty()) stderrHead.append('\n')
-                                    stderrHead.append(line.take(512))
-                                }
-                            }
-                        }
+            val errReader = BoundedLineReader(proc.errorStream, 8192)
+            while (true) {
+                when (val res = errReader.readLine()) {
+                    is BoundedLineResult.Line -> session.appendStderrInternal(res.text)
+                    BoundedLineResult.FrameTooLarge -> {
+                        session.appendStderrInternal("[stderr-line-truncated]")
+                        break
                     }
+                    BoundedLineResult.Eof, is BoundedLineResult.IoError -> break
                 }
-            } catch (_: Throwable) {
             }
         }, "codex-login-err").apply {
             isDaemon = true
             start()
         }
 
+        fun handleCodexNotification(obj: JSONObject): Boolean {
+            val method = obj.optString("method", "")
+            if (method != "account/login/completed") return false
+            val params = obj.optJSONObject("params")
+            val notifLoginId = params?.optString("loginId", "").orEmpty()
+            val expectedLoginId = synchronized(session.lock) { session.loginId }
+            if (notifLoginId.isNotEmpty() && expectedLoginId.isNotEmpty() && notifLoginId != expectedLoginId) {
+                return false
+            }
+            val success = params?.optBoolean("success", false) ?: false
+            val rawErr = params?.optString("error", "").orEmpty()
+            if (success) {
+                Log.i(TAG, "codex account/login/completed success=true, 发送 account/read 确认")
+                awaitingAccountReadId.set(3)
+                val sent = runCatching {
+                    synchronized(session.writeLock) {
+                        writeJsonRpcLine(writer, buildAccountReadRequest(3))
+                    }
+                }.isSuccess
+                if (!sent) {
+                    finishSession(session, STATE_FAILED, "发送 account/read 确认失败")
+                    return true
+                }
+                // account/read 确认超时保护：绝不回退到 auth.json isFile，必须收到有效 account/read 响应
+                Thread({
+                    val done = runCatching {
+                        session.doneLatch.await(ACCOUNT_READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                    }.getOrDefault(true)
+                    if (!done) {
+                        val snap = session.snapshot()
+                        if (snap.phase == Phase.ACTIVE && !snap.cancelled) {
+                            finishSession(session, STATE_FAILED, "account/read 确认超时")
+                        }
+                    }
+                }, "codex-read-guard").apply {
+                    isDaemon = true
+                    start()
+                }
+                return false
+            } else {
+                val detail = classifyCliErrorReason(
+                    rawText = rawErr,
+                    exitCode = null,
+                    defaultReason = "codex 登录未成功",
+                    ownershipConflict = hasCredentialOwnershipConflict(ctx, LocalCliRunner.PROVIDER_CODEX),
+                )
+                finishSession(session, STATE_FAILED, detail)
+                return true
+            }
+        }
+
         val tOut = Thread({
+            val lineReader = BoundedLineReader(proc.inputStream, MAX_JSONL_FRAME_BYTES)
+            var frameOverflow = false
             try {
                 while (true) {
-                    val line = reader.readLine() ?: break
-                    val trimmed = line.trim()
-                    if (!trimmed.startsWith("{")) continue
-                    val obj = runCatching { JSONObject(trimmed) }.getOrNull() ?: continue
+                    when (val res = lineReader.readLine()) {
+                        is BoundedLineResult.Line -> {
+                            val obj = parseJsonObjectOrNull(res.text) ?: continue
 
-                    val id = if (obj.has("id") && !obj.isNull("id")) obj.optInt("id", -1) else -1
-                    if (id == 1 && !initFuture.isDone) {
-                        initFuture.complete(obj)
-                        continue
-                    }
-                    if (id == 2 && !startFuture.isDone) {
-                        startFuture.complete(obj)
-                        continue
-                    }
-
-                    val s = sessionRef.get() ?: continue
-                    if (s.cancelled.get() || s.state != STATE_PENDING) {
-                        break
-                    }
-
-                    val readReqId = awaitingAccountReadId.get()
-                    if (readReqId > 0 && id == readReqId) {
-                        if (obj.has("error") && !obj.isNull("error")) {
-                            finishSession(s, STATE_FAILED, "account/read 失败: ${extractRpcError(obj)}")
-                        } else {
-                            val account = obj.optJSONObject("result")?.optJSONObject("account")
-                            if (account != null) {
-                                finishSession(s, STATE_LOGGED_IN, summarizeCodexAccount(account))
-                            } else {
-                                finishSession(s, STATE_FAILED, "登录完成但 account/read 返回空账号")
-                            }
-                        }
-                        break
-                    }
-
-                    val method = obj.optString("method", "")
-                    if (method == "account/login/completed") {
-                        val params = obj.optJSONObject("params")
-                        val notifLoginId = params?.optString("loginId", "").orEmpty()
-                        if (notifLoginId.isNotEmpty() && s.loginId.isNotEmpty() && notifLoginId != s.loginId) {
-                            continue
-                        }
-                        val success = params?.optBoolean("success", false) ?: false
-                        val errMsg = params?.optString("error", "").orEmpty()
-                        if (success) {
-                            Log.i(TAG, "codex account/login/completed success=true, 发送 account/read 确认")
-                            awaitingAccountReadId.set(3)
-                            val sent = runCatching {
-                                synchronized(s.writeLock) {
-                                    writeJsonRpcLine(writer, buildAccountReadRequest(3))
+                            if (isRpcResponse(obj)) {
+                                val id = exactIntId(obj) ?: continue
+                                if (id == 1 && !initFuture.isDone) {
+                                    initFuture.complete(RpcReadEvent.Response(obj))
+                                    continue
                                 }
-                            }.isSuccess
-                            if (!sent) {
-                                finishSession(s, STATE_FAILED, "发送 account/read 确认失败")
-                                break
-                            }
-                            // 给 account/read 单独的短超时保护，防止服务端卡住
-                            Thread({
-                                val done = s.doneLatch.await(ACCOUNT_READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-                                if (!done && s.state == STATE_PENDING) {
-                                    val authExists = File(LocalCliRunner.rootfsDir(ctx), "root/.codex/auth.json").isFile
-                                    if (authExists) {
-                                        finishSession(s, STATE_LOGGED_IN, "登录完成（auth.json 已落盘）")
-                                    } else {
-                                        finishSession(s, STATE_FAILED, "account/read 确认超时")
+                                if (id == 2 && !startFuture.isDone) {
+                                    startFuture.complete(RpcReadEvent.Response(obj))
+                                    // 等待 startCodexLogin 绑定 loginId 并进入 ACTIVE（或失败/取消）后再继续处理后续通知与 EOF
+                                    runCatching { session.bindingLatch.await(STARTUP_TIMEOUT_MS, TimeUnit.MILLISECONDS) }
+                                    val snapAfterBind = session.snapshot()
+                                    if (snapAfterBind.phase != Phase.ACTIVE || snapAfterBind.cancelled) {
+                                        break
                                     }
+                                    // 先按序处理启动阶段缓存的通知
+                                    val buffered = synchronized(session.lock) {
+                                        val list = session.pendingNotifications.toList()
+                                        session.pendingNotifications.clear()
+                                        list
+                                    }
+                                    var terminated = false
+                                    for (notif in buffered) {
+                                        if (handleCodexNotification(notif)) {
+                                            terminated = true
+                                            break
+                                        }
+                                    }
+                                    if (terminated) break
+                                    continue
                                 }
-                            }, "codex-read-guard").apply {
-                                isDaemon = true
-                                start()
+
+                                val readReqId = awaitingAccountReadId.get()
+                                if (readReqId > 0 && id == readReqId) {
+                                    if (isRpcErrorResponse(obj)) {
+                                        finishSession(session, STATE_FAILED, "account/read 失败：${classifyRpcErrorReason(obj)}")
+                                    } else {
+                                        val account = obj.optJSONObject("result")?.optJSONObject("account")
+                                        if (account != null) {
+                                            finishSession(session, STATE_LOGGED_IN, summarizeCodexAccount(account))
+                                        } else {
+                                            finishSession(session, STATE_FAILED, "登录完成但 account/read 返回空账号")
+                                        }
+                                    }
+                                    break
+                                }
+                            } else if (isRpcNotification(obj)) {
+                                val phaseNow = synchronized(session.lock) {
+                                    if (session.phase == Phase.STARTING) {
+                                        if (session.pendingNotifications.size < MAX_PENDING_NOTIFICATIONS) {
+                                            session.pendingNotifications.addLast(obj)
+                                        }
+                                    }
+                                    session.phase
+                                }
+                                if (phaseNow == Phase.TERMINAL) break
+                                if (phaseNow == Phase.ACTIVE) {
+                                    if (handleCodexNotification(obj)) break
+                                }
                             }
-                        } else {
-                            val detail = sanitizeErrorSnippet(errMsg).ifBlank { "codex 登录未成功" }
-                            finishSession(s, STATE_FAILED, detail)
+                        }
+                        BoundedLineResult.FrameTooLarge -> {
+                            frameOverflow = true
+                            initFuture.complete(RpcReadEvent.FrameTooLarge)
+                            startFuture.complete(RpcReadEvent.FrameTooLarge)
+                            break
+                        }
+                        BoundedLineResult.Eof -> {
+                            initFuture.complete(RpcReadEvent.Eof)
+                            startFuture.complete(RpcReadEvent.Eof)
+                            break
+                        }
+                        is BoundedLineResult.IoError -> {
+                            initFuture.complete(RpcReadEvent.IoFailed)
+                            startFuture.complete(RpcReadEvent.IoFailed)
                             break
                         }
                     }
                 }
-            } catch (_: Throwable) {
             } finally {
-                if (!initFuture.isDone) initFuture.complete(null)
-                if (!startFuture.isDone) startFuture.complete(null)
-                val s = sessionRef.get()
-                if (s != null && s.state == STATE_PENDING && !s.cancelled.get()) {
-                    val exit = runCatching {
-                        proc.waitFor(2, TimeUnit.SECONDS)
-                        if (!proc.isAlive) proc.exitValue() else -1
-                    }.getOrDefault(-1)
-                    val err = s.stderrSummary().ifBlank { "codex app-server 提前退出 (exit=$exit)" }
-                    finishSession(s, STATE_FAILED, err)
+                initFuture.complete(RpcReadEvent.Eof)
+                startFuture.complete(RpcReadEvent.Eof)
+                synchronized(session.lock) {
+                    session.eofSeen = true
+                }
+                // 确保等待绑定结束，避免 EOF 丢失窗口
+                runCatching { session.bindingLatch.await(5, TimeUnit.SECONDS) }
+                val snap = session.snapshot()
+                if (snap.phase == Phase.ACTIVE && !snap.cancelled) {
+                    val reason = if (frameOverflow) {
+                        "JSON-RPC 响应超过帧大小上限"
+                    } else {
+                        val exit = runCatching {
+                            proc.waitFor(2, TimeUnit.SECONDS)
+                            if (!proc.isAlive) proc.exitValue() else -1
+                        }.getOrDefault(-1)
+                        classifyCliErrorReason(
+                            rawText = session.rawStderrInternal(),
+                            exitCode = if (exit >= 0) exit else null,
+                            defaultReason = "codex app-server 提前退出",
+                            ownershipConflict = hasCredentialOwnershipConflict(ctx, LocalCliRunner.PROVIDER_CODEX),
+                        )
+                    }
+                    finishSession(session, STATE_FAILED, reason)
                 }
             }
         }, "codex-login-out").apply {
@@ -614,135 +1050,203 @@ object LocalAuthManager {
         }
 
         try {
-            writeJsonRpcLine(writer, buildInitializeRequest(1))
-            val initResp = runCatching {
-                initFuture.get(STARTUP_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-            }.getOrNull()
-            if (initResp == null) {
-                killProcessAndGroup(proc)
-                tErr.join(200)
-                val err = synchronized(stderrHead) { sanitizeErrorSnippet(stderrHead.toString()) }
-                return errorJson(
-                    CODE_TIMEOUT,
-                    if (err.isNotEmpty()) "codex initialize 失败: $err" else "codex initialize 超时或无响应",
-                )
+            synchronized(session.writeLock) {
+                writeJsonRpcLine(writer, buildInitializeRequest(1))
             }
-            if (initResp.has("error") && !initResp.isNull("error")) {
-                killProcessAndGroup(proc)
-                return errorJson(CODE_LOGIN_FAILED, "codex initialize 错误: ${extractRpcError(initResp)}")
+            val initEv = runCatching { initFuture.get(STARTUP_TIMEOUT_MS, TimeUnit.MILLISECONDS) }.getOrNull()
+            val initResp = when (initEv) {
+                null -> {
+                    failStartupSession(session, "codex initialize 超时")
+                    return errorJson(CODE_TIMEOUT, "codex initialize 超时")
+                }
+                RpcReadEvent.Cancelled -> {
+                    failStartupSession(session, "登录已取消")
+                    return errorJson(CODE_LOGIN_FAILED, "登录已取消")
+                }
+                RpcReadEvent.FrameTooLarge -> {
+                    failStartupSession(session, "codex initialize 响应帧超过上限")
+                    return errorJson(CODE_BAD_OUTPUT, "codex initialize 响应帧超过上限")
+                }
+                RpcReadEvent.Eof, RpcReadEvent.IoFailed -> {
+                    LocalCliRunner.joinThreadQuietly(tErr, 200L)
+                    val reason = classifyCliErrorReason(
+                        rawText = session.rawStderrInternal(),
+                        exitCode = null,
+                        defaultReason = "codex initialize 无响应",
+                        ownershipConflict = hasCredentialOwnershipConflict(ctx, LocalCliRunner.PROVIDER_CODEX),
+                    )
+                    failStartupSession(session, reason)
+                    return errorJson(CODE_LOGIN_FAILED, reason)
+                }
+                is RpcReadEvent.Response -> initEv.payload
+            }
+            if (isRpcErrorResponse(initResp)) {
+                val reason = "codex initialize 错误：${classifyRpcErrorReason(initResp)}"
+                failStartupSession(session, reason)
+                return errorJson(CODE_LOGIN_FAILED, reason)
             }
 
-            writeJsonRpcLine(writer, buildInitializedNotification())
+            if (!isSessionStillStarting(session)) {
+                failStartupSession(session, "登录已取消")
+                return errorJson(CODE_LOGIN_FAILED, "登录已取消")
+            }
+
             val loginStartReq = JSONObject()
                 .put("jsonrpc", "2.0")
                 .put("id", 2)
                 .put("method", "account/login/start")
                 .put("params", JSONObject().put("type", "chatgptDeviceCode"))
-            writeJsonRpcLine(writer, loginStartReq)
-
-            val startResp = runCatching {
-                startFuture.get(STARTUP_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-            }.getOrNull()
-            if (startResp == null) {
-                killProcessAndGroup(proc)
-                tErr.join(200)
-                val err = synchronized(stderrHead) { sanitizeErrorSnippet(stderrHead.toString()) }
-                return errorJson(
-                    CODE_TIMEOUT,
-                    if (err.isNotEmpty()) "account/login/start 失败: $err" else "account/login/start 超时或无响应",
-                )
+            synchronized(session.writeLock) {
+                writeJsonRpcLine(writer, buildInitializedNotification())
+                writeJsonRpcLine(writer, loginStartReq)
             }
-            if (startResp.has("error") && !startResp.isNull("error")) {
-                killProcessAndGroup(proc)
-                return errorJson(CODE_LOGIN_FAILED, "account/login/start 错误: ${extractRpcError(startResp)}")
+
+            val startEv = runCatching { startFuture.get(STARTUP_TIMEOUT_MS, TimeUnit.MILLISECONDS) }.getOrNull()
+            val startResp = when (startEv) {
+                null -> {
+                    failStartupSession(session, "account/login/start 超时")
+                    return errorJson(CODE_TIMEOUT, "account/login/start 超时")
+                }
+                RpcReadEvent.Cancelled -> {
+                    failStartupSession(session, "登录已取消")
+                    return errorJson(CODE_LOGIN_FAILED, "登录已取消")
+                }
+                RpcReadEvent.FrameTooLarge -> {
+                    failStartupSession(session, "account/login/start 响应帧超过上限")
+                    return errorJson(CODE_BAD_OUTPUT, "account/login/start 响应帧超过上限")
+                }
+                RpcReadEvent.Eof, RpcReadEvent.IoFailed -> {
+                    LocalCliRunner.joinThreadQuietly(tErr, 200L)
+                    val reason = classifyCliErrorReason(
+                        rawText = session.rawStderrInternal(),
+                        exitCode = null,
+                        defaultReason = "account/login/start 无响应",
+                        ownershipConflict = hasCredentialOwnershipConflict(ctx, LocalCliRunner.PROVIDER_CODEX),
+                    )
+                    failStartupSession(session, reason)
+                    return errorJson(CODE_LOGIN_FAILED, reason)
+                }
+                is RpcReadEvent.Response -> startEv.payload
+            }
+            if (isRpcErrorResponse(startResp)) {
+                val reason = "account/login/start 错误：${classifyRpcErrorReason(startResp)}"
+                failStartupSession(session, reason)
+                return errorJson(CODE_LOGIN_FAILED, reason)
             }
 
             val result = startResp.optJSONObject("result")
-            val loginId = result?.optString("loginId", "").orEmpty()
-            val url = result?.optString("verificationUrl", "").orEmpty()
+            val loginId = result?.optString("loginId", "").orEmpty().trim()
+            val rawUrl = result?.optString("verificationUrl", "").orEmpty()
                 .ifBlank { result?.optString("authUrl", "").orEmpty() }
-            val userCode = result?.optString("userCode", "").orEmpty()
-            if (url.isBlank() || userCode.isBlank()) {
-                killProcessAndGroup(proc)
-                return errorJson(CODE_BAD_OUTPUT, "account/login/start 未返回 verificationUrl 或 userCode")
+            val validUrl = validateCodexAuthUrl(rawUrl)
+            val userCode = result?.optString("userCode", "").orEmpty().trim()
+            if (validUrl == null || userCode.isBlank()) {
+                failStartupSession(session, "account/login/start 未返回有效验证链接或设备码")
+                return errorJson(CODE_BAD_OUTPUT, "account/login/start 未返回有效验证链接或设备码")
             }
 
-            val session = LoginSession(
-                provider = LocalCliRunner.PROVIDER_CODEX,
-                process = proc,
-                startedAtMs = startedAt,
-                deadlineMs = deadline,
-                loginId = loginId,
-                url = url,
-                userCode = userCode,
-                stdinWriter = writer,
-            ).apply {
-                detail = "请在浏览器打开验证链接并输入验证码"
-                synchronized(stderrHead) {
-                    if (stderrHead.isNotEmpty()) appendStderr(stderrHead.toString())
+            // 严格核对会话身份、取消状态及进程存活后再切入 ACTIVE；已退出绝不报 ok=true
+            var activateError: String? = null
+            synchronized(stateLock) {
+                synchronized(session.lock) {
+                    when {
+                        sessions[LocalCliRunner.PROVIDER_CODEX] !== session || session.cancelled || session.phase != Phase.STARTING -> {
+                            activateError = "登录会话已取消或被新会话取代"
+                        }
+                        session.eofSeen || !proc.isAlive -> {
+                            activateError = "codex 登录进程已提前退出"
+                        }
+                        else -> {
+                            session.loginId = loginId
+                            session.url = validUrl
+                            session.userCode = userCode
+                            session.detail = "请在浏览器打开验证链接并输入验证码"
+                            session.phase = Phase.ACTIVE
+                        }
+                    }
                 }
             }
-            sessionRef.set(session)
-            synchronized(stateLock) {
-                sessions[LocalCliRunner.PROVIDER_CODEX] = session
+
+            if (activateError != null) {
+                failStartupSession(session, activateError!!)
+                return errorJson(CODE_LOGIN_FAILED, activateError!!)
             }
-            if (!proc.isAlive && session.state == STATE_PENDING && !session.cancelled.get()) {
-                val exit = runCatching { proc.exitValue() }.getOrDefault(-1)
-                finishSession(session, STATE_FAILED, session.stderrSummary().ifBlank { "codex app-server 提前退出 (exit=$exit)" })
-            } else {
-                startWatchdog(session)
-            }
-            Log.i(TAG, "codex startLogin 已就绪 (loginId=${loginId.take(8)}...)")
+
+            session.clearStartupCancelHooks()
+            session.bindingLatch.countDown()
+            startWatchdog(session)
+            Log.i(TAG, "codex startLogin 已就绪")
 
             return JSONObject()
                 .put("ok", true)
                 .put("loginId", loginId)
-                .put("url", url)
+                .put("url", validUrl)
                 .put("userCode", userCode)
                 .toString()
         } catch (t: Throwable) {
-            killProcessAndGroup(proc)
-            tOut.interrupt()
+            failStartupSession(session, "codex 启动登录异常")
             throw t
+        } finally {
+            // 确保 tOut 绝不会永久阻塞在 bindingLatch 上
+            session.bindingLatch.countDown()
         }
     }
 
     private fun logoutCodex(ctx: Context): String {
-        val pb = createProotProcessBuilder(ctx, listOf("/opt/codex", "app-server", "--stdio"))
+        val pb = LocalCliRunner.createProotProcessBuilder(ctx, listOf("/opt/codex", "app-server", "--stdio"))
             ?: return errorJson(CODE_NOT_INSTALLED, "缺少 proot 原生库")
 
         var proc: Process? = null
+        var verifiedPgrp = -1
+        var tOut: Thread? = null
+        var tErr: Thread? = null
         try {
             val p = pb.start()
             proc = p
+            verifiedPgrp = LocalCliRunner.probeIsolatedPgrp(p)
             val stderrBuf = ByteArrayOutputStream()
-            startDrainThread(p.errorStream, stderrBuf, MAX_STDERR_BYTES, "codex-logout-err")
+            tErr = startDrainThread(p.errorStream, stderrBuf, MAX_STDERR_BYTES, "codex-logout-err")
 
             val writer = BufferedWriter(OutputStreamWriter(p.outputStream, Charsets.UTF_8))
-            val reader = BufferedReader(InputStreamReader(p.inputStream, Charsets.UTF_8))
+            val initFuture = CompletableFuture<RpcReadEvent>()
+            val logoutFuture = CompletableFuture<RpcReadEvent>()
 
-            val initFuture = CompletableFuture<JSONObject?>()
-            val logoutFuture = CompletableFuture<JSONObject?>()
-
-            Thread({
+            tOut = Thread({
+                val lineReader = BoundedLineReader(p.inputStream, MAX_JSONL_FRAME_BYTES)
                 try {
                     while (true) {
-                        val line = reader.readLine() ?: break
-                        val trimmed = line.trim()
-                        if (!trimmed.startsWith("{")) continue
-                        val obj = runCatching { JSONObject(trimmed) }.getOrNull() ?: continue
-                        val id = obj.optInt("id", -1)
-                        if (id == 1 && !initFuture.isDone) {
-                            initFuture.complete(obj)
-                        } else if (id == 2 && !logoutFuture.isDone) {
-                            logoutFuture.complete(obj)
-                            break
+                        when (val res = lineReader.readLine()) {
+                            is BoundedLineResult.Line -> {
+                                val obj = parseJsonObjectOrNull(res.text) ?: continue
+                                if (!isRpcResponse(obj)) continue
+                                val id = exactIntId(obj) ?: continue
+                                if (id == 1 && !initFuture.isDone) {
+                                    initFuture.complete(RpcReadEvent.Response(obj))
+                                } else if (id == 2 && !logoutFuture.isDone) {
+                                    logoutFuture.complete(RpcReadEvent.Response(obj))
+                                    break
+                                }
+                            }
+                            BoundedLineResult.FrameTooLarge -> {
+                                initFuture.complete(RpcReadEvent.FrameTooLarge)
+                                logoutFuture.complete(RpcReadEvent.FrameTooLarge)
+                                break
+                            }
+                            BoundedLineResult.Eof -> {
+                                initFuture.complete(RpcReadEvent.Eof)
+                                logoutFuture.complete(RpcReadEvent.Eof)
+                                break
+                            }
+                            is BoundedLineResult.IoError -> {
+                                initFuture.complete(RpcReadEvent.IoFailed)
+                                logoutFuture.complete(RpcReadEvent.IoFailed)
+                                break
+                            }
                         }
                     }
-                } catch (_: Throwable) {
                 } finally {
-                    if (!initFuture.isDone) initFuture.complete(null)
-                    if (!logoutFuture.isDone) logoutFuture.complete(null)
+                    initFuture.complete(RpcReadEvent.Eof)
+                    logoutFuture.complete(RpcReadEvent.Eof)
                 }
             }, "codex-logout-out").apply {
                 isDaemon = true
@@ -750,30 +1254,35 @@ object LocalAuthManager {
             }
 
             writeJsonRpcLine(writer, buildInitializeRequest(1))
-            val initResp = runCatching {
-                initFuture.get(LOGOUT_TIMEOUT_SEC, TimeUnit.SECONDS)
-            }.getOrNull()
+            val initEv = runCatching { initFuture.get(LOGOUT_TIMEOUT_SEC, TimeUnit.SECONDS) }.getOrNull()
                 ?: return errorJson(CODE_TIMEOUT, "codex initialize 超时")
-
-            if (initResp.has("error") && !initResp.isNull("error")) {
-                return errorJson(CODE_LOGOUT_FAILED, extractRpcError(initResp))
+            val initResp = when (initEv) {
+                is RpcReadEvent.Response -> initEv.payload
+                RpcReadEvent.FrameTooLarge -> return errorJson(CODE_BAD_OUTPUT, "codex initialize 响应帧超过上限")
+                RpcReadEvent.Eof, RpcReadEvent.IoFailed, RpcReadEvent.Cancelled ->
+                    return errorJson(CODE_LOGOUT_FAILED, "codex app-server 提前退出")
+            }
+            if (isRpcErrorResponse(initResp)) {
+                return errorJson(CODE_LOGOUT_FAILED, classifyRpcErrorReason(initResp))
             }
 
             writeJsonRpcLine(writer, buildInitializedNotification())
-            // 按 ClientRequest schema：account/logout 的 params 为 null / 可省略
             val logoutReq = JSONObject()
                 .put("jsonrpc", "2.0")
                 .put("id", 2)
                 .put("method", "account/logout")
             writeJsonRpcLine(writer, logoutReq)
 
-            val logoutResp = runCatching {
-                logoutFuture.get(LOGOUT_TIMEOUT_SEC, TimeUnit.SECONDS)
-            }.getOrNull()
+            val logoutEv = runCatching { logoutFuture.get(LOGOUT_TIMEOUT_SEC, TimeUnit.SECONDS) }.getOrNull()
                 ?: return errorJson(CODE_TIMEOUT, "account/logout 超时")
-
-            if (logoutResp.has("error") && !logoutResp.isNull("error")) {
-                return errorJson(CODE_LOGOUT_FAILED, extractRpcError(logoutResp))
+            val logoutResp = when (logoutEv) {
+                is RpcReadEvent.Response -> logoutEv.payload
+                RpcReadEvent.FrameTooLarge -> return errorJson(CODE_BAD_OUTPUT, "account/logout 响应帧超过上限")
+                RpcReadEvent.Eof, RpcReadEvent.IoFailed, RpcReadEvent.Cancelled ->
+                    return errorJson(CODE_LOGOUT_FAILED, "codex app-server 提前退出")
+            }
+            if (isRpcErrorResponse(logoutResp)) {
+                return errorJson(CODE_LOGOUT_FAILED, classifyRpcErrorReason(logoutResp))
             }
 
             Log.i(TAG, "codex logout 完成")
@@ -782,160 +1291,240 @@ object LocalAuthManager {
                 .put("detail", "codex 已退出登录")
                 .toString()
         } finally {
-            proc?.let { killProcessAndGroup(it) }
+            LocalCliRunner.runUninterruptibly {
+                proc?.let { p ->
+                    LocalCliRunner.killProcessAndGroup(p, verifiedPgrp)
+                    LocalCliRunner.closeProcessPipes(p)
+                    LocalCliRunner.waitProcessQuietly(p, 1000L)
+                }
+                LocalCliRunner.joinThreadQuietly(tOut, 500L)
+                LocalCliRunner.joinThreadQuietly(tErr, 300L)
+            }
         }
     }
 
     // ───────────────────────────── agy-local 实现 ─────────────────────────────
 
     private fun checkAgyStatus(ctx: Context): String {
-        if (!hasProotBinaries(ctx)) {
-            return statusJson(installed = true, loggedIn = false, detail = "缺少 proot 原生库")
+        if (!LocalCliRunner.hasProotBinaries(ctx)) {
+            return statusJson(installed = true, authState = AUTH_STATE_UNKNOWN, detail = "缺少 proot 原生库，无法校验登录状态")
         }
         val res = runProotCommand(
             ctx = ctx,
             guestArgs = listOf("/usr/local/bin/agy", "login", "--status"),
             timeoutSec = STATUS_TIMEOUT_SEC,
         )
+        val ownershipConflict = hasCredentialOwnershipConflict(ctx, LocalCliRunner.PROVIDER_AGY)
         if (!res.ok) {
-            val msg = if (res.timedOut) {
-                "agy login --status 超时"
-            } else {
-                res.launchError.ifBlank { "执行 agy login --status 失败" }
+            val msg = when {
+                res.timedOut -> "agy 状态检查超时"
+                ownershipConflict -> CREDENTIAL_OWNER_CONFLICT_MSG
+                else -> "执行 agy 状态检查失败"
             }
-            return statusJson(installed = true, loggedIn = false, detail = msg)
+            return statusJson(installed = true, authState = AUTH_STATE_UNKNOWN, detail = msg)
         }
-        return if (res.exitCode == 0) {
-            val info = sanitizeStatusLine(res.stdout).ifBlank { "已登录" }
-            statusJson(installed = true, loggedIn = true, detail = info)
-        } else {
-            val detail = sanitizeErrorSnippet(res.stderr.ifBlank { res.stdout })
-                .ifBlank { "未登录 (exit=${res.exitCode})" }
-            statusJson(installed = true, loggedIn = false, detail = detail)
+        if (res.exitCode == 0) {
+            if (looksNotLoggedInText(res.stdout)) {
+                return statusJson(installed = true, authState = AUTH_STATE_NOT_LOGGED_IN, detail = "未登录")
+            }
+            return statusJson(installed = true, authState = AUTH_STATE_LOGGED_IN, detail = "已登录")
         }
+        val combined = res.stderr.ifBlank { res.stdout }
+        if (looksNotLoggedInText(combined)) {
+            return statusJson(installed = true, authState = AUTH_STATE_NOT_LOGGED_IN, detail = "未登录")
+        }
+        val detail = classifyCliErrorReason(
+            rawText = combined,
+            exitCode = res.exitCode,
+            defaultReason = "无法确认 agy 登录状态",
+            ownershipConflict = ownershipConflict,
+        )
+        return statusJson(installed = true, authState = AUTH_STATE_UNKNOWN, detail = detail)
     }
 
-    private fun startAgyLogin(ctx: Context): String {
-        val pb = createProotProcessBuilder(ctx, listOf("/usr/local/bin/agy", "login", "--no-browser"))
-            ?: return errorJson(CODE_NOT_INSTALLED, "缺少 proot 原生库")
-
-        val startedAt = System.currentTimeMillis()
-        val deadline = startedAt + LOGIN_TIMEOUT_MS
-        val proc = pb.start()
-        val urlFuture = CompletableFuture<String?>()
-        val sessionRef = java.util.concurrent.atomic.AtomicReference<LoginSession?>(null)
-        val diagTail = StringBuilder()
-
-        fun scanLineForUrl(line: String, isStderr: Boolean) {
-            val m = URL_REGEX.find(line)
-            if (m != null && !urlFuture.isDone) {
-                val cleaned = m.value.trimEnd(')', ']', '.', ',', ';')
-                urlFuture.complete(cleaned)
+    private fun startAgyLogin(ctx: Context, session: LoginSession): String {
+        val pb = LocalCliRunner.createProotProcessBuilder(ctx, listOf("/usr/local/bin/agy", "login", "--no-browser"))
+            ?: run {
+                failStartupSession(session, "缺少 proot 原生库")
+                return errorJson(CODE_NOT_INSTALLED, "缺少 proot 原生库")
             }
-            if (isStderr) {
-                val s = sessionRef.get()
-                if (s != null) {
-                    s.appendStderr(line)
-                } else {
-                    synchronized(diagTail) {
-                        if (diagTail.length < 4096) {
-                            if (diagTail.isNotEmpty()) diagTail.append('\n')
-                            diagTail.append(line.take(512))
+
+        if (!isSessionStillStarting(session)) {
+            return errorJson(CODE_LOGIN_FAILED, "登录会话已取消或被新会话取代")
+        }
+
+        val proc = try {
+            pb.start()
+        } catch (t: Throwable) {
+            Log.e(TAG, "agy proot 启动异常: ${t.javaClass.simpleName}")
+            failStartupSession(session, "proot 启动失败")
+            return errorJson(CODE_LOGIN_FAILED, "proot 启动失败")
+        }
+        val verifiedPgrp = LocalCliRunner.probeIsolatedPgrp(proc)
+        if (!session.attachProcess(proc, verifiedPgrp, stream = proc.outputStream)) {
+            LocalCliRunner.runUninterruptibly {
+                LocalCliRunner.killProcessAndGroup(proc, verifiedPgrp)
+                LocalCliRunner.closeProcessPipes(proc)
+                LocalCliRunner.waitProcessQuietly(proc, 1000L)
+            }
+            return errorJson(CODE_LOGIN_FAILED, "登录会话已取消或被新会话取代")
+        }
+
+        val urlFuture = CompletableFuture<UrlWaitEvent>()
+        session.registerStartupCancelHook {
+            urlFuture.complete(UrlWaitEvent.Cancelled)
+        }
+
+        fun scanAgyStream(input: InputStream, isStderr: Boolean) {
+            val buf = CharArray(2048)
+            val rolling = StringBuilder()
+            val pendingUrlRef = AtomicReference<String?>(null)
+            val pendingUrlSeq = AtomicLong(0L)
+            try {
+                InputStreamReader(input, Charsets.UTF_8).use { reader ->
+                    while (true) {
+                        val n = reader.read(buf)
+                        if (n < 0) break
+                        if (n == 0) continue
+                        val chunk = String(buf, 0, n)
+                        val cleanChunk = stripAnsiAndControls(chunk)
+                        if (isStderr) {
+                            session.appendStderrInternal(cleanChunk)
+                        }
+                        if (!urlFuture.isDone) {
+                            rolling.append(cleanChunk)
+                            if (rolling.length > MAX_AGY_SCAN_BUFFER_CHARS) {
+                                rolling.delete(0, rolling.length - MAX_AGY_SCAN_BUFFER_CHARS)
+                            }
+                            val text = rolling.toString()
+                            val matches = URL_CANDIDATE_REGEX.findAll(text).toList()
+                            for (m in matches) {
+                                val raw = m.value
+                                val atEndOfBuffer = (m.range.last + 1) >= text.length
+                                val valid = validateAgyAuthUrl(raw) ?: continue
+                                if (!atEndOfBuffer) {
+                                    // URL 后已有空白/换行或结束分隔符，确认完整
+                                    urlFuture.complete(UrlWaitEvent.Found(valid))
+                                    break
+                                } else {
+                                    // 无换行提示场景：短静默防截断后提交
+                                    pendingUrlRef.set(valid)
+                                    val seq = pendingUrlSeq.incrementAndGet()
+                                    Thread({
+                                        runCatching { Thread.sleep(AGY_URL_SETTLE_MS) }
+                                        if (!urlFuture.isDone && pendingUrlSeq.get() == seq) {
+                                            pendingUrlRef.get()?.let { settled ->
+                                                urlFuture.complete(UrlWaitEvent.Found(settled))
+                                            }
+                                        }
+                                    }, "agy-url-settle").apply {
+                                        isDaemon = true
+                                        start()
+                                    }
+                                }
+                            }
                         }
                     }
                 }
+            } catch (_: Throwable) {
+            } finally {
+                // 流结束时若有待定无换行 URL，立即释放（后续仍会校验进程是否存活）
+                if (!urlFuture.isDone) {
+                    pendingUrlRef.get()?.let { settled ->
+                        urlFuture.complete(UrlWaitEvent.Found(settled))
+                    }
+                }
             }
         }
 
-        val tOut = Thread({
-            try {
-                BufferedReader(InputStreamReader(proc.inputStream, Charsets.UTF_8)).use { br ->
-                    while (true) {
-                        val line = br.readLine() ?: break
-                        scanLineForUrl(line, isStderr = false)
-                    }
-                }
-            } catch (_: Throwable) {
-            }
-        }, "agy-login-out").apply {
+        val tOut = Thread({ scanAgyStream(proc.inputStream, isStderr = false) }, "agy-login-out").apply {
+            isDaemon = true
+            start()
+        }
+        val tErr = Thread({ scanAgyStream(proc.errorStream, isStderr = true) }, "agy-login-err").apply {
             isDaemon = true
             start()
         }
 
-        val tErr = Thread({
-            try {
-                BufferedReader(InputStreamReader(proc.errorStream, Charsets.UTF_8)).use { br ->
-                    while (true) {
-                        val line = br.readLine() ?: break
-                        scanLineForUrl(line, isStderr = true)
-                    }
-                }
-            } catch (_: Throwable) {
-            }
-        }, "agy-login-err").apply {
-            isDaemon = true
-            start()
-        }
-
-        // 若进程在吐出 URL 前提前退出，立刻解除等待
+        // 进程退出监听：启动期提前退出立刻解除等待；活跃期未提交码提前退出立刻标记失败
         Thread({
             runCatching { proc.waitFor() }
-            tOut.join(300)
-            tErr.join(300)
-            if (!urlFuture.isDone) {
-                urlFuture.complete(null)
+            LocalCliRunner.joinThreadQuietly(tOut, 300L)
+            LocalCliRunner.joinThreadQuietly(tErr, 300L)
+            synchronized(session.lock) {
+                session.eofSeen = true
             }
-            val s = sessionRef.get()
-            if (s != null && s.state == STATE_PENDING && !s.cancelled.get() && !s.codeSubmitted.get()) {
+            urlFuture.complete(UrlWaitEvent.Eof)
+            val shouldFail = synchronized(session.lock) {
+                session.phase == Phase.ACTIVE && !session.cancelled && !session.codeSubmitted && !session.awaitingVerify
+            }
+            if (shouldFail) {
                 val exit = runCatching { proc.exitValue() }.getOrDefault(-1)
-                val err = s.stderrSummary().ifBlank { "agy 登录进程提前退出 (exit=$exit)" }
-                finishSession(s, STATE_FAILED, err)
+                val reason = classifyCliErrorReason(
+                    rawText = session.rawStderrInternal(),
+                    exitCode = if (exit >= 0) exit else null,
+                    defaultReason = "agy 登录进程提前退出",
+                    ownershipConflict = hasCredentialOwnershipConflict(ctx, LocalCliRunner.PROVIDER_AGY),
+                )
+                finishSession(session, STATE_FAILED, reason)
             }
         }, "agy-login-wait").apply {
             isDaemon = true
             start()
         }
 
-        val url = runCatching {
-            urlFuture.get(STARTUP_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-        }.getOrNull()
-
-        if (url.isNullOrBlank()) {
-            killProcessAndGroup(proc)
-            tErr.join(200)
-            val err = synchronized(diagTail) { sanitizeErrorSnippet(diagTail.toString()) }
-            val msg = if (err.isNotEmpty()) {
-                "获取 agy 授权链接失败: $err"
-            } else {
-                "获取 agy 授权链接超时或进程提前退出"
+        val urlEv = runCatching { urlFuture.get(STARTUP_TIMEOUT_MS, TimeUnit.MILLISECONDS) }.getOrNull()
+        val url = when (urlEv) {
+            is UrlWaitEvent.Found -> urlEv.url
+            UrlWaitEvent.Cancelled -> {
+                failStartupSession(session, "登录已取消")
+                return errorJson(CODE_LOGIN_FAILED, "登录已取消")
             }
-            return errorJson(CODE_LOGIN_FAILED, msg)
-        }
-
-        val session = LoginSession(
-            provider = LocalCliRunner.PROVIDER_AGY,
-            process = proc,
-            startedAtMs = startedAt,
-            deadlineMs = deadline,
-            url = url,
-            stdinStream = proc.outputStream,
-        ).apply {
-            detail = "请在浏览器完成授权并粘贴授权码"
-            synchronized(diagTail) {
-                if (diagTail.isNotEmpty()) appendStderr(diagTail.toString())
+            UrlWaitEvent.Eof -> {
+                LocalCliRunner.joinThreadQuietly(tErr, 200L)
+                val reason = classifyCliErrorReason(
+                    rawText = session.rawStderrInternal(),
+                    exitCode = runCatching { if (!proc.isAlive) proc.exitValue() else null }.getOrNull(),
+                    defaultReason = "获取 agy 授权链接失败（进程提前退出）",
+                    ownershipConflict = hasCredentialOwnershipConflict(ctx, LocalCliRunner.PROVIDER_AGY),
+                )
+                failStartupSession(session, reason)
+                return errorJson(CODE_LOGIN_FAILED, reason)
+            }
+            null -> {
+                failStartupSession(session, "获取 agy 授权链接超时")
+                return errorJson(CODE_TIMEOUT, "获取 agy 授权链接超时")
             }
         }
-        sessionRef.set(session)
+
+        // 严格核对会话身份、取消状态与进程存活：已退出绝不报 ok=true
+        var activateError: String? = null
         synchronized(stateLock) {
-            sessions[LocalCliRunner.PROVIDER_AGY] = session
+            synchronized(session.lock) {
+                when {
+                    sessions[LocalCliRunner.PROVIDER_AGY] !== session || session.cancelled || session.phase != Phase.STARTING -> {
+                        activateError = "登录会话已取消或被新会话取代"
+                    }
+                    session.eofSeen || !proc.isAlive -> {
+                        activateError = "agy 登录进程已提前退出"
+                    }
+                    else -> {
+                        session.url = url
+                        session.detail = "请在浏览器完成授权并粘贴授权码"
+                        session.phase = Phase.ACTIVE
+                    }
+                }
+            }
         }
-        if (!proc.isAlive && session.state == STATE_PENDING && !session.cancelled.get()) {
-            val exit = runCatching { proc.exitValue() }.getOrDefault(-1)
-            finishSession(session, STATE_FAILED, session.stderrSummary().ifBlank { "agy 登录进程提前退出 (exit=$exit)" })
-        } else {
-            startWatchdog(session)
+
+        if (activateError != null) {
+            failStartupSession(session, activateError!!)
+            return errorJson(CODE_LOGIN_FAILED, activateError!!)
         }
-        Log.i(TAG, "agy startLogin 已获取授权链接")
+
+        session.clearStartupCancelHooks()
+        startWatchdog(session)
+        Log.i(TAG, "agy startLogin 已获取有效授权链接")
 
         return JSONObject()
             .put("ok", true)
@@ -949,25 +1538,40 @@ object LocalAuthManager {
             guestArgs = listOf("/usr/local/bin/agy", "logout"),
             timeoutSec = LOGOUT_TIMEOUT_SEC,
         )
+        val ownershipConflict = hasCredentialOwnershipConflict(ctx, LocalCliRunner.PROVIDER_AGY)
         if (!res.ok) {
             val code = if (res.timedOut) CODE_TIMEOUT else CODE_LOGOUT_FAILED
-            val msg = if (res.timedOut) "agy logout 超时" else res.launchError.ifBlank { "agy logout 执行失败" }
+            val msg = when {
+                res.timedOut -> "agy logout 超时"
+                ownershipConflict -> CREDENTIAL_OWNER_CONFLICT_MSG
+                else -> "agy logout 执行失败"
+            }
             return errorJson(code, msg)
         }
         return if (res.exitCode == 0) {
             Log.i(TAG, "agy logout 完成")
             JSONObject()
                 .put("ok", true)
-                .put("detail", sanitizeStatusLine(res.stdout).ifBlank { "agy 已退出登录" })
+                .put("detail", "agy 已退出登录")
                 .toString()
         } else {
-            val err = sanitizeErrorSnippet(res.stderr.ifBlank { res.stdout })
-                .ifBlank { "agy logout 失败 (exit=${res.exitCode})" }
+            val err = classifyCliErrorReason(
+                rawText = res.stderr.ifBlank { res.stdout },
+                exitCode = res.exitCode,
+                defaultReason = "agy logout 失败",
+                ownershipConflict = ownershipConflict,
+            )
             errorJson(CODE_LOGOUT_FAILED, err)
         }
     }
 
     // ───────────────────────────── 会话生命周期与超时清理 ─────────────────────────────
+
+    private fun isSessionStillStarting(session: LoginSession): Boolean = synchronized(stateLock) {
+        synchronized(session.lock) {
+            sessions[session.provider] === session && !session.cancelled && session.phase == Phase.STARTING
+        }
+    }
 
     private fun startWatchdog(session: LoginSession) {
         Thread({
@@ -975,9 +1579,12 @@ object LocalAuthManager {
             val finishedEarly = runCatching {
                 session.doneLatch.await(waitMs, TimeUnit.MILLISECONDS)
             }.getOrDefault(true)
-            if (!finishedEarly && session.state == STATE_PENDING && !session.cancelled.get()) {
-                Log.w(TAG, "${session.provider} 登录会话超时（10 分钟），终止进程")
-                finishSession(session, STATE_FAILED, "登录超时（超过 10 分钟）")
+            if (!finishedEarly) {
+                val snap = session.snapshot()
+                if (snap.phase != Phase.TERMINAL && !snap.cancelled) {
+                    Log.w(TAG, "${session.provider} 登录会话超时（10 分钟），终止进程")
+                    finishSession(session, STATE_FAILED, "登录超时（超过 10 分钟）")
+                }
             }
         }, "local-auth-watchdog-${session.provider}").apply {
             isDaemon = true
@@ -985,53 +1592,118 @@ object LocalAuthManager {
         }
     }
 
-    private fun cleanupExistingSession(provider: String, markCancelled: Boolean, reason: String): Boolean {
-        val old = synchronized(stateLock) { sessions[provider] } ?: return false
-        val wasActive = old.state == STATE_PENDING || old.process.isAlive
-        if (markCancelled) {
-            old.cancelled.set(true)
+    private fun cancelSession(session: LoginSession, reason: String): Boolean {
+        var wasActive = false
+        var shouldSendCodexCancel = false
+        var cancelLoginId = ""
+        var cancelWriter: BufferedWriter? = null
+
+        synchronized(session.lock) {
+            wasActive = session.phase != Phase.TERMINAL || session.process?.isAlive == true
+            session.cancelled = true
+            if (session.phase != Phase.TERMINAL) {
+                session.phase = Phase.TERMINAL
+                session.state = STATE_FAILED
+                session.detail = reason
+            }
+            if (session.provider == LocalCliRunner.PROVIDER_CODEX &&
+                session.process?.isAlive == true &&
+                session.loginId.isNotEmpty() &&
+                session.stdinWriter != null
+            ) {
+                shouldSendCodexCancel = true
+                cancelLoginId = session.loginId
+                cancelWriter = session.stdinWriter
+            }
         }
-        // codex 尝试优雅发一次 account/login/cancel（非阻塞，失败忽略）
-        if (provider == LocalCliRunner.PROVIDER_CODEX && old.process.isAlive && old.loginId.isNotEmpty()) {
-            old.stdinWriter?.let { w ->
+
+        // 唤醒所有启动期等待者
+        session.fireStartupCancelHooks()
+
+        // codex 尝试在短超时独立线程内发一次 account/login/cancel（绝不因管道满阻塞 cancelLogin）
+        if (shouldSendCodexCancel && cancelWriter != null) {
+            val w = cancelWriter!!
+            val cancelThread = Thread({
                 runCatching {
                     val cancelReq = JSONObject()
                         .put("jsonrpc", "2.0")
                         .put("id", 99)
                         .put("method", "account/login/cancel")
-                        .put("params", JSONObject().put("loginId", old.loginId))
-                    synchronized(old.writeLock) {
+                        .put("params", JSONObject().put("loginId", cancelLoginId))
+                    synchronized(session.writeLock) {
                         writeJsonRpcLine(w, cancelReq)
                     }
                 }
+            }, "codex-cancel-rpc").apply {
+                isDaemon = true
+                start()
             }
+            LocalCliRunner.joinThreadQuietly(cancelThread, CANCEL_RPC_GRACE_MS)
         }
-        if (wasActive || old.state == STATE_PENDING) {
-            old.state = STATE_FAILED
-            old.detail = reason
-        }
-        cleanupProcessOnly(old)
-        old.doneLatch.countDown()
+
+        cleanupProcessOnly(session)
+        session.doneLatch.countDown()
         return wasActive
     }
 
-    private fun finishSession(session: LoginSession, newState: String, detail: String) {
-        if (session.state == STATE_PENDING) {
-            session.state = newState
-            session.detail = detail
+    private fun failStartupSession(session: LoginSession, reason: String) {
+        finishSession(session, STATE_FAILED, reason)
+        // 启动自失败（非用户主动取消）时，如果仍是当前槽位则移除，避免残留失败态；用户取消则保留以供 poll 观察
+        synchronized(stateLock) {
+            val keepForCancel = synchronized(session.lock) { session.cancelled }
+            if (!keepForCancel && sessions[session.provider] === session) {
+                sessions.remove(session.provider)
+            }
         }
+    }
+
+    private fun finishSession(session: LoginSession, newState: String, detail: String): SessionSnapshot {
+        val snap = synchronized(session.lock) {
+            if (session.phase != Phase.TERMINAL) {
+                session.phase = Phase.TERMINAL
+                session.state = newState
+                session.detail = detail
+            }
+            SessionSnapshot(
+                phase = session.phase,
+                state = session.state,
+                detail = session.detail,
+                cancelled = session.cancelled,
+                codeSubmitted = session.codeSubmitted,
+                awaitingVerify = session.awaitingVerify,
+            )
+        }
+        session.fireStartupCancelHooks()
         cleanupProcessOnly(session)
         session.doneLatch.countDown()
+        return snap
     }
 
+    /**
+     * 强制终止顺序：先杀隔离进程组与进程，再关闭所有管道，最后等待回收并标记 cleanedUp=true。
+     */
     private fun cleanupProcessOnly(session: LoginSession) {
-        if (!session.cleanedUp.compareAndSet(false, true)) return
-        runCatching { session.stdinWriter?.close() }
-        runCatching { session.stdinStream?.close() }
-        killProcessAndGroup(session.process)
+        synchronized(session.cleanupLock) {
+            val (proc, pgrp) = session.processSnapshot()
+            if (proc == null) return
+            if (session.cleanedUp.get() && !proc.isAlive) return
+            LocalCliRunner.runUninterruptibly {
+                // 1. 先杀进程组和进程（解除潜在管道写阻塞）
+                LocalCliRunner.killProcessAndGroup(proc, pgrp)
+                // 2. 再关闭所有进程管道与包装流
+                LocalCliRunner.closeProcessPipes(proc)
+                val (writer, stream) = synchronized(session.lock) { session.stdinWriter to session.stdinStream }
+                runCatching { stream?.close() }
+                runCatching { writer?.close() }
+                // 3. 短等回收
+                LocalCliRunner.waitProcessQuietly(proc, 1000L)
+                // 4. 清理完成后再置位
+                session.cleanedUp.set(true)
+            }
+        }
     }
 
-    // ───────────────────────────── proot 进程工具 ─────────────────────────────
+    // ───────────────────────────── proot 命令执行与凭据诊断 ─────────────────────────────
 
     private fun isSupportedProvider(provider: String): Boolean =
         provider == LocalCliRunner.PROVIDER_CODEX || provider == LocalCliRunner.PROVIDER_AGY
@@ -1050,91 +1722,75 @@ object LocalAuthManager {
         return rel.isNotEmpty() && rootfs.isDirectory && File(rootfs, rel).isFile
     }
 
-    private fun hasProotBinaries(ctx: Context): Boolean {
-        val nativeLibDir = File(ctx.applicationInfo.nativeLibraryDir)
-        return File(nativeLibDir, "libproot.so").isFile &&
-            File(nativeLibDir, "libproot-loader.so").isFile
-    }
+    private const val CREDENTIAL_OWNER_CONFLICT_MSG =
+        "凭据目录属主与当前应用 UID 不一致（可能曾混用 su 运行），请重置凭据目录属主"
 
-    private fun ensureRuntimeDirs(rootfs: File, prootTmp: File, prootL2s: File) {
-        prootTmp.mkdirs()
-        prootL2s.mkdirs()
-        File(rootfs, "proc").mkdirs()
-        File(rootfs, "dev").mkdirs()
-        File(rootfs, "tmp").mkdirs()
-        File(rootfs, "root").mkdirs()
-        File(rootfs, "system").mkdirs()
-        File(rootfs, "apex").mkdirs()
-    }
-
-    private fun createProotProcessBuilder(ctx: Context, guestArgs: List<String>): ProcessBuilder? {
-        val rtDir = LocalCliRunner.runtimeDir(ctx)
-        val rootfs = LocalCliRunner.rootfsDir(ctx)
-        val prootTmp = File(rtDir, PROOT_TMP_DIR_NAME)
-        val prootL2s = File(rtDir, PROOT_L2S_DIR_NAME)
-        val nativeLibDir = File(ctx.applicationInfo.nativeLibraryDir)
-        val prootBin = File(nativeLibDir, "libproot.so")
-        val loaderBin = File(nativeLibDir, "libproot-loader.so")
-        if (!prootBin.isFile || !loaderBin.isFile) {
-            return null
+    private fun hasCredentialOwnershipConflict(ctx: Context, provider: String): Boolean {
+        val appUid = android.os.Process.myUid()
+        val rootDir = File(LocalCliRunner.rootfsDir(ctx), "root")
+        val targets = when (provider) {
+            LocalCliRunner.PROVIDER_CODEX -> listOf(
+                rootDir,
+                File(rootDir, ".codex"),
+                File(rootDir, ".codex/auth.json"),
+            )
+            LocalCliRunner.PROVIDER_AGY -> listOf(
+                rootDir,
+                File(rootDir, ".gemini"),
+                File(rootDir, ".config/antigravity"),
+                File(rootDir, ".agy"),
+            )
+            else -> emptyList()
         }
-
-        ensureRuntimeDirs(rootfs, prootTmp, prootL2s)
-
-        val cmd = ArrayList<String>(16 + guestArgs.size).apply {
-            add(prootBin.absolutePath)
-            add("--kill-on-exit")
-            add("--link2symlink")
-            add("--sysvipc")
-            add("-L")
-            add("-0")
-            add("--rootfs=${rootfs.absolutePath}")
-            add("--cwd=/root")
-            add("-b"); add("/dev")
-            add("-b"); add("/proc")
-            add("-b"); add("/system")
-            add("-b"); add("/apex")
-            addAll(guestArgs)
+        for (target in targets) {
+            val st = runCatching { Os.lstat(target.absolutePath) }.getOrNull() ?: continue
+            if (st.st_uid != appUid) return true
+            if (target.isDirectory && target != rootDir) {
+                val children = runCatching { target.listFiles() }.getOrNull().orEmpty()
+                for (child in children.take(32)) {
+                    val cst = runCatching { Os.lstat(child.absolutePath) }.getOrNull() ?: continue
+                    if (cst.st_uid != appUid) return true
+                }
+            }
         }
-
-        return ProcessBuilder(cmd).apply {
-            val env = environment()
-            env["HOME"] = "/root"
-            env["PROOT_LOADER"] = loaderBin.absolutePath
-            env["LD_LIBRARY_PATH"] = nativeLibDir.absolutePath
-            env["PROOT_TMP_DIR"] = prootTmp.absolutePath
-            env["PROOT_L2S_DIR"] = prootL2s.absolutePath
-            env["SSL_CERT_FILE"] = "/etc/ssl/certs/ca-certificates.crt"
-            env["TMPDIR"] = "/tmp"
-        }
+        return false
     }
 
     private fun runProotCommand(ctx: Context, guestArgs: List<String>, timeoutSec: Long): CommandResult {
-        val pb = createProotProcessBuilder(ctx, guestArgs)
+        val pb = LocalCliRunner.createProotProcessBuilder(ctx, guestArgs)
             ?: return CommandResult(
                 ok = false,
                 exitCode = -1,
                 stdout = "",
                 stderr = "",
-                launchError = "缺少 proot 原生库",
+                launchFailed = true,
             )
 
         var proc: Process? = null
+        var verifiedPgrp = -1
+        var tOut: Thread? = null
+        var tErr: Thread? = null
+        var normalExit = false
         try {
             val p = pb.start()
             proc = p
+            verifiedPgrp = LocalCliRunner.probeIsolatedPgrp(p)
             runCatching { p.outputStream.close() }
 
             val stdoutBuf = ByteArrayOutputStream()
             val stderrBuf = ByteArrayOutputStream()
-            val tOut = startDrainThread(p.inputStream, stdoutBuf, MAX_STDOUT_BYTES, "local-auth-out")
-            val tErr = startDrainThread(p.errorStream, stderrBuf, MAX_STDERR_BYTES, "local-auth-err")
+            tOut = startDrainThread(p.inputStream, stdoutBuf, MAX_STDOUT_BYTES, "local-auth-out")
+            tErr = startDrainThread(p.errorStream, stderrBuf, MAX_STDERR_BYTES, "local-auth-err")
 
             val finished = p.waitFor(timeoutSec, TimeUnit.SECONDS)
             if (!finished) {
-                killProcessAndGroup(p)
-                tOut.join(500)
-                tErr.join(500)
+                LocalCliRunner.runUninterruptibly {
+                    LocalCliRunner.killProcessAndGroup(p, verifiedPgrp)
+                    LocalCliRunner.closeProcessPipes(p)
+                    LocalCliRunner.waitProcessQuietly(p, 1000L)
+                    LocalCliRunner.joinThreadQuietly(tOut, 500L)
+                    LocalCliRunner.joinThreadQuietly(tErr, 500L)
+                }
                 return CommandResult(
                     ok = false,
                     exitCode = -1,
@@ -1143,9 +1799,9 @@ object LocalAuthManager {
                     timedOut = true,
                 )
             }
-
-            tOut.join(1000)
-            tErr.join(1000)
+            normalExit = true
+            LocalCliRunner.joinThreadQuietly(tOut, 1000L)
+            LocalCliRunner.joinThreadQuietly(tErr, 1000L)
             return CommandResult(
                 ok = true,
                 exitCode = p.exitValue(),
@@ -1153,15 +1809,30 @@ object LocalAuthManager {
                 stderr = stderrBuf.toString(Charsets.UTF_8.name()),
             )
         } catch (t: Throwable) {
+            Log.w(TAG, "runProotCommand 异常: ${t.javaClass.simpleName}")
             return CommandResult(
                 ok = false,
                 exitCode = -1,
                 stdout = "",
                 stderr = "",
-                launchError = "proot 启动失败: ${t.message ?: t.javaClass.simpleName}",
+                launchFailed = true,
             )
         } finally {
-            proc?.let { if (it.isAlive) killProcessAndGroup(it) }
+            LocalCliRunner.runUninterruptibly {
+                proc?.let { p ->
+                    if (!normalExit || p.isAlive) {
+                        LocalCliRunner.killProcessAndGroup(p, verifiedPgrp)
+                    }
+                    LocalCliRunner.closeProcessPipes(p)
+                    if (!normalExit) {
+                        LocalCliRunner.waitProcessQuietly(p, 1000L)
+                    }
+                }
+                if (!normalExit) {
+                    LocalCliRunner.joinThreadQuietly(tOut, 300L)
+                    LocalCliRunner.joinThreadQuietly(tErr, 300L)
+                }
+            }
         }
     }
 
@@ -1176,7 +1847,8 @@ object LocalAuthManager {
             var total = 0
             while (true) {
                 val n = input.read(buf)
-                if (n <= 0) break
+                if (n < 0) break
+                if (n == 0) continue
                 if (total < maxBytes) {
                     val toWrite = minOf(n, maxBytes - total)
                     out.write(buf, 0, toWrite)
@@ -1190,26 +1862,128 @@ object LocalAuthManager {
         start()
     }
 
-    private fun extractPid(p: Process): Int {
-        runCatching {
-            val f = p.javaClass.getDeclaredField("pid")
-            f.isAccessible = true
-            return f.getInt(p)
+    // ───────────────────────────── 有界 JSONL 读取器 ─────────────────────────────
+
+    private class BoundedLineReader(
+        private val input: InputStream,
+        private val maxFrameBytes: Int,
+    ) {
+        private val chunk = ByteArray(8192)
+        private var pos = 0
+        private var limit = 0
+        private var eofReached = false
+
+        fun readLine(): BoundedLineResult {
+            val lineBuf = ByteArrayOutputStream(256)
+            while (true) {
+                if (pos >= limit) {
+                    if (eofReached) {
+                        return if (lineBuf.size() > 0) {
+                            BoundedLineResult.Line(decodeTrimmedCr(lineBuf.toByteArray()))
+                        } else {
+                            BoundedLineResult.Eof
+                        }
+                    }
+                    val n = try {
+                        input.read(chunk)
+                    } catch (t: Throwable) {
+                        return BoundedLineResult.IoError(t)
+                    }
+                    if (n < 0) {
+                        eofReached = true
+                        return if (lineBuf.size() > 0) {
+                            BoundedLineResult.Line(decodeTrimmedCr(lineBuf.toByteArray()))
+                        } else {
+                            BoundedLineResult.Eof
+                        }
+                    }
+                    if (n == 0) continue
+                    pos = 0
+                    limit = n
+                }
+
+                var nlIdx = -1
+                for (i in pos until limit) {
+                    if (chunk[i] == '\n'.code.toByte()) {
+                        nlIdx = i
+                        break
+                    }
+                }
+                if (nlIdx >= 0) {
+                    val pieceLen = nlIdx - pos
+                    if (lineBuf.size() + pieceLen > maxFrameBytes) {
+                        return BoundedLineResult.FrameTooLarge
+                    }
+                    if (pieceLen > 0) {
+                        lineBuf.write(chunk, pos, pieceLen)
+                    }
+                    pos = nlIdx + 1
+                    return BoundedLineResult.Line(decodeTrimmedCr(lineBuf.toByteArray()))
+                } else {
+                    val pieceLen = limit - pos
+                    if (lineBuf.size() + pieceLen > maxFrameBytes) {
+                        return BoundedLineResult.FrameTooLarge
+                    }
+                    lineBuf.write(chunk, pos, pieceLen)
+                    pos = limit
+                }
+            }
         }
-        val m = Regex("pid=(\\d+)").find(p.toString())
-        return m?.groupValues?.get(1)?.toIntOrNull() ?: -1
+
+        private fun decodeTrimmedCr(bytes: ByteArray): String {
+            var end = bytes.size
+            if (end > 0 && bytes[end - 1] == '\r'.code.toByte()) {
+                end--
+            }
+            return String(bytes, 0, end, Charsets.UTF_8)
+        }
     }
 
-    private fun killProcessAndGroup(p: Process) {
-        val pid = extractPid(p)
-        if (pid > 0) {
-            runCatching { Os.kill(-pid, OsConstants.SIGKILL) }
-            runCatching { Os.kill(pid, OsConstants.SIGKILL) }
-        }
-        runCatching { p.destroyForcibly() }
+    // ───────────────────────────── JSON-RPC 2.0 严格校验 ─────────────────────────────
+
+    private fun parseJsonObjectOrNull(line: String): JSONObject? {
+        val trimmed = line.trim()
+        if (!trimmed.startsWith("{")) return null
+        return runCatching { JSONObject(trimmed) }.getOrNull()
     }
 
-    // ───────────────────────────── JSON-RPC & 输出格式化 ─────────────────────────────
+    private fun isValidJsonRpcVersion(obj: JSONObject): Boolean =
+        !obj.has("jsonrpc") || obj.opt("jsonrpc") == "2.0"
+
+    private fun hasNonNullMethod(obj: JSONObject): Boolean =
+        obj.has("method") && !obj.isNull("method")
+
+    private fun exactIntId(obj: JSONObject): Int? {
+        if (!obj.has("id") || obj.isNull("id")) return null
+        return when (val raw = obj.opt("id")) {
+            is Int -> raw
+            is Long -> if (raw in Int.MIN_VALUE..Int.MAX_VALUE) raw.toInt() else null
+            else -> null
+        }
+    }
+
+    private fun isRpcErrorResponse(obj: JSONObject): Boolean {
+        if (!isValidJsonRpcVersion(obj) || hasNonNullMethod(obj)) return false
+        val hasError = obj.has("error") && !obj.isNull("error")
+        val hasNonNullResult = obj.has("result") && !obj.isNull("result")
+        return hasError && !hasNonNullResult
+    }
+
+    private fun isRpcResultResponse(obj: JSONObject): Boolean {
+        if (!isValidJsonRpcVersion(obj) || hasNonNullMethod(obj)) return false
+        val hasResult = obj.has("result")
+        val hasNonNullError = obj.has("error") && !obj.isNull("error")
+        return hasResult && !hasNonNullError
+    }
+
+    private fun isRpcResponse(obj: JSONObject): Boolean =
+        isRpcResultResponse(obj) || isRpcErrorResponse(obj)
+
+    private fun isRpcNotification(obj: JSONObject): Boolean {
+        if (!isValidJsonRpcVersion(obj)) return false
+        val hasId = obj.has("id") && !obj.isNull("id")
+        return !hasId && obj.opt("method") is String
+    }
 
     private fun buildInitializeRequest(id: Int): JSONObject = JSONObject()
         .put("jsonrpc", "2.0")
@@ -1241,63 +2015,160 @@ object LocalAuthManager {
         writer.flush()
     }
 
-    private fun extractRpcError(resp: JSONObject): String {
-        val errObj = resp.optJSONObject("error")
-        if (errObj != null) {
-            val msg = errObj.optString("message", "").trim()
-            val code = errObj.opt("code")?.toString().orEmpty()
-            return when {
-                msg.isNotEmpty() && code.isNotEmpty() -> "$msg (code=$code)"
-                msg.isNotEmpty() -> msg
-                code.isNotEmpty() -> "RPC error $code"
-                else -> "未知 RPC 错误"
+    // ───────────────────────────── URL 校验与错误白名单化 ─────────────────────────────
+
+    private fun stripAnsiAndControls(text: String): String {
+        val noAnsi = ANSI_ESCAPE_REGEX.replace(text, "")
+        val sb = StringBuilder(noAnsi.length)
+        for (ch in noAnsi) {
+            if (ch == '\n' || ch == '\r' || ch == '\t' || ch.code >= 0x20 && ch.code != 0x7F) {
+                sb.append(ch)
             }
         }
-        return resp.optString("error", "未知 RPC 错误").take(240)
+        return sb.toString()
+    }
+
+    internal fun validateAgyAuthUrl(rawCandidate: String): String? {
+        val trimmed = rawCandidate.trim().trimEnd(')', ']', '}', '.', ',', ';', '"', '\'', '>')
+        if (trimmed.isEmpty() || trimmed.length > MAX_URL_LENGTH) return null
+        if (trimmed.any { it.isWhitespace() || it.code < 0x20 || it.code == 0x7F }) return null
+        val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
+        if (!"https".equals(uri.scheme, ignoreCase = true)) return null
+        if (uri.rawUserInfo != null) return null
+        if (uri.port != -1 && uri.port != 443) return null
+        val host = uri.host?.lowercase(Locale.ROOT)?.trimEnd('.') ?: return null
+        val path = uri.rawPath.orEmpty()
+        if (!path.startsWith("/") || path.length <= 1) return null
+        val allowedHost = host == "accounts.google.com" ||
+            host == "antigravity.google" || host.endsWith(".antigravity.google") ||
+            host == "antigravity.dev" || host.endsWith(".antigravity.dev") ||
+            host == "antigravity.googleapis.com" || host.endsWith(".antigravity.googleapis.com") ||
+            host == "antigravity.ai" || host.endsWith(".antigravity.ai")
+        if (!allowedHost) return null
+        return trimmed
+    }
+
+    internal fun validateCodexAuthUrl(rawCandidate: String): String? {
+        val trimmed = rawCandidate.trim()
+        if (trimmed.isEmpty() || trimmed.length > MAX_URL_LENGTH) return null
+        if (trimmed.any { it.isWhitespace() || it.code < 0x20 || it.code == 0x7F }) return null
+        val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
+        if (!"https".equals(uri.scheme, ignoreCase = true)) return null
+        if (uri.rawUserInfo != null) return null
+        if (uri.port != -1 && uri.port != 443) return null
+        val host = uri.host?.lowercase(Locale.ROOT)?.trimEnd('.') ?: return null
+        val allowedHost = host == "openai.com" || host.endsWith(".openai.com") ||
+            host == "chatgpt.com" || host.endsWith(".chatgpt.com")
+        if (!allowedHost) return null
+        return trimmed
+    }
+
+    private fun looksNotLoggedInText(text: String): Boolean {
+        val lower = text.lowercase(Locale.ROOT)
+        return lower.contains("not signed in") ||
+            lower.contains("not logged in") ||
+            lower.contains("unauthenticated") ||
+            lower.contains("unauthorized") ||
+            lower.contains("login required") ||
+            lower.contains("login_required") ||
+            lower.contains("no credentials") ||
+            lower.contains("missing credentials") ||
+            lower.contains("run 'agy login'") ||
+            lower.contains("please log in")
+    }
+
+    private fun classifyRpcErrorReason(resp: JSONObject): String {
+        val errObj = resp.optJSONObject("error")
+        val numericCode = when (val rawCode = errObj?.opt("code")) {
+            is Int -> rawCode
+            is Long -> if (rawCode in Int.MIN_VALUE..Int.MAX_VALUE) rawCode.toInt() else null
+            else -> null
+        }
+        val lowerMsg = errObj?.optString("message", "").orEmpty().lowercase(Locale.ROOT)
+        return when {
+            numericCode == -32601 || lowerMsg.contains("method not found") || lowerMsg.contains("unsupported") ->
+                "当前 CLI 版本不支持该 RPC 方法"
+            lowerMsg.contains("cancel") ->
+                "登录已取消"
+            lowerMsg.contains("expired") || lowerMsg.contains("token_expired") ->
+                "登录凭据已过期"
+            looksNotLoggedInText(lowerMsg) || lowerMsg.contains("401") ->
+                "未登录或凭据已失效"
+            lowerMsg.contains("rate limit") || lowerMsg.contains("rate_limit") || lowerMsg.contains("429") || lowerMsg.contains("quota") ->
+                "请求频率受限或配额不足"
+            lowerMsg.contains("invalid") || lowerMsg.contains("bad request") || numericCode == -32602 ->
+                "请求参数或授权信息无效"
+            lowerMsg.contains("timeout") || lowerMsg.contains("timed out") ->
+                "RPC 请求超时"
+            lowerMsg.contains("network") || lowerMsg.contains("dns") || lowerMsg.contains("connect") || lowerMsg.contains("tls") || lowerMsg.contains("ssl") ->
+                "网络连接失败"
+            numericCode != null ->
+                "RPC 调用失败 (code=$numericCode)"
+            else ->
+                "RPC 调用失败"
+        }
+    }
+
+    private fun classifyCliErrorReason(
+        rawText: String,
+        exitCode: Int?,
+        defaultReason: String,
+        ownershipConflict: Boolean = false,
+    ): String {
+        val lower = rawText.lowercase(Locale.ROOT)
+        return when {
+            ownershipConflict && (lower.contains("permission denied") || lower.contains("eacces") || lower.contains("read-only") || lower.isBlank()) ->
+                CREDENTIAL_OWNER_CONFLICT_MSG
+            lower.contains("proot error") || lower.contains("proot_loader") || lower.contains("libtalloc") || lower.contains("ptrace") ->
+                "运行环境启动失败（proot 异常）"
+            lower.contains("permission denied") || lower.contains("eacces") ->
+                if (ownershipConflict) CREDENTIAL_OWNER_CONFLICT_MSG else "运行权限不足"
+            lower.contains("invalid_grant") || lower.contains("invalid code") || lower.contains("malformed") ->
+                "授权码无效或已过期"
+            lower.contains("expired") ->
+                "登录凭据或授权已过期"
+            looksNotLoggedInText(lower) || lower.contains("401") ->
+                "未登录或凭据缺失"
+            lower.contains("rate limit") || lower.contains("rate_limit") || lower.contains("429") || lower.contains("quota") ->
+                "请求频率受限或配额不足"
+            lower.contains("timeout") || lower.contains("timed out") ->
+                "操作超时"
+            lower.contains("network") || lower.contains("dns") || lower.contains("connection") || lower.contains("tls") || lower.contains("ssl") || lower.contains("unreachable") ->
+                "网络连接失败"
+            exitCode != null && exitCode >= 0 ->
+                "$defaultReason (exit=$exitCode)"
+            else ->
+                defaultReason
+        }
     }
 
     private fun summarizeCodexAccount(account: JSONObject): String {
-        val type = account.optString("type", "").trim()
-        val plan = account.optString("planType", "").trim()
-        val email = account.optString("email", "").trim()
+        val type = account.optString("type", "").trim().takeIf { SAFE_ACCOUNT_TOKEN_REGEX.matches(it) }.orEmpty()
+        val plan = account.optString("planType", "").trim().takeIf { SAFE_ACCOUNT_TOKEN_REGEX.matches(it) }.orEmpty()
+        val maskedEmail = maskEmail(account.optString("email", "").trim())
         val parts = buildList {
             if (type.isNotEmpty()) add(type)
             if (plan.isNotEmpty()) add(plan)
-            if (email.isNotEmpty()) add(email)
+            if (maskedEmail.isNotEmpty()) add(maskedEmail)
         }
         return if (parts.isNotEmpty()) parts.joinToString(" / ") else "已登录"
     }
 
-    private fun sanitizeStatusLine(text: String): String =
-        text.lineSequence()
-            .map { it.trim() }
-            .filter { it.isNotEmpty() && !looksSensitive(it) }
-            .firstOrNull()
-            ?.take(200)
-            .orEmpty()
-
-    private fun sanitizeErrorSnippet(text: String): String =
-        text.lineSequence()
-            .map { it.trim() }
-            .filter { it.isNotEmpty() && !looksSensitive(it) }
-            .toList()
-            .takeLast(3)
-            .joinToString(" | ")
-            .take(300)
-
-    private fun looksSensitive(line: String): Boolean {
-        val lower = line.lowercase()
-        return lower.contains("access_token") ||
-            lower.contains("refresh_token") ||
-            lower.contains("id_token") ||
-            lower.contains("bearer ") ||
-            lower.contains("sk-")
+    private fun maskEmail(raw: String): String {
+        if (!SIMPLE_EMAIL_REGEX.matches(raw)) return ""
+        val at = raw.indexOf('@')
+        if (at <= 0 || at >= raw.length - 1) return ""
+        val local = raw.substring(0, at)
+        val domain = raw.substring(at + 1)
+        val prefix = if (local.length <= 2) local.take(1) else local.take(2)
+        return "$prefix***@$domain"
     }
 
-    private fun statusJson(installed: Boolean, loggedIn: Boolean, detail: String): String =
+    private fun statusJson(installed: Boolean, authState: String, detail: String): String =
         JSONObject()
             .put("installed", installed)
-            .put("loggedIn", loggedIn)
+            .put("loggedIn", authState == AUTH_STATE_LOGGED_IN)
+            .put("authState", authState)
             .put("detail", detail)
             .toString()
 
