@@ -1262,6 +1262,9 @@ def set_reply_judge(judge, prob):
     return "OK"
 
 
+_LOCAL_PROVIDERS = ("codex-local", "agy-local")
+
+
 def _llm_conf(base_dir):
     """{key, api, model, vision_model, judge_model, summary_model, reasoning_effort, ...}。
 
@@ -1272,6 +1275,7 @@ def _llm_conf(base_dir):
     默认开）与 search_persona_style（#搜/#读 结果用人设口吻转述，默认开）。
     """
     c = _load_json_cached(os.path.join(base_dir, "llm.json"), {}) or {}
+    llm_provider = str(c.get("provider") or "http").strip().lower()
     key = str(_llm.get("key") or c.get("key") or "").strip()
     api = str(_llm.get("api") or c.get("api") or "").strip()
     model = str(_llm.get("model") or c.get("model") or "").strip() or "deepseek-chat"
@@ -1318,11 +1322,14 @@ def _llm_conf(base_dir):
     if isinstance(ae, str):
         ae = ae.strip().lower() in ("1", "true", "yes", "on")
     action_enabled = bool(ae) if isinstance(ae, bool) else False
-    if not api or not key:
+    if llm_provider not in _LOCAL_PROVIDERS and (not api or not key):
         return None
-    if not api.endswith("/chat/completions"):
+    if api and not api.endswith("/chat/completions"):
         api = api.rstrip("/") + "/chat/completions"
-    return {"key": key, "api": api, "model": model, "vision_model": vision_model,
+    return {"provider": llm_provider,
+            "local_model": str(c.get("local_model") or "").strip(),
+            "local_timeout_sec": c.get("local_timeout_sec") or 60,
+            "key": key, "api": api, "model": model, "vision_model": vision_model,
             "judge_model": judge_model, "summary_model": summary_model,
             "search_model": search_model,
             "reasoning_effort": effort, "context_window": window,
@@ -1346,7 +1353,7 @@ def _conf_for(kind, base_dir=""):
 
     kind ∈ reply/judge/vision/summary/search（未知或空串 = reply）。槽位模型留空就回落主模型，
     所以调用方只看 conf["model"] 即可，别自己去挑 vision_model 那一类字段。
-    配置不全（缺 api/key）返回 None —— 与 _llm_conf 同一口径。
+    HTTP 配置不全（缺 api/key）返回 None，本地 CLI 不依赖这两项。
     """
     conf = _llm_conf(base_dir or _base_dir)
     if not conf:
@@ -1673,6 +1680,13 @@ def cost_snapshot(appid, base_dir=""):
 
 
 def _call_llm_sync(conf, messages, max_tokens=400, temperature=0.9):
+    if conf.get("provider") in _LOCAL_PROVIDERS:
+        import llm_local
+        return llm_local.complete(conf, messages, max_tokens, temperature, appid=_usage_appid.get())
+    return _call_http_sync(conf, messages, max_tokens, temperature)
+
+
+def _call_http_sync(conf, messages, max_tokens=400, temperature=0.9):
     import json
     import urllib.request
     body_obj = _req_body(conf, conf["model"], messages, max_tokens, temperature)

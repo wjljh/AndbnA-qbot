@@ -76,6 +76,19 @@ android {
         ignoreAssetsPattern = "!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~:!<dir>originals"
     }
 
+    packaging {
+        jniLibs {
+            // 让 libproot.so / libproot-loader.so 等解压到 nativeLibraryDir（apk_data_file，允许 execve）
+            useLegacyPackaging = true
+            keepDebugSymbols += setOf(
+                "**/libproot.so",
+                "**/libproot-loader.so",
+                "**/libtalloc.so",
+                "**/libandroid-shmem.so",
+            )
+        }
+    }
+
     buildFeatures {
         compose = true
         aidl = true
