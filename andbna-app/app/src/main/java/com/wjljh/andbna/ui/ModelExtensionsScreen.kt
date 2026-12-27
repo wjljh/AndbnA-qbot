@@ -11,20 +11,25 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -34,6 +39,9 @@ import androidx.compose.ui.unit.sp
 import com.wjljh.andbna.local.LocalAuthManager
 import com.wjljh.andbna.local.LocalCliBridge
 import com.wjljh.andbna.local.LocalCliRunner
+import com.wjljh.andbna.local.RuntimeInstaller
+import java.util.Locale
+import kotlin.math.roundToInt
 import com.wjljh.andbna.ui.component.AppToast
 import com.wjljh.andbna.ui.component.PanelConfirmDialog
 import com.wjljh.andbna.ui.component.PanelEllipsisField
@@ -60,6 +68,32 @@ import top.yukonga.miuix.kmp.basic.Text
 private const val AUTH_POLL_INTERVAL_MS = 2_000L
 private const val TEST_PROMPT = "只回复两个字：收到"
 private const val TEST_TIMEOUT_SEC = 60
+
+private data class ManifestComponentInfo(
+    val id: String,
+    val version: String,
+    val sizeBytes: Long,
+)
+
+@Stable
+private class RuntimeEnvState {
+    var statusLoading by mutableStateOf(true)
+    var installed by mutableStateOf<Boolean?>(null)
+    var installedSizeBytes by mutableLongStateOf(0L)
+    var installedVersion by mutableStateOf("")
+
+    var manifestLoading by mutableStateOf(false)
+    var manifestVersion by mutableStateOf("")
+    var manifestTotalBytes by mutableLongStateOf(0L)
+    var manifestComponents by mutableStateOf<List<ManifestComponentInfo>>(emptyList())
+    var manifestError by mutableStateOf("")
+
+    var uninstallBusy by mutableStateOf(false)
+    var noticeText by mutableStateOf("")
+    var noticeIsError by mutableStateOf(false)
+
+    val hasManifest: Boolean get() = manifestTotalBytes > 0L && manifestComponents.isNotEmpty()
+}
 
 @Stable
 private class ExtensionCardState(
@@ -137,9 +171,79 @@ fun ModelExtensionsScreen(
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
 
+    val env = remember { RuntimeEnvState() }
+    val installProgress by RuntimeInstaller.progressFlow.collectAsState()
+    val lastOutcome by RuntimeInstaller.lastOutcomeFlow.collectAsState()
+    var lastHandledOutcomeSeq by remember { mutableLongStateOf(RuntimeInstaller.lastOutcomeFlow.value?.seq ?: 0L) }
+    var confirmUninstall by remember { mutableStateOf(false) }
+
     val codex = remember { ExtensionCardState(LocalCliRunner.PROVIDER_CODEX, "Codex") }
     val agy = remember { ExtensionCardState(LocalCliRunner.PROVIDER_AGY, "Antigravity") }
     var confirmLogoutTarget by remember { mutableStateOf<ExtensionCardState?>(null) }
+
+    fun fetchManifestInfo() {
+        if (env.manifestLoading) return
+        env.manifestLoading = true
+        env.manifestError = ""
+        scope.launch {
+            val raw = withContext(Dispatchers.IO) { RuntimeInstaller.fetchManifest() }
+            val obj = runCatching { JSONObject(raw) }.getOrNull()
+            env.manifestLoading = false
+            if (obj?.optBoolean("ok", false) == true) {
+                val arr = obj.optJSONArray("components")
+                val list = buildList {
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            val item = arr.optJSONObject(i) ?: continue
+                            add(
+                                ManifestComponentInfo(
+                                    id = item.optString("id", "").trim(),
+                                    version = item.optString("version", "").trim(),
+                                    sizeBytes = item.optLong("size", 0L),
+                                ),
+                            )
+                        }
+                    }
+                }
+                env.manifestVersion = obj.optString("version", "").trim()
+                env.manifestTotalBytes = obj.optLong("totalSizeBytes", list.sumOf { it.sizeBytes })
+                env.manifestComponents = list
+                env.manifestError = ""
+            } else {
+                env.manifestError = obj?.optString("message", "").orEmpty().ifBlank { "获取环境清单失败" }
+            }
+        }
+    }
+
+    fun refreshEnvStatus(fetchManifestIfMissing: Boolean = true) {
+        env.statusLoading = true
+        scope.launch {
+            val raw = withContext(Dispatchers.IO) { RuntimeInstaller.status(ctx) }
+            val obj = runCatching { JSONObject(raw) }.getOrNull()
+            env.statusLoading = false
+            if (obj == null) {
+                env.installed = false
+                env.installedSizeBytes = 0L
+                env.installedVersion = ""
+            } else {
+                env.installed = obj.optBoolean("installed", false)
+                env.installedSizeBytes = obj.optLong("installedSizeBytes", 0L)
+                env.installedVersion = obj.optString("version", "").trim()
+            }
+            if (fetchManifestIfMissing && env.installed == false && !env.hasManifest && !env.manifestLoading) {
+                fetchManifestInfo()
+            }
+        }
+    }
+
+    fun startInstall() {
+        env.noticeText = ""
+        env.noticeIsError = false
+        val started = RuntimeInstaller.startInstallAsync(ctx, null)
+        if (!started) {
+            AppToast.show("环境操作正在进行中")
+        }
+    }
 
     fun refreshStatus(state: ExtensionCardState) {
         state.statusLoading = true
@@ -328,7 +432,67 @@ fun ModelExtensionsScreen(
         }
     }
 
+    fun runUninstall() {
+        stopPolling(codex)
+        stopPolling(agy)
+        codex.resetLoginUi()
+        agy.resetLoginUi()
+        codex.testResultOk = null
+        codex.testResultText = ""
+        agy.testResultOk = null
+        agy.testResultText = ""
+        env.uninstallBusy = true
+        env.noticeText = ""
+        env.noticeIsError = false
+        scope.launch {
+            val raw = withContext(Dispatchers.IO) { RuntimeInstaller.uninstall(ctx) }
+            val obj = runCatching { JSONObject(raw) }.getOrNull()
+            env.uninstallBusy = false
+            if (obj?.optBoolean("ok", false) == true) {
+                env.noticeText = "运行环境已卸载"
+                env.noticeIsError = false
+                AppToast.show("已卸载运行环境")
+            } else {
+                val msg = obj?.optString("message", "").orEmpty().ifBlank { "卸载运行环境失败" }
+                env.noticeText = msg
+                env.noticeIsError = true
+                AppToast.show(msg)
+            }
+            refreshEnvStatus(fetchManifestIfMissing = true)
+            refreshStatus(codex)
+            refreshStatus(agy)
+        }
+    }
+
+    LaunchedEffect(lastOutcome?.seq) {
+        val outcome = lastOutcome ?: return@LaunchedEffect
+        if (outcome.seq <= lastHandledOutcomeSeq) return@LaunchedEffect
+        lastHandledOutcomeSeq = outcome.seq
+        when {
+            outcome.ok -> {
+                env.noticeText = outcome.message.ifBlank { "环境安装完成" }
+                env.noticeIsError = false
+                AppToast.show("环境安装完成")
+            }
+            outcome.cancelled -> {
+                env.noticeText = "已取消安装"
+                env.noticeIsError = false
+                AppToast.show("已取消安装")
+            }
+            else -> {
+                val msg = outcome.message.ifBlank { "环境安装失败" }
+                env.noticeText = msg
+                env.noticeIsError = true
+                AppToast.show(msg)
+            }
+        }
+        refreshEnvStatus(fetchManifestIfMissing = !outcome.ok)
+        refreshStatus(codex)
+        refreshStatus(agy)
+    }
+
     LaunchedEffect(Unit) {
+        refreshEnvStatus(fetchManifestIfMissing = true)
         refreshStatus(codex)
         refreshStatus(agy)
     }
@@ -366,10 +530,12 @@ fun ModelExtensionsScreen(
                     color = PanelColors.onSurfaceVariantSummary,
                 )
                 PanelSecondaryButton(
-                    text = if (codex.statusLoading || agy.statusLoading) "刷新中…" else "刷新状态",
+                    text = if (env.statusLoading || codex.statusLoading || agy.statusLoading) "刷新中…" else "刷新状态",
                     modifier = Modifier.fillMaxWidth(),
-                    enabled = !codex.statusLoading && !agy.statusLoading,
+                    enabled = !env.statusLoading && !codex.statusLoading && !agy.statusLoading &&
+                        !installProgress.active && !env.uninstallBusy,
                     onClick = {
+                        refreshEnvStatus(fetchManifestIfMissing = true)
                         refreshStatus(codex)
                         refreshStatus(agy)
                     },
@@ -377,10 +543,23 @@ fun ModelExtensionsScreen(
             }
         }
 
+        // 环境区块
+        RuntimeEnvironmentSection(
+            env = env,
+            progress = installProgress,
+            onRetryManifest = { fetchManifestInfo() },
+            onInstall = { startInstall() },
+            onCancelInstall = { RuntimeInstaller.cancel() },
+            onUninstallClick = { confirmUninstall = true },
+        )
+
+        val envMutating = installProgress.active || env.uninstallBusy
+
         // Codex 卡片
         ExtensionProviderCard(
             state = codex,
             isCodex = true,
+            envBusy = envMutating,
             onLogin = { startLogin(codex) },
             onCopyCode = {
                 copyToClipboard(ctx, "Codex 设备码", codex.loginUserCode)
@@ -397,6 +576,7 @@ fun ModelExtensionsScreen(
         ExtensionProviderCard(
             state = agy,
             isCodex = false,
+            envBusy = envMutating,
             onLogin = { startLogin(agy) },
             onCopyCode = {},
             onOpenUrl = { openExternalUrl(ctx, agy.loginUrl) },
@@ -406,8 +586,20 @@ fun ModelExtensionsScreen(
             onTest = { runTest(agy) },
         )
 
-        PrefFooterHint(text = "登录与测试均在后台线程执行；离开本页会自动停止登录轮询。")
+        PrefFooterHint(text = "环境安装、登录与测试均在后台线程执行；离开本页会自动停止登录轮询。")
     }
+
+    PanelConfirmDialog(
+        show = confirmUninstall,
+        title = "卸载运行环境",
+        body = "确认卸载本地模型运行环境？卸载将同时删除 Codex 与 Antigravity 的登录态，之后需重新安装并登录。",
+        confirmLabel = "卸载",
+        onConfirm = {
+            confirmUninstall = false
+            runUninstall()
+        },
+        onDismiss = { confirmUninstall = false },
+    )
 
     val target = confirmLogoutTarget
     PanelConfirmDialog(
@@ -425,9 +617,202 @@ fun ModelExtensionsScreen(
 }
 
 @Composable
+private fun RuntimeEnvironmentSection(
+    env: RuntimeEnvState,
+    progress: RuntimeInstaller.InstallProgress,
+    onRetryManifest: () -> Unit,
+    onInstall: () -> Unit,
+    onCancelInstall: () -> Unit,
+    onUninstallClick: () -> Unit,
+) {
+    PrefSection(title = "环境") {
+        when {
+            progress.active -> {
+                PrefBasicRow(
+                    title = "运行环境",
+                    summary = progress.phase.ifBlank { "正在准备安装…" },
+                    endActions = {
+                        Text(
+                            text = "${progress.percent}%",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = PanelColors.primary,
+                        )
+                    },
+                )
+                PrefCardContent {
+                    val fraction = (progress.percent / 100f).coerceIn(0f, 1f)
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(3.dp))
+                            .background(PanelColors.surfaceContainerHigh),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(fraction)
+                                .fillMaxHeight()
+                                .clip(RoundedCornerShape(3.dp))
+                                .background(PanelColors.primary),
+                        )
+                    }
+                    if (progress.detail.isNotBlank()) {
+                        Text(
+                            text = progress.detail,
+                            fontSize = PanelTokens.SummarySize,
+                            color = PanelColors.onSurfaceVariantSummary,
+                        )
+                    }
+                    PanelSecondaryButton(
+                        text = if (progress.cancelling) "取消中…" else "取消",
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = !progress.cancelling,
+                        onClick = onCancelInstall,
+                    )
+                }
+            }
+
+            env.statusLoading && env.installed == null -> {
+                PrefBasicRow(
+                    title = "运行环境",
+                    summary = "正在检测本地运行环境…",
+                    endText = "检测中…",
+                )
+            }
+
+            env.installed == true -> {
+                val versionBadge = if (env.installedVersion.isNotBlank()) {
+                    "已安装 · ${env.installedVersion}"
+                } else {
+                    "已安装"
+                }
+                val sizeSummary = if (env.installedSizeBytes > 0L) {
+                    "本地占用 ${formatByteSize(env.installedSizeBytes)}，重新安装不会清除登录态"
+                } else {
+                    "本地运行环境已就绪，重新安装不会清除登录态"
+                }
+                PrefBasicRow(
+                    title = "运行环境",
+                    summary = sizeSummary,
+                    endActions = {
+                        Text(
+                            text = versionBadge,
+                            fontSize = 14.sp,
+                            color = PanelColors.primary,
+                        )
+                    },
+                )
+                if (env.noticeText.isNotBlank()) {
+                    PrefCardContent {
+                        PanelNotice(text = env.noticeText, isError = env.noticeIsError)
+                    }
+                }
+                PrefDivider()
+                PrefCardContent {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(PanelTokens.ButtonGap),
+                    ) {
+                        PanelPrimaryButton(
+                            text = "重新安装",
+                            modifier = Modifier.weight(1f),
+                            enabled = !env.uninstallBusy,
+                            onClick = onInstall,
+                        )
+                        PanelSecondaryButton(
+                            text = if (env.uninstallBusy) "卸载中…" else "卸载",
+                            modifier = Modifier.weight(1f),
+                            danger = true,
+                            enabled = !env.uninstallBusy,
+                            onClick = onUninstallClick,
+                        )
+                    }
+                }
+            }
+
+            else -> {
+                val summary = when {
+                    env.manifestLoading -> "正在获取环境组件清单…"
+                    env.hasManifest -> {
+                        val parts = env.manifestComponents.joinToString("、") { comp ->
+                            "${manifestComponentName(comp.id)} ${formatByteSize(comp.sizeBytes)}"
+                        }
+                        val verPrefix = if (env.manifestVersion.isNotBlank()) "版本 ${env.manifestVersion} · " else ""
+                        "$verPrefix$parts"
+                    }
+                    env.manifestError.isNotBlank() -> "获取环境清单失败，请重试"
+                    else -> "尚未安装本地模型运行环境"
+                }
+                PrefBasicRow(
+                    title = "运行环境",
+                    summary = summary,
+                    endText = "未安装",
+                )
+                if (env.manifestError.isNotBlank()) {
+                    PrefCardContent {
+                        PanelNotice(text = env.manifestError, isError = true)
+                    }
+                } else if (env.noticeText.isNotBlank()) {
+                    PrefCardContent {
+                        PanelNotice(text = env.noticeText, isError = env.noticeIsError)
+                    }
+                }
+                PrefDivider()
+                PrefCardContent {
+                    if (env.manifestError.isNotBlank() && !env.hasManifest) {
+                        PanelPrimaryButton(
+                            text = if (env.manifestLoading) "获取中…" else "重试",
+                            modifier = Modifier.fillMaxWidth(),
+                            enabled = !env.manifestLoading,
+                            onClick = onRetryManifest,
+                        )
+                    } else {
+                        val installLabel = if (env.manifestLoading) {
+                            "获取清单中…"
+                        } else if (env.hasManifest) {
+                            "安装环境（约 ${formatApproxMb(env.manifestTotalBytes)}）"
+                        } else {
+                            "安装环境"
+                        }
+                        PanelPrimaryButton(
+                            text = installLabel,
+                            modifier = Modifier.fillMaxWidth(),
+                            enabled = !env.manifestLoading && !env.uninstallBusy,
+                            onClick = onInstall,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun manifestComponentName(id: String): String = when (id) {
+    "base" -> "基础"
+    "glibc" -> "运行库"
+    "codex" -> "Codex"
+    "agy" -> "Antigravity"
+    else -> id
+}
+
+private fun formatApproxMb(bytes: Long): String {
+    val mb = (bytes / 1_000_000.0).roundToInt().coerceAtLeast(1)
+    return "$mb MB"
+}
+
+private fun formatByteSize(bytes: Long): String = when {
+    bytes >= 1_000_000_000L -> String.format(Locale.US, "%.2f GB", bytes / 1_000_000_000.0)
+    bytes >= 1_000_000L -> String.format(Locale.US, "%.1f MB", bytes / 1_000_000.0)
+    bytes >= 1_000L -> String.format(Locale.US, "%.0f KB", bytes / 1_000.0)
+    else -> "$bytes B"
+}
+
+@Composable
 private fun ExtensionProviderCard(
     state: ExtensionCardState,
     isCodex: Boolean,
+    envBusy: Boolean,
     onLogin: () -> Unit,
     onCopyCode: () -> Unit,
     onOpenUrl: () -> Unit,
@@ -562,7 +947,7 @@ private fun ExtensionProviderCard(
 
         PrefDivider()
         PrefCardContent {
-            val anyBusy = state.loginBusy || state.logoutBusy || state.testBusy
+            val anyBusy = envBusy || state.loginBusy || state.logoutBusy || state.testBusy
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(PanelTokens.ButtonGap),

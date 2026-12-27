@@ -14,6 +14,7 @@ import com.wjljh.andbna.local.LocalAuthManager
 import com.wjljh.andbna.local.LocalCliBridge
 import com.wjljh.andbna.local.LocalCliRunner
 import com.wjljh.andbna.local.PullBack
+import com.wjljh.andbna.local.RuntimeInstaller
 import com.wjljh.andbna.local.UpdateInstaller
 import com.wjljh.andbna.ui.AndbnATheme
 import com.wjljh.andbna.ui.PanelApp
@@ -87,6 +88,7 @@ class MainActivity : ComponentActivity() {
         val provider = intent.getStringExtra(EXTRA_SELFTEST_PROVIDER).orEmpty().trim()
         val action = intent.getStringExtra(EXTRA_SELFTEST_ACTION).orEmpty().trim().lowercase()
         val code = intent.getStringExtra(EXTRA_SELFTEST_CODE).orEmpty()
+        val ids = intent.getStringExtra(EXTRA_SELFTEST_IDS).orEmpty().trim()
         val prompt = intent.getStringExtra(EXTRA_SELFTEST_PROMPT).orEmpty().ifBlank { "只回复两个字：收到" }
         val timeoutSec = intent.getIntExtra(EXTRA_SELFTEST_TIMEOUT, 60)
         val model = intent.getStringExtra(EXTRA_SELFTEST_MODEL).orEmpty().trim()
@@ -98,6 +100,7 @@ class MainActivity : ComponentActivity() {
         intent.removeExtra(EXTRA_SELFTEST_PROVIDER)
         intent.removeExtra(EXTRA_SELFTEST_ACTION)
         intent.removeExtra(EXTRA_SELFTEST_CODE)
+        intent.removeExtra(EXTRA_SELFTEST_IDS)
         intent.removeExtra(EXTRA_SELFTEST_PROMPT)
         intent.removeExtra(EXTRA_SELFTEST_TIMEOUT)
         intent.removeExtra(EXTRA_SELFTEST_MODEL)
@@ -114,6 +117,48 @@ class MainActivity : ComponentActivity() {
             cleanupExpiredSelftestReports(rtDir, excludeName = outName)
             val outFile = File(rtDir, outName)
             val startedAt = System.currentTimeMillis()
+
+            if (action.startsWith("runtime_")) {
+                val report = JSONObject()
+                    .put("action", action)
+                    .put("ids", ids)
+                    .put("uid", android.os.Process.myUid())
+                    .put("pid", android.os.Process.myPid())
+                    .put("targetSdk", app.applicationInfo.targetSdkVersion)
+                    .put("timestampMs", startedAt)
+
+                try {
+                    val raw = when (action) {
+                        "runtime_status" -> RuntimeInstaller.status(app)
+                        "runtime_manifest" -> RuntimeInstaller.fetchManifest()
+                        "runtime_install" -> {
+                            val phases = org.json.JSONArray()
+                            var lastPhase = ""
+                            val res = RuntimeInstaller.install(app, ids.ifBlank { null }) { phase, pct ->
+                                if (phase != lastPhase) {
+                                    lastPhase = phase
+                                    phases.put("$phase ($pct%)")
+                                }
+                            }
+                            report.put("phases", phases)
+                            res
+                        }
+                        "runtime_uninstall" -> RuntimeInstaller.uninstall(app)
+                        else -> JSONObject().put("ok", false).put("error", "unknown action").toString()
+                    }
+                    val parsed = runCatching { JSONObject(raw) }.getOrNull()
+                    report.put("result", parsed ?: raw)
+                    report.put("statusAfter", runCatching { JSONObject(RuntimeInstaller.status(app)) }.getOrNull())
+                } catch (t: Throwable) {
+                    report.put("ok", false).put("error", t.javaClass.simpleName)
+                }
+
+                report.put("elapsedMs", System.currentTimeMillis() - startedAt)
+                writePrivateReport0600(outFile, report.toString(2))
+                scheduleShortTermReportCleanup(outFile)
+                android.util.Log.i("LocalCliSelftest", "runtime action=$action -> ${outFile.name}")
+                return@Thread
+            }
 
             if (action.startsWith("auth_")) {
                 val report = JSONObject()
@@ -384,6 +429,7 @@ class MainActivity : ComponentActivity() {
         private const val EXTRA_SELFTEST_PROVIDER = "local_cli_selftest_provider"
         private const val EXTRA_SELFTEST_ACTION = "local_cli_selftest_action"
         private const val EXTRA_SELFTEST_CODE = "local_cli_selftest_code"
+        private const val EXTRA_SELFTEST_IDS = "local_cli_selftest_ids"
         private const val EXTRA_SELFTEST_PROMPT = "local_cli_selftest_prompt"
         private const val EXTRA_SELFTEST_TIMEOUT = "local_cli_selftest_timeout"
         private const val EXTRA_SELFTEST_MODEL = "local_cli_selftest_model"

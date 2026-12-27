@@ -3,6 +3,7 @@ package com.wjljh.andbna
 import android.app.Application
 import com.wjljh.andbna.data.initAppContext
 import com.wjljh.andbna.local.PullBack
+import com.wjljh.andbna.local.RuntimeInstaller
 import com.wjljh.andbna.local.ShellJanitor
 import com.wjljh.andbna.local.ShizukuShell
 
@@ -24,5 +25,7 @@ class AndbnAApp : Application() {
         // 兜底清理：su 起的一次性 shell 万一还是被落下了（客户端被杀、超时），在这里收掉，
         // 一个孤儿 ~70MB，攒一堆能把手机 RAM 吃穿。启动一次 + 之后每 10 分钟一次，root 模式才跑
         ShellJanitor.start(this)
+        // 若本地模型运行环境已安装，启动时异步按当前网络刷新 etc/resolv.conf
+        RuntimeInstaller.updateResolvConfIfInstalledAsync(this)
     }
 }

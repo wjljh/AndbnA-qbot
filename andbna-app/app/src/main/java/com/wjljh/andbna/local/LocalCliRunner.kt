@@ -258,6 +258,7 @@ object LocalCliRunner {
         }
 
         ensureRuntimeDirs(rootfs, prootTmp, prootL2s)
+        RuntimeInstaller.updateResolvConf(ctx)
 
         val timeoutSec = req.timeoutSec.coerceIn(5, 600)
         val deadlineNs = System.nanoTime() + timeoutSec.toLong() * 1_000_000_000L
@@ -391,6 +392,7 @@ object LocalCliRunner {
             return null
         }
         ensureRuntimeDirs(rootfs, prootTmp, prootL2s)
+        RuntimeInstaller.updateResolvConf(ctx)
         val useSetsid = File(SETSID_BIN).canExecute()
         // 注意：proot 不认 "--" 分隔符，客体命令直接接在绑定挂载之后
         val cmd = ArrayList<String>(20 + guestArgs.size).apply {
@@ -429,6 +431,7 @@ object LocalCliRunner {
         prootL2s.mkdirs()
         File(rootfs, "proc").mkdirs()
         File(rootfs, "dev").mkdirs()
+        File(rootfs, "dev/shm").mkdirs()
         File(rootfs, "tmp").mkdirs()
         File(rootfs, "root").mkdirs()
         File(rootfs, "system").mkdirs()
