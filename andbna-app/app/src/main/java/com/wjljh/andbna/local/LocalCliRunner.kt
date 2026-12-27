@@ -79,6 +79,7 @@ object LocalCliRunner {
     private const val MODE_DIR_0700 = 0b111_000_000
     private const val MODE_FILE_0600 = 0b110_000_000
 
+    // agy 内置 generate_image 不在文件/命令/MCP 拒绝项内，生图无需解除 write_file 限制。
     private val AGY_BASE_DENY_RULES = listOf(
         "command(*)",
         "read_file(*)",
@@ -95,7 +96,7 @@ object LocalCliRunner {
 
     private const val CODEX_LEGACY_MIGRATED_MARKER = ".legacy_migrated"
 
-    /** codex exec 默认禁用的 23 个本机/桌面/子代理/MCP 特性（0.179 实测均支持；不认识时预检过滤或降级）。 */
+    /** codex exec 默认禁用的 22 个本机/桌面/子代理/MCP 特性（0.179 实测均支持；不认识时预检过滤或降级）。 */
     internal val CODEX_DISABLE_FEATURES = listOf(
         "shell_tool",
         "unified_exec",
@@ -105,7 +106,6 @@ object LocalCliRunner {
         "plugins",
         "remote_plugin",
         "view_image",
-        "image_generation",
         "browser_use",
         "in_app_browser",
         "in_app_local_automation",
@@ -181,6 +181,8 @@ object LocalCliRunner {
         val requestId: String = "",
         val quotaLimitPercent: Int = 0,
         val webSearch: Boolean = false,
+        val image: String = "",
+        val stickerBot: String = "",
     )
 
     data class Diagnostic(
@@ -197,6 +199,7 @@ object LocalCliRunner {
         val code: String = "",
         val message: String = "",
         val diag: Diagnostic = Diagnostic(),
+        val stickerId: String = "",
     )
 
     private class StreamDrainState {
@@ -288,6 +291,16 @@ object LocalCliRunner {
     fun runtimeDir(ctx: Context): File = File(ctx.filesDir, RUNTIME_DIR_NAME)
 
     fun rootfsDir(ctx: Context): File = File(runtimeDir(ctx), ROOTFS_DIR_NAME)
+
+    fun listModels(ctx: Context, provider: String): List<String> {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
+        if (execLock.isHeldByCurrentThread || !execLock.tryLock(10, TimeUnit.SECONDS)) return emptyList()
+        return try {
+            LocalCliMedia.models(ctx, provider, deadline)
+        } finally {
+            execLock.unlock()
+        }
+    }
 
     fun complete(req: Request, mode: BackendMode = BackendMode.PROOT_ONLY): Result {
         val startedAt = System.currentTimeMillis()
@@ -494,7 +507,23 @@ object LocalCliRunner {
             )
         }
 
+        val media = if (req.image.isNotEmpty()) {
+            val image = runCatching { LocalCliMedia.decode(req.image) }.getOrNull()
+                ?: return Result(false, code = CODE_BAD_OUTPUT, message = "图片格式或大小不合法")
+            if (req.provider == PROVIDER_AGY) {
+                return try {
+                    val desc = LocalCliMedia.agyVision(ctx, rootfs, req, image, deadlineNs)
+                    Result(true, desc, diag = Diagnostic("proot", 0, elapsedMs = System.currentTimeMillis() - startedAt))
+                } catch (e: Exception) {
+                    val code = if (e is java.util.concurrent.TimeoutException) CODE_TIMEOUT else CODE_BAD_OUTPUT
+                    Result(false, code = code, message = "Antigravity ACP 识图失败，检查登录、模型与版本")
+                }
+            }
+            image
+        } else null
         return runViaProot(
+            image = media,
+            stickerBot = req.stickerBot,
             ctx = ctx,
             rootfs = rootfs,
             prootTmp = prootTmp,
@@ -932,6 +961,9 @@ object LocalCliRunner {
         codexOutGuestPath: String,
         webSearch: Boolean = false,
         codexDisableFeatures: List<String> = CODEX_DISABLE_FEATURES,
+        imagePath: String? = null,
+        catalogPath: String? = null,
+        generate: Boolean = false,
     ): List<String> {
         return when (provider) {
             PROVIDER_CODEX -> buildList {
@@ -956,6 +988,10 @@ object LocalCliRunner {
                     add("-m")
                     add(model)
                 }
+                if (imagePath != null) { add("-i"); add(imagePath) }
+                if (catalogPath != null) { add("-c"); add("model_catalog_json=\"$catalogPath\"") }
+                if (generate) add("--json")
+                add("-c"); add("features.image_generation=$generate")
                 add("-o")
                 add(codexOutGuestPath)
                 add("-")
@@ -965,7 +1001,7 @@ object LocalCliRunner {
                 add("-p")
                 add(prompt)
                 add("--output-format")
-                add("text")
+                add(if (generate) "stream-json" else "text")
                 add("--mode")
                 add("plan")
                 add("--disable-slash-commands")
@@ -1105,6 +1141,8 @@ object LocalCliRunner {
     }
 
     private fun runViaProot(
+        image: LocalCliMedia.Image?,
+        stickerBot: String,
         ctx: Context,
         rootfs: File,
         prootTmp: File,
@@ -1127,6 +1165,8 @@ object LocalCliRunner {
         }
 
         val first = runViaProotOnce(
+            image = image,
+            stickerBot = stickerBot,
             ctx = ctx,
             rootfs = rootfs,
             prootTmp = prootTmp,
@@ -1164,6 +1204,8 @@ object LocalCliRunner {
             }
             if (remainingMs(deadlineNs) >= 2_000L) {
                 val retry = runViaProotOnce(
+                    image = image,
+                    stickerBot = stickerBot,
                     ctx = ctx,
                     rootfs = rootfs,
                     prootTmp = prootTmp,
@@ -1195,6 +1237,8 @@ object LocalCliRunner {
     }
 
     private fun runViaProotOnce(
+        image: LocalCliMedia.Image?,
+        stickerBot: String,
         ctx: Context,
         rootfs: File,
         prootTmp: File,
@@ -1240,6 +1284,9 @@ object LocalCliRunner {
             )
         }
 
+        val generate = stickerBot.isNotEmpty()
+        val stdoutBuf = ByteArrayOutputStream()
+        var mediaHandled = false
         var guestReqDir: File? = null
         var proc: Process? = null
         var tOut: Thread? = null
@@ -1257,7 +1304,20 @@ object LocalCliRunner {
             val outGuestPath = "/$GUEST_IO_DIR_NAME/${reqDir.name}/$outFileName"
             val outHostFile = File(reqDir, outFileName)
 
+            val imagePath = image?.let {
+                val file = File(reqDir, "input.${it.ext}")
+                file.writeBytes(it.bytes)
+                "/$GUEST_IO_DIR_NAME/${reqDir.name}/${file.name}"
+            }
+            val catalogPath = if (generate && provider == PROVIDER_CODEX) {
+                LocalCliMedia.nativeCatalog(ctx, rootfs, reqDir, deadlineNs)?.let {
+                    "/$GUEST_IO_DIR_NAME/${reqDir.name}/${it.name}"
+                }
+            } else null
             val guestArgs = buildGuestArgs(
+                imagePath = imagePath,
+                catalogPath = catalogPath,
+                generate = generate,
                 provider = provider,
                 prompt = prompt,
                 model = model,
@@ -1296,7 +1356,6 @@ object LocalCliRunner {
             proc = p
             verifiedPgrp = probeIsolatedPgrp(p)
 
-            val stdoutBuf = ByteArrayOutputStream()
             val stderrBuf = ByteArrayOutputStream()
             val stdoutState = StreamDrainState()
             val stderrState = StreamDrainState()
@@ -1381,11 +1440,12 @@ object LocalCliRunner {
             val stdoutStr = stdoutBuf.toString(Charsets.UTF_8.name())
             val stderrStr = stderrBuf.toString(Charsets.UTF_8.name()).trim()
 
-            return interpretOutcome(
+            val turn = if (generate) LocalCliMedia.generatedTurn(provider, stdoutStr) else null
+            val outcome = interpretOutcome(
                 backend = "proot",
                 provider = provider,
                 exitCode = exitCode,
-                stdout = stdoutStr,
+                stdout = if (generate) turn?.text.orEmpty() else stdoutStr,
                 stderr = stderrStr,
                 stdoutState = stdoutState,
                 stderrState = stderrState,
@@ -1394,6 +1454,12 @@ object LocalCliRunner {
                 prootDiag = extraDiagNote,
                 startedAt = startedAt,
             )
+            if (!generate || !outcome.ok) return outcome
+            val item = turn?.let {
+                mediaHandled = true
+                LocalCliMedia.collect(ctx, rootfs, provider, stickerBot, it.id, outcome.text, startedAt)
+            } ?: return outcome.copy(ok = false, text = "", code = CODE_BAD_OUTPUT, message = "未收到可入库的生成图片")
+            return outcome.copy(text = item.desc, stickerId = item.id)
         } catch (t: Throwable) {
             return Result(
                 ok = false,
@@ -1423,6 +1489,12 @@ object LocalCliRunner {
                     joinThreadQuietly(tIn, 500L)
                     joinThreadQuietly(tOut, 500L)
                     joinThreadQuietly(tErr, 500L)
+                }
+                if (generate && !mediaHandled) runCatching {
+                    // 超时或无正文时也只清理本次 CLI 会话的产物，不入库。
+                    LocalCliMedia.generatedTurn(provider, stdoutBuf.toString("UTF-8"))?.let {
+                        LocalCliMedia.collect(ctx, rootfs, provider, stickerBot, it.id, "", startedAt)
+                    }
                 }
                 guestReqDir?.let { deleteRecursivelyNoFollow(it) }
             }

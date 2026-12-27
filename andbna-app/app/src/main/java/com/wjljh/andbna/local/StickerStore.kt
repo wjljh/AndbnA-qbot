@@ -119,6 +119,7 @@ object StickerStore {
     }
 
     /** 写整库：.tmp → rename（同目录内 rename 原子）。 */
+    @Synchronized
     fun save(ctx: Context, appid: String, items: List<Item>): Boolean = try {
         val arr = JSONArray()
         items.forEach { it ->
@@ -141,7 +142,43 @@ object StickerStore {
         false
     }
 
+    internal fun validBotId(id: String) = id.matches(Regex("[A-Za-z0-9_-]{1,96}"))
+
+    /** 与 UI 增删改共用一把锁。拒绝符号链接、损坏的旧索引、超限或无法解码的图片。 */
+    @Synchronized
+    internal fun addGenerated(ctx: Context, appid: String, image: LocalCliMedia.Image, desc: String): Item {
+        require(validBotId(appid) && desc.isNotBlank() && image.bytes.size.toLong() in 1..MAX_ITEM)
+        val dir = dirOf(ctx, appid)
+        val library = File(dir, LIBRARY)
+        require(LocalCliMedia.privateDir(ctx.filesDir, checkNotNull(dir.parentFile))) { "无效 bot 目录" }
+        check(dir.mkdir() || LocalCliMedia.privateDir(ctx.filesDir, dir)) { "无效表情目录" }
+        require(!java.nio.file.Files.isSymbolicLink(library.toPath()) && library.length() <= 4 * 1024 * 1024)
+        val existing = load(ctx, appid)
+        if (library.exists()) {
+            require(library.isFile)
+            require(JSONObject(library.readText()).getJSONArray("items").length() == existing.size)
+        }
+        require(existing.size < 512 && usedBytes(existing) + image.bytes.size <= MAX_LIBRARY) { "表情库容量已满" }
+        val now = System.currentTimeMillis()
+        val id = newId(now, 1, existing.map { it.id }.toSet())
+        val item = Item(id, "$id.${image.ext}", desc, listOf("AI生图"), now,
+            image.bytes.size.toLong(), image.width, image.height)
+        val dst = File(dir, item.file)
+        check(dst.createNewFile())
+        try {
+            check(AtomicFile.writeBytes(dst, image.bytes))
+            val opts = BitmapFactory.Options().apply { inSampleSize = maxOf(1, maxOf(image.width, image.height) / 256) }
+            checkNotNull(BitmapFactory.decodeFile(dst.path, opts)).recycle()
+            check(save(ctx, appid, existing + item))
+            return item
+        } catch (e: Throwable) {
+            dst.delete()
+            throw e
+        }
+    }
+
     /** 改一条的描述 / 标签（其余字段原样留着）。 */
+    @Synchronized
     fun update(ctx: Context, appid: String, id: String, desc: String, tags: List<String>): Boolean {
         val items = load(ctx, appid).map {
             val t = tags.map { s -> s.trim() }.filter { s -> s.isNotEmpty() }
@@ -151,6 +188,7 @@ object StickerStore {
     }
 
     /** 删一条：原图 + 缩略图 + library.json 一起（先删文件再写库，写库失败也不留孤儿）。 */
+    @Synchronized
     fun delete(ctx: Context, appid: String, id: String): Boolean {
         val items = load(ctx, appid)
         val target = items.firstOrNull { it.id == id } ?: return false
@@ -167,6 +205,7 @@ object StickerStore {
      * 逐个校验格式与 5 MB / 整库 200 MB → 复制到 stickers/<id>.<ext> → 生成缩略图 →
      * 全部追加进 library.json（描述留空，页面立刻要求用户填写）。
      */
+    @Synchronized
     fun importUris(ctx: Context, appid: String, uris: List<Uri>): Imported {
         val dir = dirOf(ctx, appid)
         if (!dir.exists()) dir.mkdirs()

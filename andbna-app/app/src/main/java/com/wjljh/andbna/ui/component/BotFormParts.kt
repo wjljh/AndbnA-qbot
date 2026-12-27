@@ -471,21 +471,20 @@ private fun botSlotSummary(
     globalSlot: String,
     botMain: String,
     globalMain: String,
-    allowLocal: Boolean,
+    preferHttp: Boolean,
     apis: List<HttpApiConfig>,
 ): String = when (value) {
     BotStore.SLOT_PROVIDER_INHERIT -> {
         val effMain = if (botMain != BotStore.SLOT_PROVIDER_INHERIT) botMain else globalMain
         val effGlobal = if (globalSlot == BotStore.SLOT_PROVIDER_INHERIT) {
-            if (BotStore.isLocalSource(effMain)) {
-                if (!allowLocal) "本地不支持识图，将视为关闭"
-                else "主回复为本地 CLI，将自动改用 HTTP API 或关闭"
+            if (preferHttp && BotStore.isLocalSource(effMain)) {
+                "主回复为本地 CLI，将自动改用 HTTP API 或关闭"
             } else {
                 BotStore.sourceDisplayName(effMain, apis)
             }
         } else if (globalSlot == BotStore.SLOT_PROVIDER_OFF) {
             "关闭"
-        } else if (BotStore.isLocalSource(effMain) && BotStore.isLocalSource(globalSlot)) {
+        } else if (preferHttp && BotStore.isLocalSource(effMain) && BotStore.isLocalSource(globalSlot)) {
             "主回复为本地 CLI，将自动改用 HTTP API 或关闭"
         } else {
             BotStore.sourceDisplayName(globalSlot, apis)
@@ -501,7 +500,7 @@ private fun botSlotSummary(
  *  · 继承 ON = 跟随全局（模型配置的来源分配）；
  *  · 继承 OFF = 显示一张本 bot 自己的「来源分配」卡片，结构与全局一致：
  *    主回复来源 / 判定来源 / 摘要来源 / 搜索-LLM 来源 / 识图来源；
- *    每个下拉提供：跟随全局 / 各 HTTP API（按名字）/ Codex 本地 / Antigravity 本地 / 关闭（识图无本地；不可用灰显）。
+ *    每个下拉提供：跟随全局 / 各 HTTP API（按名字）/ Codex 本地 / Antigravity 本地 / 关闭（不可用灰显）。
  *  · 仅写入本 bot 的 localbots.json（llm_source 及四个 llm_*_source），不修改全局 llm.json。
  */
 @Composable
@@ -577,7 +576,7 @@ fun BotFormModelSection(
         val visionOpts = buildBotSlotOptions(
             options = options,
             currentValue = allocation.vision,
-            allowLocal = false,
+            allowLocal = true,
             allowOff = true,
             inheritSummary = "回落全局识图来源",
         )
@@ -652,7 +651,7 @@ fun BotFormModelSection(
                     options.globalJudge,
                     allocation.main,
                     options.globalMain,
-                    allowLocal = true,
+                    preferHttp = true,
                     options.httpApis,
                 ),
                 items = judgeOpts.map { it.label },
@@ -671,7 +670,7 @@ fun BotFormModelSection(
                     options.globalSummary,
                     allocation.main,
                     options.globalMain,
-                    allowLocal = true,
+                    preferHttp = true,
                     options.httpApis,
                 ),
                 items = summaryOpts.map { it.label },
@@ -690,7 +689,7 @@ fun BotFormModelSection(
                     options.globalSearch,
                     allocation.main,
                     options.globalMain,
-                    allowLocal = true,
+                    preferHttp = true,
                     options.httpApis,
                 ),
                 items = searchOpts.map { it.label },
@@ -709,7 +708,7 @@ fun BotFormModelSection(
                     options.globalVision,
                     allocation.main,
                     options.globalMain,
-                    allowLocal = false,
+                    preferHttp = false,
                     options.httpApis,
                 ),
                 items = visionOpts.map { it.label },

@@ -37,6 +37,12 @@ object LocalCliBridge {
         // 未传时按关闭处理（fail-closed）；Python 侧会按 llm.json 的 web_search_enabled（默认 true）显式传入
         val webSearch = reqObj.optBoolean("webSearch", false)
 
+        val image = reqObj.optString("image", "")
+        val bot = reqObj.optString("stickerBot", "")
+        if (bot.isNotEmpty() && (image.isNotEmpty() || !StickerStore.validBotId(bot))) {
+            return errorJson(LocalCliRunner.CODE_BAD_OUTPUT, "无效生图目标")
+        }
+
         // 固定 PROOT_ONLY：忽略任何外部传入的 allowSu
         val result = LocalCliRunner.complete(
             LocalCliRunner.Request(
@@ -47,7 +53,9 @@ object LocalCliBridge {
                 allowSu = false,
                 requestId = requestId,
                 quotaLimitPercent = quotaLimitPercent,
-                webSearch = webSearch,
+                webSearch = webSearch && image.isEmpty(),
+                image = image,
+                stickerBot = bot,
             ),
             mode = LocalCliRunner.BackendMode.PROOT_ONLY,
         )
@@ -56,6 +64,7 @@ object LocalCliBridge {
             JSONObject()
                 .put("ok", true)
                 .put("text", result.text)
+                .apply { if (result.stickerId.isNotEmpty()) put("stickerId", result.stickerId) }
                 .toString()
         } else {
             errorJson(

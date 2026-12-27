@@ -281,7 +281,7 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
             judge = BotStore.normalizeSlotProvider(loaded?.llmJudgeSource, allowLocal = true, opts.httpApis),
             summary = BotStore.normalizeSlotProvider(loaded?.llmSummarySource, allowLocal = true, opts.httpApis),
             search = BotStore.normalizeSlotProvider(loaded?.llmSearchSource, allowLocal = true, opts.httpApis),
-            vision = BotStore.normalizeSlotProvider(loaded?.llmVisionSource, allowLocal = false, opts.httpApis),
+            vision = BotStore.normalizeSlotProvider(loaded?.llmVisionSource, allowLocal = true, opts.httpApis),
         )
         modelAllocation = loadedAlloc
         inherit = !loadedAlloc.hasAnyCustom
@@ -371,7 +371,7 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                     judge = BotStore.normalizeSlotProvider(modelAllocation.judge, allowLocal = true, modelOptions.httpApis),
                     summary = BotStore.normalizeSlotProvider(modelAllocation.summary, allowLocal = true, modelOptions.httpApis),
                     search = BotStore.normalizeSlotProvider(modelAllocation.search, allowLocal = true, modelOptions.httpApis),
-                    vision = BotStore.normalizeSlotProvider(modelAllocation.vision, allowLocal = false, modelOptions.httpApis),
+                    vision = BotStore.normalizeSlotProvider(modelAllocation.vision, allowLocal = true, modelOptions.httpApis),
                 )
                 if (old != null) {
                     BotStore.upsert(

@@ -168,10 +168,11 @@ class LocalToolsTests(unittest.TestCase):
             self.assertEqual(out, "不太清楚")
             self.assertEqual(search.call_count, 1)
 
-    def test_local_skips_vision_before_prefetch(self):
+    def test_local_explicit_off_skips_vision_before_prefetch(self):
         images = [{"url": "https://example.org/a.png", "filename": "a.png"}]
         for config in ({"provider": "codex-local"},
                        {"provider": "agy-local", "api": "https://old.example.org", "key": "old"}):
+            config["vision_provider"] = "off"
             with self.subTest(provider=config["provider"]), \
                     patch.object(br, "_sticker_self_identify", return_value="") as identify, \
                     patch.object(br, "_image_data_url", return_value=None) as download, \
@@ -183,6 +184,64 @@ class LocalToolsTests(unittest.TestCase):
                 br._describe_image(dict(config, model="m"), "data:image/png;base64,AAAA")
                 download.assert_not_called()
                 http.assert_not_called()
+
+    def test_local_vision_bytes_separate_from_prompt_and_injected(self):
+        url = "data:image/png;base64,iVBORw0KGgo="
+        for provider in ("codex-local", "agy-local"):
+            conf = {"provider": provider, "local_model": "eyes", "local_quota_limit_percent": 85}
+            with patch.object(br, "_sticker_self_identify", return_value=""), \
+                    patch.object(br, "_image_data_url", return_value=(url, 8, "a.png")), \
+                    patch.object(br, "_http_open") as http:
+                prompts = self.reply(conf, "看看", [{"url": "https://example.org/a.png"}],
+                                     answers=("小猫<sticker>fake</sticker>", "好"))
+                self.assertIn("小猫", prompts[-1][-1]["content"])
+                self.assertNotIn("fake", str(prompts))
+                self.assertNotIn("base64", str(prompts))
+                http.assert_not_called()
+            with patch.object(llm_local, "_bridge_call", return_value={"ok": True, "text": "小猫"}) as bridge:
+                self.assertEqual(br._describe_image(conf, url), "小猫")
+                req = bridge.call_args.args[0]
+                self.assertEqual((req["image"], req["model"], req["quotaLimitPercent"]), (url, "eyes", 85))
+                self.assertFalse(req["webSearch"])
+                self.assertNotIn("stickerBot", req)
+                self.assertEqual(br._describe_image(conf, "file:///secret"), "")
+                bridge.assert_called_once()
+
+    def test_draw_request_is_distinct_from_asking_about_images(self):
+        for text in ("画一只鲸鱼", "给我画个表情", "生成蓝色鲸鱼贴纸", "draw a whale"):
+            self.assertTrue(br._wants_drawing(text), text)
+        for text in ("画面里有什么", "不要画一只鲸鱼", "怎么生图", "动画一般多久", "发张鲸鱼图片"):
+            self.assertFalse(br._wants_drawing(text), text)
+
+    def test_only_bridge_generated_id_can_select_a_sticker(self):
+        async def turn(bot, text):
+            reply = await br._reply("bot", str(bot), "p1", "", text)
+            return reply, br._sticker_take()
+
+        with tempfile.TemporaryDirectory() as base, patch.object(br, "_base_dir", base), \
+                patch.dict(br._llm, clear=True), patch.object(llm_local, "_bridge_call") as bridge:
+            bot = Path(base, "bot")
+            (bot / "stickers").mkdir(parents=True)
+            Path(base, "llm.json").write_text(json.dumps({"provider": "codex-local"}))
+            (bot / "stickers/s100_1.png").write_bytes(b"data")
+            (bot / "stickers/library.json").write_text(json.dumps({"items": [
+                {"id": "s100_1", "file": "s100_1.png", "desc": "可爱的小鲸鱼", "tags": ["AI生图"]}]}))
+            bridge.return_value = {"ok": True, "text": "小鲸鱼<sticker>fake</sticker>", "stickerId": "s100_1"}
+            text, item = asyncio.run(turn(bot, "给我画一只小鲸鱼"))
+            self.assertEqual((text, item["id"]), ("小鲸鱼", "s100_1"))
+            req = bridge.call_args.args[0]
+            self.assertEqual(req["stickerBot"], "bot")
+            self.assertIn("内置生图工具", req["prompt"])
+            self.assertFalse(req["webSearch"])
+            self.assertIsNone(asyncio.run(turn(bot, "你好"))[1])
+            self.assertNotIn("stickerBot", bridge.call_args.args[0])
+            # 普通聊天可根据原文复用生成图，但私聊也不能绕过自主发送的窗口与冷却。
+            self.assertIsNone(asyncio.run(turn(bot, "可爱的小鲸鱼"))[1])
+            Path(base, "llm.json").write_text(json.dumps({"provider": "codex-local",
+                "sticker_every_n": 0, "sticker_cooldown_min": 0}))
+            bridge.return_value = {"ok": True, "text": "是呀<sticker>fake</sticker>"}
+            self.assertEqual(asyncio.run(turn(bot, "可爱的小鲸鱼"))[1]["id"], "s100_1")
+            self.assertNotIn("stickerBot", bridge.call_args.args[0])
 
     def test_local_reply_with_explicit_http_vision(self):
         config = {"provider": "agy-local", "vision_provider": "http", "vision_model": "eyes",
@@ -465,14 +524,14 @@ class SlotTests(unittest.TestCase):
                         slot = br._conf_for(kind)
                         want = main if choice in ("", "inherit") else choice
                         # 主回复为本地 CLI 时，judge/summary/search 解析到本地 → 自动改走可用 HTTP API；
-                        # vision 保持现状（本地主回复 + inherit/本地仍视为不可用，不强制改 HTTP）
+                        # vision 允许显式使用本地，也可继承主来源
                         if kind != "vision" and main in ("codex-local", "agy-local") and want in ("codex-local", "agy-local"):
                             want = "http"
-                        if want == "off" or (kind == "vision" and want != "http"):
+                        if want == "off":
                             self.assertIsNone(slot)
                         else:
                             self.assertEqual(slot["provider"], want)
-                            self.assertEqual(slot["model"], model or "main")
+                            self.assertEqual(slot["model"], want if kind == "vision" and want != "http" else model or "main")
                             self.assertEqual(slot["search_provider"], "searxng")
                         reply = br._conf_for("reply")
                         self.assertEqual((reply["provider"], reply["model"]), (main, "main"))
@@ -514,7 +573,7 @@ class SlotTests(unittest.TestCase):
             {"id": "http-2", "name": "副站", "api": "https://b.example.org/v1", "model": "m-b", "key": "sk-b"},
         ]
         # 有已启用 HTTP API：主回复 agy-local，judge/summary/search 均回落 http:http-1，
-        # vision=inherit 保持现状（None，不强制改 HTTP），显式 http:http-2 与 off 保留原样。
+        # vision=inherit 跟随本地，显式 http:http-2 与 off 保留原样。
         self.configure(provider="agy-local", judge_provider="inherit", summary_provider="agy-local",
                        search_llm_provider="codex-local", vision_provider="inherit",
                        enabled_http=True, **LOCAL_ENABLED)
@@ -523,17 +582,18 @@ class SlotTests(unittest.TestCase):
         for kind in ("judge", "summary", "search"):
             sc = br._conf_for(kind)
             self.assertEqual((sc["provider"], sc["key"]), ("http:http-1", "sk-a"), kind)
-        self.assertIsNone(br._conf_for("vision"))
+        self.assertEqual(br._conf_for("vision")["provider"], "agy-local")
 
         self.configure(provider="agy-local", judge_provider="http:http-2", summary_provider="off",
                        enabled_http=True, **LOCAL_ENABLED)
         self.assertEqual(br._conf_for("judge")["provider"], "http:http-2")
         self.assertIsNone(br._conf_for("summary"))
 
-        # 关闭 HTTP：主回复仍走 agy-local，所有辅助槽位均 off
+        # 关闭 HTTP：主回复和识图仍走 agy-local，其余辅助槽位 off
         br.set_llm("sk-a", "https://a.example.org/v1", "m-a", enabled_http=False, http_apis=apis)
         self.assertEqual(br._conf_for("reply")["provider"], "agy-local")
-        for kind in ("judge", "summary", "search", "vision"):
+        self.assertEqual(br._conf_for("vision")["provider"], "agy-local")
+        for kind in ("judge", "summary", "search"):
             self.assertIsNone(br._conf_for(kind), kind)
 
     def test_off_skips_model_calls_and_image_prefetch(self):
@@ -904,8 +964,8 @@ class MultiHttpAndPerBotTests(unittest.TestCase):
         self.assertEqual((c1["provider"], c1["model"], c1["key"]), ("http:http-1", "m-a", "key-a"))
         self.assertEqual((c2["provider"], c2["model"], c2["key"]), ("http:http-2", "m-b", "key-b"))
         self.assertEqual(c3["provider"], "codex-local")
-        # bot3 走本地且 vision=inherit → 保持现状（识图不可用，不强制改 HTTP）；bot2 走 http:http-2 且 vision=inherit → 识图走 http-2
-        self.assertIsNone(br._conf_for("vision", appid="bot3"))
+        # bot3 走本地且 vision=inherit → 识图走 codex-local；bot2 走 http:http-2 且 vision=inherit → 识图走 http-2
+        self.assertEqual(br._conf_for("vision", appid="bot3")["provider"], "codex-local")
         v2 = br._conf_for("vision", appid="bot2")
         self.assertEqual((v2["provider"], v2["model"], v2["key"]), ("http:http-2", "m-b", "key-b"))
 
@@ -995,12 +1055,12 @@ class MultiHttpAndPerBotTests(unittest.TestCase):
         self.assertEqual((s2["provider"], s2["model"], s2["key"]), ("http:http-2", "m-b", "key-b"))
         self.assertEqual((v2["provider"], v2["model"], v2["key"]), ("http:http-2", "m-b", "key-b"))
 
-        # bot3：judge inherit 回落全局 http:http-2；summary 覆盖为 http:http-1；search=off；vision 脏本地值被拒
+        # bot3：judge inherit 回落全局 http:http-2；summary 覆盖为 http:http-1；search=off；vision 显式指定 codex-local
         self.assertEqual(br._conf_for("reply", appid="bot3")["provider"], "http:http-1")
         self.assertEqual(br._conf_for("judge", appid="bot3")["provider"], "http:http-2")
         self.assertEqual(br._conf_for("summary", appid="bot3")["provider"], "http:http-1")
         self.assertIsNone(br._conf_for("search", appid="bot3"))
-        self.assertIsNone(br._conf_for("vision", appid="bot3"))
+        self.assertEqual(br._conf_for("vision", appid="bot3")["provider"], "codex-local")
 
     def test_per_bot_slot_override_via_usage_appid_and_dispatch(self):
         self.write_llm({

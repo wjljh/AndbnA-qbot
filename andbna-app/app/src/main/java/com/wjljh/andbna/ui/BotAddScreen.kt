@@ -101,7 +101,7 @@ fun BotAddScreen(metrics: Metrics, onBack: () -> Unit, onCreated: (String) -> Un
                     judge = BotStore.normalizeSlotProvider(modelAllocation.judge, allowLocal = true, modelOptions.httpApis),
                     summary = BotStore.normalizeSlotProvider(modelAllocation.summary, allowLocal = true, modelOptions.httpApis),
                     search = BotStore.normalizeSlotProvider(modelAllocation.search, allowLocal = true, modelOptions.httpApis),
-                    vision = BotStore.normalizeSlotProvider(modelAllocation.vision, allowLocal = false, modelOptions.httpApis),
+                    vision = BotStore.normalizeSlotProvider(modelAllocation.vision, allowLocal = true, modelOptions.httpApis),
                 )
                 val nextBot = if (old != null) {
                     // 覆盖已有 bot 时用 old.copy 保留延迟/判定覆盖与损坏密文兜底，避免静默抹掉高级配置

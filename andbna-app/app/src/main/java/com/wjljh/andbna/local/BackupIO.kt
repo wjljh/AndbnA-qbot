@@ -595,7 +595,7 @@ object BackupIO {
             old?.llmSearchSource ?: BotStore.SLOT_PROVIDER_INHERIT
         }
         val llmVisionSource = if (p.has("llm_vision_source")) {
-            BotStore.normalizeSlotProvider(p.optString("llm_vision_source", ""), allowLocal = false)
+            BotStore.normalizeSlotProvider(p.optString("llm_vision_source", ""), allowLocal = true)
         } else {
             old?.llmVisionSource ?: BotStore.SLOT_PROVIDER_INHERIT
         }
@@ -852,6 +852,7 @@ object BackupIO {
             var importedJudgeProvider: String? = null
             var importedSummaryProvider: String? = null
             var importedSearchProvider: String? = null
+            var importedVisionProvider: String? = null
 
             // provider / local_model / local_timeout_sec 严格类型与范围校验，非法值不覆盖现有配置
             if (l.has("provider")) {
@@ -964,7 +965,8 @@ object BackupIO {
             if (l.has("vision_provider")) {
                 val clean = (l.opt("vision_provider") as? String)?.trim()?.lowercase(Locale.US)
                 if (isValidImportSlotProvider(clean)) {
-                    ctx.visionProvider = BotStore.normalizeSlotProvider(clean, allowLocal = false, currentApis)
+                    importedVisionProvider = BotStore.normalizeSlotProvider(clean, allowLocal = true, currentApis)
+                    ctx.visionProvider = importedVisionProvider
                 } else {
                     log("导入忽略非法 vision_provider 字段（保留现有值）")
                 }
@@ -975,6 +977,7 @@ object BackupIO {
                 importedJudgeProvider,
                 importedSummaryProvider,
                 importedSearchProvider,
+                importedVisionProvider,
             )
             if (!l.has("enabled_http") && (importedHttpNonEmpty || importedSources.any { BotStore.isHttpSource(it) })) {
                 ctx.enabledHttp = true
@@ -1299,7 +1302,7 @@ object BackupIO {
                         edit.remove("vision_provider")
                     } else {
                         val v = ps.opt("vision_provider")
-                        if (v is String) edit.putString("vision_provider", BotStore.normalizeSlotProvider(v, allowLocal = false))
+                        if (v is String) edit.putString("vision_provider", BotStore.normalizeSlotProvider(v, allowLocal = true))
                     }
                 }
                 if (ps.has("local_quota_limit_percent")) {

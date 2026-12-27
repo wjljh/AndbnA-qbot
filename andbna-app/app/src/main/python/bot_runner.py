@@ -1385,7 +1385,7 @@ def _provider_enabled(conf, provider, *, selected=False):
     # 旧配置未写三路开关。主来源或任一合法辅助槽位在用的本地 CLI 继续启用。
     return p == "http" or selected or any(
         str(conf.get(field) or "").strip().lower() == p
-        for field in ("provider", "judge_provider", "summary_provider", "search_llm_provider")
+        for field in ("provider", *_SLOT_PROVIDERS.values())
     )
 
 
@@ -1443,7 +1443,7 @@ def _provider_for(conf, kind):
     kind_norm = str(kind or "reply").strip().lower() or "reply"
     main = _main_source(conf.get("main_provider", conf.get("provider")))
     field = _SLOT_PROVIDERS.get(kind_norm)
-    choice = _norm_bot_slot_source(conf.get(field), allow_local=kind_norm != "vision") if field else "inherit"
+    choice = _norm_bot_slot_source(conf.get(field)) if field else "inherit"
     # 兼容直接传入未经过 _llm_settings 合并的原始 conf：若上下文存在 _usage_appid，则补充查 bot 级覆盖。
     if "_bot_sources_applied" not in conf:
         aid = str(_usage_appid.get() or "").strip()
@@ -1457,7 +1457,7 @@ def _provider_for(conf, kind):
         # 旧配置的未知主来源沿用 HTTP；显式指定的未知槽位不回退。
         choice = main if (_is_known_provider(main) or main == "off") else "http"
     # 避免本地 CLI 被判定/摘要/搜索-LLM 频繁调度：主回复为本地 CLI 时，这三个辅助槽位不复用本地，
-    # 自动按第一个已启用且可用的 HTTP API 处理，没有可用 HTTP 就关闭；vision 留待下一轮本地识图不强制改写。
+    # 自动按第一个已启用且可用的 HTTP API 处理，没有可用 HTTP 就关闭；vision 默认跟随主回复。
     if kind_norm in ("judge", "summary", "search") and main in _LOCAL_PROVIDERS and choice in _LOCAL_PROVIDERS:
         choice = _first_usable_http_provider(conf)
     if not _is_known_provider(choice) or not _provider_enabled(conf, choice, selected=True):
@@ -1504,7 +1504,7 @@ def _bot_llm_sources(appid, base_dir=""):
         "judge": _norm_bot_slot_source(entry.get("llm_judge_source"), allow_local=True, is_main=False),
         "summary": _norm_bot_slot_source(entry.get("llm_summary_source"), allow_local=True, is_main=False),
         "search": _norm_bot_slot_source(entry.get("llm_search_source"), allow_local=True, is_main=False),
-        "vision": _norm_bot_slot_source(entry.get("llm_vision_source"), allow_local=False, is_main=False),
+        "vision": _norm_bot_slot_source(entry.get("llm_vision_source"), allow_local=True, is_main=False),
     }
 
 
@@ -1572,7 +1572,7 @@ def _llm_settings(base_dir, appid=""):
     s_fields = str(c.get("search_fields") or "").strip() or "results[].title,url,summary"
     # 余额接口地址只在特殊场景手填（中转站 / 验收时造坏地址）；留空按 api 推导
     balance_api = str(c.get("balance_api") or "").strip()
-    providers = {field: _norm_bot_slot_source(c.get(field), allow_local=kind != "vision")
+    providers = {field: _norm_bot_slot_source(c.get(field))
                  for kind, field in _SLOT_PROVIDERS.items()}
     if bot_srcs:
         for slot_kind, field in _SLOT_PROVIDERS.items():
@@ -1635,11 +1635,15 @@ def _slot_conf(conf, kind):
         return None
     kind = str(kind or "reply").strip().lower() or "reply"
     provider = _provider_for(conf, kind)
-    if provider == "off" or (kind == "vision" and not _is_http_provider(provider)):
+    if provider == "off":
         return None
     main_p = conf.get("main_provider", conf.get("provider", "http"))
     if provider in _LOCAL_PROVIDERS:
         out = dict(conf, main_provider=main_p, provider=provider, slot=kind)
+        if kind == "vision":
+            key = "local_model_codex" if provider == "codex-local" else "local_model_agy"
+            out["model"] = conf.get(key) or conf.get("local_model") or provider
+            return out
         field = _SLOTS.get(kind)
         if field:
             out["model"] = _model_name(conf.get(field)) or conf.get("model", "")
@@ -2045,7 +2049,8 @@ def _call_llm_sync(conf, messages, max_tokens=400, temperature=0.9):
         sink["is_local"] = is_local
     if is_local:
         import llm_local
-        text = llm_local.complete(conf, messages, max_tokens, temperature, appid=_usage_appid.get())
+        kwargs = {"sticker_sink": sink} if isinstance(sink, dict) and sink.get("generate") else {}
+        text = llm_local.complete(conf, messages, max_tokens, temperature, appid=_usage_appid.get(), **kwargs)
         return _strip_local_action_tags(text)
     return _call_http_sync(conf, messages, max_tokens, temperature)
 
@@ -3479,45 +3484,52 @@ def _describe_image(conf, data_url, appid="", name="图片", nbytes=0):
     if not conf:
         return ""
     try:
-        model = conf["model"]
+        model = conf.get("model") or conf["provider"]
         log("识图：%s（%d KB）交给模型 %s" % (name, max(1, nbytes // 1024), model), appid, cat="系统", lv="detail")
-        content = [
-            {"type": "text", "text": _VISION_HINT},
-            {"type": "image_url", "image_url": {"url": data_url}},
-        ]
-        body_obj = _req_body(conf, model, [{"role": "user", "content": content}], 1200, 0.3)
-        _log_body(body_obj)
-        body = json.dumps(body_obj).encode("utf-8")
-        req = urllib.request.Request(conf["api"], data=body, method="POST", headers={
-            "Content-Type": "application/json",
-            "Authorization": "Bearer " + conf["key"],
-        })
-        try:
-            with _http_open(req, 40) as r:
-                d = json.loads(r.read(_HTTP_LLM_MAX).decode("utf-8", "replace"))
-        except urllib.error.HTTPError as e:
-            code = int(getattr(e, "code", 0) or 0)
-            detail = ""
+        if _is_local_conf(conf):
+            import llm_local
+            desc = llm_local.complete(
+                conf, [{"role": "user", "content": _VISION_HINT}], 1200, 0.3,
+                appid=appid, image=data_url)
+            desc = _strip_local_action_tags(desc)[:1200]
+        else:
+            content = [
+                {"type": "text", "text": _VISION_HINT},
+                {"type": "image_url", "image_url": {"url": data_url}},
+            ]
+            body_obj = _req_body(conf, model, [{"role": "user", "content": content}], 1200, 0.3)
+            _log_body(body_obj)
+            body = json.dumps(body_obj).encode("utf-8")
+            req = urllib.request.Request(conf["api"], data=body, method="POST", headers={
+                "Content-Type": "application/json",
+                "Authorization": "Bearer " + conf["key"],
+            })
             try:
-                detail = _redact_secrets(e.read(32768).decode("utf-8", "replace")[:300])
+                with _http_open(req, 40) as r:
+                    d = json.loads(r.read(_HTTP_LLM_MAX).decode("utf-8", "replace"))
+            except urllib.error.HTTPError as e:
+                code = int(getattr(e, "code", 0) or 0)
+                detail = ""
+                try:
+                    detail = _redact_secrets(e.read(32768).decode("utf-8", "replace")[:300])
+                except Exception:
+                    detail = repr(e)
+                low = detail.lower()
+                if code in (400, 413, 415, 422) or "image" in low or "vision" in low:
+                    log("识图失败：模型 %s 不支持图片输入（HTTP %d）：%s"
+                        % (model, code, detail.replace(chr(10), " ")[:160]), appid, cat="错误")
+                else:
+                    log("识图失败：模型 %s 返回 HTTP %d：%s"
+                        % (model, code, detail.replace(chr(10), " ")[:160]), appid, cat="错误")
+                return ""
+            except Exception as e:
+                log("识图失败：%r（模型 %s）" % (e, model), appid, cat="错误")
+                return ""
+            _usage_from_response(conf, d)     # 识图也吃 token：记进 usage.json（槽位 vision）
+            try:
+                desc = _extract_text((d.get("choices") or [{}])[0].get("message") or {})
             except Exception:
-                detail = repr(e)
-            low = detail.lower()
-            if code in (400, 413, 415, 422) or "image" in low or "vision" in low:
-                log("识图失败：模型 %s 不支持图片输入（HTTP %d）：%s"
-                    % (model, code, detail.replace(chr(10), " ")[:160]), appid, cat="错误")
-            else:
-                log("识图失败：模型 %s 返回 HTTP %d：%s"
-                    % (model, code, detail.replace(chr(10), " ")[:160]), appid, cat="错误")
-            return ""
-        except Exception as e:
-            log("识图失败：%r（模型 %s）" % (e, model), appid, cat="错误")
-            return ""
-        _usage_from_response(conf, d)     # 识图也吃 token：记进 usage.json（槽位 vision）
-        try:
-            desc = _extract_text((d.get("choices") or [{}])[0].get("message") or {})
-        except Exception:
-            desc = ""
+                desc = ""
         if not desc:
             log("识图失败：模型 %s 返回里没有 content" % model, appid, cat="错误")
             return ""
@@ -3531,7 +3543,7 @@ def _describe_image(conf, data_url, appid="", name="图片", nbytes=0):
             "unable to view the image", "does not support image", "cannot see this image",
         ):
             if bad in low:
-                log("识图失败：模型 %s 不支持图片输入（HTTP 200，模型回答：%s）"
+                log("识图失败：模型 %s 不支持图片输入（模型回答：%s）"
                     % (model, desc[:60]), appid, cat="错误")
                 return ""
         return desc
@@ -10198,7 +10210,7 @@ def _roster(base=""):
             "llm_judge_source": _norm_bot_slot_source(e.get("llm_judge_source"), allow_local=True, is_main=False),
             "llm_summary_source": _norm_bot_slot_source(e.get("llm_summary_source"), allow_local=True, is_main=False),
             "llm_search_source": _norm_bot_slot_source(e.get("llm_search_source"), allow_local=True, is_main=False),
-            "llm_vision_source": _norm_bot_slot_source(e.get("llm_vision_source"), allow_local=False, is_main=False),
+            "llm_vision_source": _norm_bot_slot_source(e.get("llm_vision_source"), allow_local=True, is_main=False),
             "judge_level_override": str(e.get("judge_level_override") or "").strip().lower(),
             "dmin": _int_or(e.get("reply_delay_min_ms"), 0, 0, 600000),
             "dmax": _int_or(e.get("reply_delay_max_ms"), 0, 0, 600000),
@@ -11899,6 +11911,37 @@ def _sticker_nl_kw(mid):
     return s
 
 
+_DRAW_REQUEST = re.compile(
+    r"(?:^|[，。！？、\s]|帮我|给我|请你?|能否|来|想让你|可以)(?:画(?!面|质|风|得|师|家|报|像素)|绘制|生图|文生图)"
+    r"|(?<![动绘图漫油插壁])画(?:一|个|张|只|幅|些|条|朵|头|出|点)"
+    r"|(?:生成|制作|绘制|设计|创作|做).{0,40}?(?:表情|贴纸|插画|图|头像|海报|壁纸)"
+    r"|\b(?:draw (?:me |an? )|generate (?:an? )?(?:image|picture|sticker))\b", re.I)
+
+
+def _wants_drawing(text):
+    text = str(text or "")
+    if re.search(r"(?:不要|不用|不想|别|无需|禁止|如何|怎么|支持).{0,8}(?:画|生图|生成|制作|绘制)", text):
+        return False
+    return bool(_DRAW_REQUEST.search(text))
+
+
+def _local_sticker_match(botdir, incoming):
+    """本地不解析选图标签。只用本轮原文与生成图描述匹配连续四个汉字，仍需经过窗口和冷却。"""
+    if not _sticker_enabled():
+        return None
+    words = set(re.findall(r"(?=([\u4e00-\u9fff]{4}))", incoming[:512]))
+    if not words:
+        return None
+    best, score = None, 0
+    for item in reversed(_sticker_library(botdir)):
+        if "AI生图" not in item["tags"]:
+            continue
+        hits = len(words.intersection(re.findall(r"(?=([\u4e00-\u9fff]{4}))", item["desc"][:160])))
+        if hits > score and _sticker_cooldown_left(botdir, item["id"]) <= 0:
+            best, score = item["id"], hits
+    return best
+
+
 def _sticker_nl_of(text):
     """自然语言要表情？→ (是不是, 关键词)。关键词取不出 = 空串（= 整库随机）。"""
     m = _STICKER_NL_RE.search(" ".join(str(text or "").split()))
@@ -11930,6 +11973,8 @@ async def sticker_nl(appid, botdir, message, key, text, gid="", mid=""):
     want, kw = _sticker_nl_of(text)
     if not want:
         return False
+    if _wants_drawing(text) and _is_local_conf(_llm_conf(_base_dir, appid=appid)):
+        return False  # “给我画个表情包”不要被旧图库随机选图抢先消费
     key = str(key or "")
     gid = str(gid or "")
     api = getattr(message, "_api", None)
@@ -18190,11 +18235,15 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
         # 真机出现过「她以为我没 @ 她」。这里如实告诉模型发生了什么。
         incoming = "（只 @ 了你，没有正文）" if str(key or "")[:1] == "g" else "（空消息）"
     conf = _llm_conf(_base_dir) if _base_dir else None
+    # 在识图、历史和网页注入前，仅由本轮原文开启生图；模型文本不承担任何控制功能。
+    original_text = incoming or ""
+    generate = bool(_is_local_conf(conf) and str(key or "")[:1] in ("g", "p")
+                    and _wants_drawing(original_text))
     self_sticker_fact = ""
     if images:
         vconf = _slot_conf(conf, "vision")
         if not vconf:
-            log("识图跳过：没有可用的 HTTP 视觉配置，这条按纯文本处理", appid, cat="系统")
+            log("识图跳过：没有可用的识图来源，这条按纯文本处理", appid, cat="系统")
         else:
             prefetched = {}
             if str(key or "")[:1] in ("g", "p"):
@@ -18298,7 +18347,7 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
         vblock = await asyncio.to_thread(_video_block, appid, botdir, incoming or "")
         if vblock:
             msgs.insert(len(msgs) - 1, {"role": "system", "content": vblock})
-        source_sink = {"provider": "", "is_local": False}
+        source_sink = {"provider": "", "is_local": False, "generate": generate}
         _sink_tok = _llm_source_sink.set(source_sink)
         try:
             text = await asyncio.to_thread(_call_llm_sync, conf, msgs)
@@ -18354,6 +18403,14 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
                 ([user_entry] if user_entry else []) + [("assistant", text, "")])
             user_saved = True
             await asyncio.to_thread(_arc_reply_by_key, botdir, key, text)
+            if str(key or "")[:1] in ("g", "p"):
+                _sticker_bump(key)
+                sid = (source_sink.get("sticker_id") if generate else
+                       _local_sticker_match(botdir, original_text))
+                if sid and re.fullmatch(r"s[0-9]+_[0-9]+", sid):
+                    direct = generate and (bool(_sticker_direct.get()) or str(key).startswith("p"))
+                    pick, _ = _sticker_pick(appid, botdir, key, sid, direct=direct)
+                    _sticker_pending.set(pick)
             return text
         # ①' 存档召回：模型只输出一行 <recall>关键词</recall> → 查本地库、拼进第二次请求。
         #    最多 1 轮（不像联网能连续追问）：翻本机记录一次就够，翻到了也用不着再翻。

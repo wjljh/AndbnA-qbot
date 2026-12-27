@@ -44,7 +44,7 @@ data class LocalBot(
     val useGlobalLlm: Boolean = true,
     /** 本 bot 独立选择的主回复来源：inherit | http:<id> | codex-local | agy-local */
     val llmSource: String = BotStore.SLOT_PROVIDER_INHERIT,
-    /** 本 bot 四个槽位独立来源：inherit | http:<id> | codex-local | agy-local | off（识图不含本地） */
+    /** 本 bot 四个槽位独立来源：inherit | http:<id> | codex-local | agy-local | off */
     val llmJudgeSource: String = BotStore.SLOT_PROVIDER_INHERIT,
     val llmSummarySource: String = BotStore.SLOT_PROVIDER_INHERIT,
     val llmSearchSource: String = BotStore.SLOT_PROVIDER_INHERIT,
@@ -115,7 +115,7 @@ data class LocalBot(
             val normJudge = BotStore.normalizeSlotProvider(j.optString("llm_judge_source", ""), allowLocal = true)
             val normSummary = BotStore.normalizeSlotProvider(j.optString("llm_summary_source", ""), allowLocal = true)
             val normSearch = BotStore.normalizeSlotProvider(j.optString("llm_search_source", ""), allowLocal = true)
-            val normVision = BotStore.normalizeSlotProvider(j.optString("llm_vision_source", ""), allowLocal = false)
+            val normVision = BotStore.normalizeSlotProvider(j.optString("llm_vision_source", ""), allowLocal = true)
             val hasCustom = normSource != BotStore.SLOT_PROVIDER_INHERIT ||
                 normJudge != BotStore.SLOT_PROVIDER_INHERIT ||
                 normSummary != BotStore.SLOT_PROVIDER_INHERIT ||
@@ -598,7 +598,7 @@ object BotStore {
      * 归一化槽位来源值：支持 inherit / http:<id> / http / codex-local / agy-local / off。
      * 与 Python 侧 _provider_for 同一口径：
      * - 仅 null（缺键）/ 空串 / 显式 "inherit" 允许继承；
-     * - [allowLocal] 为 false（识图槽位）时，本地来源统一视为 off；
+     * - [allowLocal] 为 false 时，本地来源统一视为 off；
      * - 其余未知值一律按 "off" 处理（绝不回落成 inherit）。
      */
     fun normalizeSlotProvider(
@@ -1402,19 +1402,21 @@ object BotStore {
         val resolvedJudge = resolveSlotFrom(prefs, existing, "judge_provider", allowLocal = true, httpApis = httpApis)
         val resolvedSummary = resolveSlotFrom(prefs, existing, "summary_provider", allowLocal = true, httpApis = httpApis)
         val resolvedSearch = resolveSlotFrom(prefs, existing, "search_llm_provider", allowLocal = true, httpApis = httpApis)
-        val resolvedVision = resolveSlotFrom(prefs, existing, "vision_provider", allowLocal = false, httpApis = httpApis)
+        val resolvedVision = resolveSlotFrom(prefs, existing, "vision_provider", allowLocal = true, httpApis = httpApis)
 
         // 迁移逻辑（与 Python _provider_enabled 一致）：
         // 缺键时 enabled_http 默认 true；enabled_codex_local / enabled_agy_local 默认 false，
-        // 但若现有主来源或任一合法辅助槽位（不含识图）已是 codex-local / agy-local 则自动迁移为 true
+        // 但若现有主来源或任一合法辅助槽位已是 codex-local / agy-local 则自动迁移为 true
         val codexUsed = resolvedProvider == LocalCliRunner.PROVIDER_CODEX ||
             resolvedJudge == LocalCliRunner.PROVIDER_CODEX ||
             resolvedSummary == LocalCliRunner.PROVIDER_CODEX ||
-            resolvedSearch == LocalCliRunner.PROVIDER_CODEX
+            resolvedSearch == LocalCliRunner.PROVIDER_CODEX ||
+            resolvedVision == LocalCliRunner.PROVIDER_CODEX
         val agyUsed = resolvedProvider == LocalCliRunner.PROVIDER_AGY ||
             resolvedJudge == LocalCliRunner.PROVIDER_AGY ||
             resolvedSummary == LocalCliRunner.PROVIDER_AGY ||
-            resolvedSearch == LocalCliRunner.PROVIDER_AGY
+            resolvedSearch == LocalCliRunner.PROVIDER_AGY ||
+            resolvedVision == LocalCliRunner.PROVIDER_AGY
 
         val resolvedEnabledHttp = resolveEnabledFrom(prefs, existing, "enabled_http", defaultVal = true)
         val resolvedEnabledCodex = resolveEnabledFrom(prefs, existing, "enabled_codex_local", defaultVal = codexUsed)
@@ -1519,7 +1521,7 @@ object BotStore {
             sp(this).edit().putString("enabled_agy_local", if (v) "1" else "0").apply()
         }
 
-    /** 四个槽位独立来源：inherit | http | codex-local | agy-local | off（识图不支持本地，视为 off）。 */
+    /** 四个槽位独立来源：inherit | http | codex-local | agy-local | off。 */
     var Context.judgeProvider: String
         get() = readEffectiveLocalConfig(this).judgeProvider
         set(v) {
@@ -1541,7 +1543,7 @@ object BotStore {
     var Context.visionProvider: String
         get() = readEffectiveLocalConfig(this).visionProvider
         set(v) {
-            sp(this).edit().putString("vision_provider", normalizeSlotProvider(v, allowLocal = false)).apply()
+            sp(this).edit().putString("vision_provider", normalizeSlotProvider(v, allowLocal = true)).apply()
         }
 
     /** 本地 CLI 5 小时窗口额度上限百分比（0~100，0 = 不限）。 */

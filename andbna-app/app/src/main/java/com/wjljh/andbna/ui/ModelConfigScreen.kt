@@ -90,7 +90,7 @@ private sealed interface ModelConfigSub : NavKey {
  *  · 「HTTP API 配置」：支持多组 HTTP API（id 自增 http-1/http-2…、可改名、Key 独立加密不落 llm.json），
  *    点条目编辑、点「新建」新增，支持删除（被全局/槽位/bot 引用时阻止并提示）；
  *  · 「来源分配」：主回复 + 4 个槽位（判定 / 摘要 / 搜索-LLM / 识图）按名字选各个 HTTP API 或本地来源
- *    （识图不含本地来源）；
+ *    （识图默认跟随主回复）；
  *  · 「本地模型设置」：Codex / Antigravity 专用本地模型、本地超时秒数、5 小时窗口额度上限；
  *  · 「上下文窗口」与「联网搜索」保留。
  */
@@ -176,6 +176,26 @@ fun ModelConfigScreen(
 
     var configLoaded by remember { mutableStateOf(false) }
     var saving by remember { mutableStateOf(false) }
+
+    var loadingModels by remember { mutableStateOf("") }
+    var pickProvider by remember { mutableStateOf("") }
+    var localChoices by remember { mutableStateOf(emptyList<String>()) }
+
+    fun readModels(provider: String) {
+        if (!configLoaded || saving || loadingModels.isNotEmpty()) return
+        loadingModels = provider
+        scope.launch {
+            try {
+                localChoices = withContext(Dispatchers.IO) {
+                    runCatching { LocalCliRunner.listModels(ctx, provider) }.getOrDefault(emptyList())
+                }
+                if (localChoices.isEmpty()) AppToast.show("未读到模型，请检查扩展安装和登录状态，或手动填写")
+                else pickProvider = provider
+            } finally {
+                loadingModels = ""
+            }
+        }
+    }
 
     fun buildEnabledSourceKeys(
         httpOn: Boolean,
@@ -521,6 +541,32 @@ fun ModelConfigScreen(
         }
     }
 
+    ModelPickSheet(
+        show = pickProvider.isNotEmpty(),
+        title = "选择${sourceGroupLabel(pickProvider)}模型（选中即保存）",
+        models = localChoices,
+        current = if (pickProvider == LocalCliRunner.PROVIDER_CODEX) localModelCodex else localModelAgy,
+        onDismiss = { pickProvider = "" },
+        onPick = { picked ->
+            val provider = pickProvider
+            pickProvider = ""
+            if (!saving && provider.isNotEmpty()) {
+                saving = true
+                scope.launch {
+                    try {
+                        val ok = withContext(Dispatchers.IO) {
+                            runCatching { ModelPrefs.selectLocalModel(ctx, provider, picked) }.getOrDefault(false)
+                        }
+                        if (provider == LocalCliRunner.PROVIDER_CODEX) localModelCodex = picked else localModelAgy = picked
+                        AppToast.show(if (ok) "已保存模型「$picked」" else "模型保存或同步失败，请手动保存重试")
+                    } finally {
+                        saving = false
+                    }
+                }
+            }
+        },
+    )
+
     // 内部双层 NavDisplay：主页面 + 新建/编辑 HTTP API 页
     NavDisplay(
         backStack = subStack,
@@ -616,7 +662,7 @@ fun ModelConfigScreen(
                     }
                 }
 
-                // ③ 来源分配：主回复 + 4 个槽位（HTTP 按各个配置名字列出；识图不给本地选项；失效引用保留并提示修复）
+                // ③ 来源分配：主回复 + 4 个槽位（HTTP 按各个配置名字列出；失效引用保留并提示修复）
                 val mainOpts = buildMainSourceOptions(enabledSourceKeys, llmProvider, httpApis)
                 val mainSourceIndex = mainOpts.indexOfFirst { it.value == llmProvider }.coerceAtLeast(0)
 
@@ -649,9 +695,7 @@ fun ModelConfigScreen(
                 )
                 val visionBaseKeys = buildList {
                     add(BotStore.SLOT_PROVIDER_INHERIT)
-                    if (enabledHttp) {
-                        httpApis.forEach { add(BotStore.httpSourceValue(it.id)) }
-                    }
+                    addAll(enabledSourceKeys)
                     add(BotStore.SLOT_PROVIDER_OFF)
                 }
                 val visionOpts = buildSlotSourceOptions(
@@ -686,7 +730,7 @@ fun ModelConfigScreen(
                                 llmProvider = picked
                                 if (BotStore.isLocalSource(picked)) {
                                     // 避免 codex / 反重力被判定/摘要/搜索-LLM 频繁调度：切到本地主回复时，
-                                    // 这三个辅助槽位默认切到第一个已启用的 HTTP API，没有 HTTP 就关闭（vision 保持现状待本地识图）。
+                                    // 这三个辅助槽位默认切到第一个已启用的 HTTP API，没有 HTTP 就关闭。
                                     val auxDefault = defaultAuxSlotForLocalMain(enabledHttp, httpApis, httpKeyStates)
                                     if (judgeProvider == BotStore.SLOT_PROVIDER_INHERIT || BotStore.isLocalSource(judgeProvider)) {
                                         judgeProvider = auxDefault
@@ -712,7 +756,7 @@ fun ModelConfigScreen(
                     PrefDivider()
                     PrefDropdownRow(
                         title = "判定来源",
-                        summary = slotProviderSummary(judgeProvider, llmProvider, allowLocal = true, httpApis, enabledSet),
+                        summary = slotProviderSummary(judgeProvider, llmProvider, preferHttp = true, httpApis, enabledSet),
                         items = judgeOpts.map { it.label },
                         itemEnabled = judgeOpts.map { it.enabled },
                         itemSummaries = judgeOpts.map { it.summary },
@@ -726,7 +770,7 @@ fun ModelConfigScreen(
                     )
                     PrefDropdownRow(
                         title = "摘要来源",
-                        summary = slotProviderSummary(summaryProvider, llmProvider, allowLocal = true, httpApis, enabledSet),
+                        summary = slotProviderSummary(summaryProvider, llmProvider, preferHttp = true, httpApis, enabledSet),
                         items = summaryOpts.map { it.label },
                         itemEnabled = summaryOpts.map { it.enabled },
                         itemSummaries = summaryOpts.map { it.summary },
@@ -740,7 +784,7 @@ fun ModelConfigScreen(
                     )
                     PrefDropdownRow(
                         title = "搜索-LLM 来源",
-                        summary = slotProviderSummary(searchLlmProvider, llmProvider, allowLocal = true, httpApis, enabledSet),
+                        summary = slotProviderSummary(searchLlmProvider, llmProvider, preferHttp = true, httpApis, enabledSet),
                         items = searchOpts.map { it.label },
                         itemEnabled = searchOpts.map { it.enabled },
                         itemSummaries = searchOpts.map { it.summary },
@@ -754,7 +798,7 @@ fun ModelConfigScreen(
                     )
                     PrefDropdownRow(
                         title = "识图来源",
-                        summary = slotProviderSummary(visionProvider, llmProvider, allowLocal = false, httpApis, enabledSet),
+                        summary = slotProviderSummary(visionProvider, llmProvider, preferHttp = false, httpApis, enabledSet),
                         items = visionOpts.map { it.label },
                         itemEnabled = visionOpts.map { it.enabled },
                         itemSummaries = visionOpts.map { it.summary },
@@ -903,12 +947,20 @@ fun ModelConfigScreen(
                                 label = "Codex 本地模型",
                                 mono = false,
                             )
+                            PanelChip(
+                                text = if (loadingModels == LocalCliRunner.PROVIDER_CODEX) "读取中…" else "读取模型",
+                                onClick = { readModels(LocalCliRunner.PROVIDER_CODEX) },
+                            )
                             PanelEllipsisField(
                                 value = localModelAgy,
                                 onValueChange = { localModelAgy = it },
                                 hint = "留空使用 CLI 默认",
                                 label = "Antigravity 本地模型",
                                 mono = false,
+                            )
+                            PanelChip(
+                                text = if (loadingModels == LocalCliRunner.PROVIDER_AGY) "读取中…" else "读取模型",
+                                onClick = { readModels(LocalCliRunner.PROVIDER_AGY) },
                             )
                             PanelEllipsisField(
                                 value = localTimeoutSec,
@@ -918,6 +970,9 @@ fun ModelConfigScreen(
                                 mono = false,
                             )
                         }
+                        PrefNote(
+                            text = "从列表选择模型会立即保存。手动填写后请点保存。识图默认跟随主回复，生图会存入当前 bot 的表情库。生图较慢时可调高超时时间。",
+                        )
                         PrefDivider()
                         PrefBasicRow(
                             title = "本地额度上限",
@@ -1575,7 +1630,7 @@ private fun slotProviderLabel(v: String, apis: List<HttpApiConfig>): String = wh
     else -> BotStore.sourceDisplayName(v, apis)
 }
 
-/** 主回复选本地 CLI 时，四个辅助槽位的默认非本地来源：优先第一个已启用且可用的 HTTP API，否则关闭。 */
+/** 主回复选本地 CLI 时，判定 / 摘要 / 搜索-LLM 三个槽位的默认非本地来源：优先第一个已启用且可用的 HTTP API，否则关闭。 */
 private fun defaultAuxSlotForLocalMain(
     enabledHttp: Boolean,
     apis: List<HttpApiConfig>,
@@ -1592,17 +1647,13 @@ private fun defaultAuxSlotForLocalMain(
 private fun slotProviderSummary(
     slot: String,
     main: String,
-    allowLocal: Boolean,
+    preferHttp: Boolean,
     apis: List<HttpApiConfig>,
     enabledSet: Set<String>,
 ): String = when (slot) {
     BotStore.SLOT_PROVIDER_INHERIT -> {
-        if (BotStore.isLocalSource(main)) {
-            if (!allowLocal) {
-                "跟随主来源（本地不支持识图，将视为关闭）"
-            } else {
-                "跟随主来源（主回复为本地 CLI，运行时自动改用 HTTP API 或关闭）"
-            }
+        if (preferHttp && BotStore.isLocalSource(main)) {
+            "跟随主来源（主回复为本地 CLI，运行时自动改用 HTTP API 或关闭）"
         } else {
             "跟随主来源（当前：${BotStore.sourceDisplayName(main, apis)}）"
         }
@@ -1610,7 +1661,6 @@ private fun slotProviderSummary(
     BotStore.SLOT_PROVIDER_OFF -> "已关闭该槽位"
     else -> {
         val valid = slot in enabledSet &&
-            (allowLocal || !BotStore.isLocalSource(slot)) &&
             (!BotStore.isHttpSource(slot) || BotStore.findHttpApi(apis, slot) != null)
         if (valid) "独立使用 ${BotStore.sourceDisplayName(slot, apis)}"
         else "失效引用（${BotStore.sourceDisplayName(slot, apis)}），请手动重新选择修复"
@@ -1687,6 +1737,16 @@ private object ModelPrefs {
     private const val KEY_PENDING_RUNTIME_SYNC = "llm_pending_runtime_sync"
 
     private fun sp(ctx: Context) = ctx.getSharedPreferences("andbna_local", Context.MODE_PRIVATE)
+
+    // 只提交选中的模型，保留来源开关、HTTP 配置等尚未保存的草稿。
+    fun selectLocalModel(ctx: Context, provider: String, model: String): Boolean {
+        val key = if (provider == LocalCliRunner.PROVIDER_CODEX) "local_model_codex" else "local_model_agy"
+        if (!sp(ctx).edit().putString(key, model).putString(KEY_PENDING_RUNTIME_SYNC, "1").commit()) return false
+        if (!BotStore.writeLlmJson(ctx)) return false
+        if (BotHost.pythonReady && !BotHost.pushRuntimeConfig(ctx)) return false
+        setPendingRuntimeSync(ctx, false)
+        return true
+    }
 
     fun isPendingRuntimeSync(ctx: Context): Boolean =
         sp(ctx).getString(KEY_PENDING_RUNTIME_SYNC, "0").orEmpty().trim() == "1"
@@ -1783,7 +1843,7 @@ private object ModelPrefs {
             .putString("judge_provider", BotStore.normalizeSlotProvider(judgeProvider, allowLocal = true, apis))
             .putString("summary_provider", BotStore.normalizeSlotProvider(summaryProvider, allowLocal = true, apis))
             .putString("search_llm_provider", BotStore.normalizeSlotProvider(searchLlmProvider, allowLocal = true, apis))
-            .putString("vision_provider", BotStore.normalizeSlotProvider(visionProvider, allowLocal = false, apis))
+            .putString("vision_provider", BotStore.normalizeSlotProvider(visionProvider, allowLocal = true, apis))
             .putString("local_quota_limit_percent", normQuota.toString())
             .putString("local_model", localModel.trim())
             .putString("local_model_codex", localModelCodex.trim())

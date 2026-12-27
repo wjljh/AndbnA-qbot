@@ -224,6 +224,13 @@ class MainActivity : ComponentActivity() {
                 return@Thread
             }
 
+            if (action == "models") {
+                val choices = runCatching { LocalCliRunner.listModels(app, provider) }.getOrDefault(emptyList())
+                writePrivateReport0600(outFile, JSONObject().put("models", org.json.JSONArray(choices)).toString())
+                scheduleShortTermReportCleanup(outFile)
+                return@Thread
+            }
+
             val requestId = UUID.randomUUID().toString()
             val reqJson = JSONObject()
                 .put("provider", provider)
@@ -231,6 +238,17 @@ class MainActivity : ComponentActivity() {
                 .put("timeoutSec", timeoutSec)
                 .put("model", model)
                 .put("requestId", requestId)
+                .apply {
+                    if (action == "vision") {
+                        // 仅允许应用自带的测试图片，绝不从 Intent 读取路径。
+                        val bytes = app.resources.openRawResource(R.drawable.ic_launcher_foreground).use { it.readBytes() }
+                        put("image", "data:image/png;base64," + android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP))
+                    } else if (action == "generate") {
+                        val bot = "selftest_" + requestId
+                        File(app.filesDir, "localbot/$bot").mkdirs()
+                        put("stickerBot", bot)
+                    }
+                }
                 .put("quotaLimitPercent", quotaLimitPercent)
                 .put("webSearch", webSearch)
                 .toString()
