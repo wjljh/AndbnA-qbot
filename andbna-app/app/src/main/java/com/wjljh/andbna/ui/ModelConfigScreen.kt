@@ -23,13 +23,17 @@ import com.wjljh.andbna.ModelCatalog
 import com.wjljh.andbna.local.BotHost
 import com.wjljh.andbna.local.BotRestarts
 import com.wjljh.andbna.local.BotStore
+import com.wjljh.andbna.local.LocalCliRunner
 import com.wjljh.andbna.local.SecureStore
 import com.wjljh.andbna.ui.component.AppToast
 import com.wjljh.andbna.ui.component.PanelChip
 import com.wjljh.andbna.ui.component.PanelEllipsisField
+import com.wjljh.andbna.ui.component.PanelIcons
 import com.wjljh.andbna.ui.component.PanelPillRow
 import com.wjljh.andbna.ui.component.PanelPrimaryButton
 import com.wjljh.andbna.ui.component.PanelTokens
+import com.wjljh.andbna.ui.component.PrefArrowRow
+import com.wjljh.andbna.ui.component.PrefBasicRow
 import com.wjljh.andbna.ui.component.PrefCardContent
 import com.wjljh.andbna.ui.component.PrefDivider
 import com.wjljh.andbna.ui.component.PrefDropdownRow
@@ -64,9 +68,25 @@ import top.yukonga.miuix.kmp.window.WindowBottomSheet
  * （与人格选择器同一个 miuix 下拉，末尾还有「自定义…」），真伪由「验证思考强度」发一次最小请求问平台。
  */
 @Composable
-fun ModelConfigScreen(metrics: Metrics, onBack: () -> Unit) {
+fun ModelConfigScreen(
+    metrics: Metrics,
+    onOpenModelExtensions: () -> Unit = {},
+    onBack: () -> Unit,
+) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
+
+    var llmProvider by remember {
+        mutableStateOf(BotStore.normalizeLlmProvider(ModelPrefs.read(ctx, "provider")))
+    }
+    var localModel by remember { mutableStateOf(ModelPrefs.read(ctx, "local_model")) }
+    var localTimeoutSec by remember {
+        mutableStateOf(
+            ModelPrefs.read(ctx, "local_timeout_sec")
+                .ifBlank { BotStore.DEFAULT_LOCAL_TIMEOUT_SEC.toString() }
+        )
+    }
+    val isLocalProvider = llmProvider != BotStore.DEFAULT_LLM_PROVIDER
 
     var api by remember { mutableStateOf(ModelPrefs.read(ctx, "llm_api")) }
     val initKeyState = remember { ModelPrefs.readKeyState(ctx) }
@@ -161,8 +181,15 @@ fun ModelConfigScreen(metrics: Metrics, onBack: () -> Unit) {
     fun save() {
         // 保存前后各取一次指纹：值真变了才重启 bot（点保存不看改动就把 bot 踢下线很烦）
         val before = ModelPrefs.snapshot(ctx)
+        val resolvedTimeout = (localTimeoutSec.trim().toIntOrNull() ?: BotStore.DEFAULT_LOCAL_TIMEOUT_SEC)
+            .coerceIn(BotStore.MIN_LOCAL_TIMEOUT_SEC, BotStore.MAX_LOCAL_TIMEOUT_SEC)
+        localTimeoutSec = resolvedTimeout.toString()
         ModelPrefs.save(
-            ctx, api = api, key = key.trim(), model = mainModel, vision = visionModel,
+            ctx,
+            llmProvider = llmProvider,
+            localModel = localModel,
+            localTimeoutSec = resolvedTimeout,
+            api = api, key = key.trim(), model = mainModel, vision = visionModel,
             judge = judgeModel, summary = summaryModel, search = searchModel,
             window = contextWindow, web = webOn, personaStyle = personaStyle,
             autoDecide = autoDecide, effort = effort,
@@ -179,11 +206,16 @@ fun ModelConfigScreen(metrics: Metrics, onBack: () -> Unit) {
         }
         // 保存成功是一条「操作结果」，走全局提示条（页内不再留提示条）
         // 思考强度空串也存：等于「请求体不带该字段」，不是「没保存」
-        AppToast.show(
+        val summaryToast = if (isLocalProvider) {
+            "已保存 · 模型来源 " + llmProviderLabel(llmProvider) +
+                " · 超时 " + resolvedTimeout + " 秒"
+        } else {
             "已保存 · 主模型 " + mainModel.trim().ifBlank { "deepseek-chat" } +
                 " · 窗口 " + contextWindow.trim().ifBlank { BotStore.DEFAULT_CONTEXT_WINDOW } +
-                (if (webOn) " · 联网开" else " · 联网关") +
-                if (restarted > 0) "，在重启 " + restarted + " 个 bot…" else ""
+                (if (webOn) " · 联网开" else " · 联网关")
+        }
+        AppToast.show(
+            summaryToast + if (restarted > 0) "，在重启 " + restarted + " 个 bot…" else ""
         )
     }
 
@@ -230,44 +262,94 @@ fun ModelConfigScreen(metrics: Metrics, onBack: () -> Unit) {
         title = "模型配置",
         onBack = onBack,
     ) {
-        // ① 接口：地址 + Key（掩码 + 眼睛 + 系统安全键盘）
-        PrefSection(title = "接口") {
-            PrefCardContent {
-                PanelEllipsisField(
-                    value = api,
-                    onValueChange = { api = it },
-                    hint = "https://api.deepseek.com",
-                    label = "接口地址",
+        // ① 主模型与来源：HTTP API（默认）/ Codex 本地 / Antigravity 本地
+        PrefSection(title = "主模型") {
+            PrefDropdownRow(
+                title = "模型来源",
+                summary = llmProviderSummary(llmProvider),
+                items = LLM_PROVIDER_LABELS,
+                selectedIndex = LLM_PROVIDERS.indexOf(llmProvider).coerceAtLeast(0),
+                onSelectedIndexChange = { i ->
+                    llmProvider = LLM_PROVIDERS[i]
+                    AppToast.show("模型来源已选「" + LLM_PROVIDER_LABELS[i] + "」，点保存才落盘")
+                },
+            )
+            PrefDivider()
+            if (isLocalProvider) {
+                PrefNote(
+                    text = "本地 CLI 模式下，回复/判定/摘要都走本地 CLI（需要到 模型拓展 页安装并登录）",
+                    color = PanelColors.primary,
+                    modifier = Modifier.padding(top = 12.dp),
                 )
-                PanelEllipsisField(
-                    value = key,
-                    onValueChange = { key = it },
-                    hint = "sk-…",
-                    secret = true,
-                    label = "API Key",
+                PrefArrowRow(
+                    title = "模型拓展",
+                    summary = "查看安装、登录状态或测试连通",
+                    icon = PanelIcons.Layers,
+                    onClick = onOpenModelExtensions,
                 )
-            }
-            if (keyBroken && key.isBlank()) {
-                PrefNote(text = "原密钥暂时解不开，留空将保留原密文")
+                PrefDivider()
+                PrefCardContent {
+                    PanelEllipsisField(
+                        value = localModel,
+                        onValueChange = { localModel = it },
+                        hint = "留空使用 CLI 默认",
+                        label = "本地模型（可选）",
+                        mono = false,
+                    )
+                    PanelEllipsisField(
+                        value = localTimeoutSec,
+                        onValueChange = { v -> localTimeoutSec = v.filter { it.isDigit() }.take(3) },
+                        hint = BotStore.DEFAULT_LOCAL_TIMEOUT_SEC.toString(),
+                        label = "超时时间（秒）",
+                        mono = false,
+                    )
+                }
+            } else {
+                PrefCardContent {
+                    PanelEllipsisField(
+                        value = mainModel,
+                        onValueChange = { mainModel = it },
+                        hint = "deepseek-chat",
+                        mono = false,
+                    )
+                    PanelPillRow {
+                        PanelPrimaryButton(
+                            text = if (busy == "main") "读取中…" else "读取模型",
+                            modifier = Modifier.fillMaxWidth(),
+                            enabled = busy.isEmpty(),
+                            onClick = { readInto("main") },
+                        )
+                    }
+                }
             }
         }
 
-        // ② 主模型：读列表 → 底部卡片 → 选中回填
-        PrefSection(title = "主模型") {
-            PrefCardContent {
-                PanelEllipsisField(
-                    value = mainModel,
-                    onValueChange = { mainModel = it },
-                    hint = "deepseek-chat",
-                    mono = false,
+        // ② 接口：地址 + Key（本地 CLI 模式下折叠为不适用，不丢已填 HTTP 配置）
+        PrefSection(title = "接口") {
+            if (isLocalProvider) {
+                PrefBasicRow(
+                    title = "接口地址与 API Key",
+                    summary = "本地 CLI 模式下不适用",
+                    enabled = false,
                 )
-                PanelPillRow {
-                    PanelPrimaryButton(
-                        text = if (busy == "main") "读取中…" else "读取模型",
-                        modifier = Modifier.fillMaxWidth(),
-                        enabled = busy.isEmpty(),
-                        onClick = { readInto("main") },
+            } else {
+                PrefCardContent {
+                    PanelEllipsisField(
+                        value = api,
+                        onValueChange = { api = it },
+                        hint = "https://api.deepseek.com",
+                        label = "接口地址",
                     )
+                    PanelEllipsisField(
+                        value = key,
+                        onValueChange = { key = it },
+                        hint = "sk-…",
+                        secret = true,
+                        label = "API Key",
+                    )
+                }
+                if (keyBroken && key.isBlank()) {
+                    PrefNote(text = "原密钥暂时解不开，留空将保留原密文")
                 }
             }
         }
@@ -716,6 +798,25 @@ private val WINDOW_PRESETS = listOf(
 )
 private val WINDOW_ITEMS = WINDOW_PRESETS.map { it.first } + listOf("自定义…")
 
+/** 模型来源（与 Python 侧 llm.json 的 provider 键一致）。 */
+private val LLM_PROVIDERS = listOf(
+    BotStore.DEFAULT_LLM_PROVIDER,
+    LocalCliRunner.PROVIDER_CODEX,
+    LocalCliRunner.PROVIDER_AGY,
+)
+private val LLM_PROVIDER_LABELS = listOf("HTTP API", "Codex 本地", "Antigravity 本地")
+
+private fun llmProviderLabel(p: String): String {
+    val i = LLM_PROVIDERS.indexOf(BotStore.normalizeLlmProvider(p))
+    return if (i >= 0) LLM_PROVIDER_LABELS[i] else LLM_PROVIDER_LABELS[0]
+}
+
+private fun llmProviderSummary(p: String): String = when (BotStore.normalizeLlmProvider(p)) {
+    LocalCliRunner.PROVIDER_CODEX -> "使用手机内本地 Codex CLI"
+    LocalCliRunner.PROVIDER_AGY -> "使用手机内本地 Antigravity CLI"
+    else -> "使用 OpenAI 兼容 HTTP 接口"
+}
+
 /** 搜索后端（与 Python 侧 _SEARCH_PROVIDERS 一致）。 */
 private val PROVIDERS = listOf("deepseek", "searxng", "custom", "off")
 private val PROVIDER_LABELS = listOf(
@@ -775,6 +876,7 @@ private object ModelPrefs {
 
     /** 保存会写到的那些键：保存前后各取一次，值真变了才自动重启 bot。 */
     private val SAVED_KEYS = listOf(
+        "provider", "local_model", "local_timeout_sec",
         "llm_api", "llm_key", "llm_model", "llm_vision_model", "llm_judge_model",
         "llm_summary_model", "llm_search_model",
         "llm_context_window", "web_search_enabled", "search_persona_style",
@@ -805,6 +907,9 @@ private object ModelPrefs {
 
     fun save(
         ctx: Context,
+        llmProvider: String,
+        localModel: String,
+        localTimeoutSec: Int,
         api: String,
         key: String,
         model: String,
@@ -822,7 +927,15 @@ private object ModelPrefs {
         searchAuth: String,
         searchFields: String,
     ) {
+        val normProvider = BotStore.normalizeLlmProvider(llmProvider)
+        val normTimeout = localTimeoutSec.coerceIn(
+            BotStore.MIN_LOCAL_TIMEOUT_SEC,
+            BotStore.MAX_LOCAL_TIMEOUT_SEC,
+        )
         sp(ctx).edit()
+            .putString("provider", normProvider)
+            .putString("local_model", localModel.trim())
+            .putString("local_timeout_sec", normTimeout.toString())
             .putString("llm_api", api.trim())
             .putString("llm_model", model.trim())
             // 四个槽位留空就存空串：Python 侧按「空 = 用主模型」回退

@@ -93,6 +93,9 @@ sealed interface Route : NavKey {
 
     /** 设置页「模型配置」进来的二级页：地址 / Key / 主模型 / 识图模型 + 读取模型 + 保存。 */
     data object ModelConfig : Route
+
+    /** 设置页「模型拓展」进来的二级页：本地 CLI（Codex / Antigravity）状态、登录与测试。 */
+    data object ModelExtensions : Route
     data class MemDetail(val appid: String) : Route
 
     /** 记忆页群会话进来的「群友」二级页：查看本 bot 认得的群友并改称呼。 */
@@ -286,6 +289,7 @@ private fun PanelAppContent(anchors: ToastAnchors) {
                     onOpenTexts = { push(Route.Texts) },
                     onOpenAbout = { push(Route.About) },
                     onOpenModelConfig = { push(Route.ModelConfig) },
+                    onOpenModelExtensions = { push(Route.ModelExtensions) },
                     onOpenBili = { push(Route.BiliLogin) },
                     biliRev = biliRev,
                     // 设置页「重看使用引导」：清标记 → 重新进引导（只 debug 包有这个入口）
@@ -343,7 +347,16 @@ private fun PanelAppContent(anchors: ToastAnchors) {
             // 模型配置：外壳由 ModelConfigScreen 自己给（顶栏 = 细线 Back + 标题，与关于页同款）
             entry<Route.ModelConfig>(transition = expand, swipeDismiss = NavSwipeDirection.LeftToRight) {
                 PredictiveBackGate(canPop = backStack.size > 1) { pop() }
-                ModelConfigScreen(metrics) { pop() }
+                ModelConfigScreen(
+                    metrics = metrics,
+                    onOpenModelExtensions = { push(Route.ModelExtensions) },
+                    onBack = { pop() },
+                )
+            }
+            // 模型拓展：本地 CLI（Codex / Antigravity）状态、登录与测试
+            entry<Route.ModelExtensions>(transition = expand, swipeDismiss = NavSwipeDirection.LeftToRight) {
+                PredictiveBackGate(canPop = backStack.size > 1) { pop() }
+                ModelExtensionsScreen(metrics = metrics) { pop() }
             }
             // B 站扫码登录：扫码页自带 Scaffold + 顶栏，整屏滑入 / 返回镜像由 NavDisplay 的
             // kit 转场给（下层后退 + 变暗），预测性返回与其它二级页同一套 PredictiveBackGate
@@ -468,6 +481,7 @@ private fun MainTabs(
     onOpenTexts: () -> Unit,
     onOpenAbout: () -> Unit,
     onOpenModelConfig: () -> Unit,
+    onOpenModelExtensions: () -> Unit,
     onOpenBili: () -> Unit,
     biliRev: Int,
     onReplayOnboarding: () -> Unit,
@@ -593,6 +607,7 @@ private fun MainTabs(
                             onOpenTexts = onOpenTexts,
                             onOpenAbout = onOpenAbout,
                             onOpenModelConfig = onOpenModelConfig,
+                            onOpenModelExtensions = onOpenModelExtensions,
                             onOpenBili = onOpenBili,
                             biliRev = biliRev,
                             onReplayOnboarding = onReplayOnboarding,

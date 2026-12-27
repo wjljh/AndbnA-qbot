@@ -9,9 +9,12 @@ import com.wjljh.andbna.local.BotStore.llmJudgeLevel
 import com.wjljh.andbna.local.BotStore.llmJudgeModel
 import com.wjljh.andbna.local.BotStore.nameHitAsCall
 import com.wjljh.andbna.local.BotStore.llmModel
+import com.wjljh.andbna.local.BotStore.llmProvider
 import com.wjljh.andbna.local.BotStore.llmReasoningEffort
 import com.wjljh.andbna.local.BotStore.llmSummaryModel
 import com.wjljh.andbna.local.BotStore.llmVisionModel
+import com.wjljh.andbna.local.BotStore.localModel
+import com.wjljh.andbna.local.BotStore.localTimeoutSec
 import com.wjljh.andbna.local.BotStore.webSearchEnabled
 import org.json.JSONArray
 import org.json.JSONObject
@@ -130,6 +133,9 @@ object BackupIO {
 
         // 全局：模型三件套（不含 Key）+ 通知 / 自动拉回 / 运行模式
         val llm = JSONObject()
+            .put("provider", ctx.llmProvider)
+            .put("local_model", ctx.localModel)
+            .put("local_timeout_sec", ctx.localTimeoutSec)
             .put("api", ctx.llmApi)
             .put("model", ctx.llmModel)
             .put("vision_model", ctx.llmVisionModel)
@@ -522,6 +528,17 @@ object BackupIO {
 
     private fun applyGlobal(ctx: Context, g: JSONObject) {
         g.optJSONObject("llm")?.let { l ->
+            if (l.has("provider")) ctx.llmProvider = l.optString("provider", BotStore.DEFAULT_LLM_PROVIDER)
+            if (l.has("local_model")) ctx.localModel = l.optString("local_model", "")
+            if (l.has("local_timeout_sec")) {
+                val rawTimeout = l.opt("local_timeout_sec")
+                val parsed = when (rawTimeout) {
+                    is Number -> rawTimeout.toInt()
+                    is String -> rawTimeout.trim().toIntOrNull()
+                    else -> null
+                }
+                if (parsed != null) ctx.localTimeoutSec = parsed
+            }
             if (l.has("api")) ctx.llmApi = l.optString("api")
             if (l.has("model")) ctx.llmModel = l.optString("model")
             if (l.has("vision_model")) ctx.llmVisionModel = l.optString("vision_model")
@@ -599,6 +616,9 @@ object BackupIO {
             }
         }
         val prefsSnap = JSONObject()
+            .put("provider", ctx.llmProvider)
+            .put("local_model", ctx.localModel)
+            .put("local_timeout_sec", ctx.localTimeoutSec)
             .put("llm_api", ctx.llmApi)
             .put("llm_model", ctx.llmModel)
             .put("llm_vision_model", ctx.llmVisionModel)
@@ -677,6 +697,11 @@ object BackupIO {
         if (prefsFile.isFile) {
             runCatching {
                 val ps = JSONObject(prefsFile.readText(Charsets.UTF_8))
+                if (ps.has("provider")) ctx.llmProvider = ps.optString("provider", ctx.llmProvider)
+                if (ps.has("local_model")) ctx.localModel = ps.optString("local_model", ctx.localModel)
+                if (ps.has("local_timeout_sec")) {
+                    ctx.localTimeoutSec = ps.optInt("local_timeout_sec", ctx.localTimeoutSec)
+                }
                 ctx.llmApi = ps.optString("llm_api", ctx.llmApi)
                 ctx.llmModel = ps.optString("llm_model", ctx.llmModel)
                 ctx.llmVisionModel = ps.optString("llm_vision_model", ctx.llmVisionModel)

@@ -6,6 +6,7 @@ import top.yukonga.miuix.kmp.icon.extended.ChevronForward
 import top.yukonga.miuix.kmp.icon.extended.ContactsCircle
 import top.yukonga.miuix.kmp.icon.extended.Delete
 import top.yukonga.miuix.kmp.icon.extended.Info
+import top.yukonga.miuix.kmp.icon.extended.Layers
 import top.yukonga.miuix.kmp.icon.extended.Lock
 import top.yukonga.miuix.kmp.icon.extended.Messages
 import top.yukonga.miuix.kmp.icon.extended.Notes
@@ -24,6 +25,7 @@ object PanelIcons {
     val ContactsCircle: ImageVector = MiuixIcons.ContactsCircle
     val Delete: ImageVector = MiuixIcons.Delete
     val Info: ImageVector = MiuixIcons.Info
+    val Layers: ImageVector = MiuixIcons.Layers
     val Lock: ImageVector = MiuixIcons.Lock
     val Messages: ImageVector = MiuixIcons.Messages
     val Notes: ImageVector = MiuixIcons.Notes

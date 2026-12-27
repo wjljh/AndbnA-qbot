@@ -48,6 +48,8 @@ import com.wjljh.andbna.local.BotStore.botSilenceMinutes
 import com.wjljh.andbna.local.BotStore.dailyLimit
 import com.wjljh.andbna.local.BotStore.humanHourlyLimit
 import com.wjljh.andbna.local.BotStore.llmJudgeLevel
+import com.wjljh.andbna.local.BotStore.llmProvider
+import com.wjljh.andbna.local.BotStore.localModel
 import com.wjljh.andbna.local.BotStore.masterWordGuard
 import com.wjljh.andbna.local.BotStore.multiReplyEnabled
 import com.wjljh.andbna.local.BotStore.nameHitAsCall
@@ -57,6 +59,7 @@ import com.wjljh.andbna.local.BiliAuth
 import com.wjljh.andbna.local.BotStore.stickerCooldownMin
 import com.wjljh.andbna.local.BotStore.stickerEveryN
 import com.wjljh.andbna.local.BotStore.videoWatch
+import com.wjljh.andbna.local.LocalCliRunner
 import com.wjljh.andbna.local.ModeStore
 import com.wjljh.andbna.local.PullBack
 import com.wjljh.andbna.local.RunMode
@@ -64,6 +67,7 @@ import com.wjljh.andbna.local.RunNotification
 import com.wjljh.andbna.local.SecureStore
 import com.wjljh.andbna.ui.component.AppToast
 import com.wjljh.andbna.ui.component.PanelConfirmDialog
+import com.wjljh.andbna.ui.component.PanelIcons
 import com.wjljh.andbna.ui.component.PanelScreen
 import com.wjljh.andbna.ui.component.PanelTokens
 import com.wjljh.andbna.ui.component.PrefArrowRow
@@ -110,6 +114,7 @@ fun SettingsPage(
     onOpenTexts: () -> Unit = {},
     onOpenAbout: () -> Unit = {},
     onOpenModelConfig: () -> Unit = {},
+    onOpenModelExtensions: () -> Unit = {},
     onReplayOnboarding: () -> Unit = {},
     /** B 站扫码页是 NavDisplay 的二级页（Route.BiliLogin），由 App 推栈 */
     onOpenBili: () -> Unit = {},
@@ -133,6 +138,7 @@ fun SettingsPage(
     var showCustomCool by remember { mutableStateOf(false) }
     val actions = SettingsActions(
         onReselectMode, onOpenLog, onOpenTheme, onOpenTexts, onOpenAbout, onOpenModelConfig,
+        onOpenModelExtensions,
         onReplayOnboarding,
         onCustomDelay = { showCustomDelay = true },
         onCustomCool = { showCustomCool = true },
@@ -257,6 +263,7 @@ private class SettingsActions(
     val onOpenTexts: () -> Unit,
     val onOpenAbout: () -> Unit,
     val onOpenModelConfig: () -> Unit,
+    val onOpenModelExtensions: () -> Unit,
     val onReplayOnboarding: () -> Unit,
     /** 「回复延迟」里选「自定义…」：由页面弹输入面板（数值回写走 SettingsVm.applyCustomDelay） */
     val onCustomDelay: () -> Unit = {},
@@ -285,6 +292,8 @@ private class SettingsVm(val ctx: Context, val scope: CoroutineScope) {
     val judgeOptions = listOf("模型判断", "随机")
     val numberKeys = KeyboardOptions(keyboardType = KeyboardType.Number)
     val decimalKeys = KeyboardOptions(keyboardType = KeyboardType.Decimal)
+    var curProvider by mutableStateOf(ctx.llmProvider)
+    var curLocalModel by mutableStateOf(ctx.localModel)
     var curModel by mutableStateOf(SettingsPrefs.ui(ctx, "llm_model").ifBlank { "deepseek-chat" })
     var curVision by mutableStateOf(SettingsPrefs.ui(ctx, "llm_vision_model"))
     // 不在组合期直接触发 Keystore/TEE 解密，改由 refreshModelSummary 在 IO 线程刷新
@@ -295,15 +304,19 @@ private class SettingsVm(val ctx: Context, val scope: CoroutineScope) {
     fun refreshModelSummary() {
         scope.launch {
             val snap = withContext(Dispatchers.IO) {
-                Triple(
+                arrayOf(
+                    ctx.llmProvider,
+                    ctx.localModel,
                     SettingsPrefs.ui(ctx, "llm_model").ifBlank { "deepseek-chat" },
                     SettingsPrefs.ui(ctx, "llm_vision_model"),
-                    SettingsPrefs.ui(ctx, "llm_key").isNotBlank(),
+                    if (SettingsPrefs.ui(ctx, "llm_key").isNotBlank()) "1" else "0",
                 )
             }
-            curModel = snap.first
-            curVision = snap.second
-            keyConfigured = snap.third
+            curProvider = snap[0]
+            curLocalModel = snap[1]
+            curModel = snap[2]
+            curVision = snap[3]
+            keyConfigured = snap[4] == "1"
         }
     }
 
@@ -330,12 +343,18 @@ private class SettingsVm(val ctx: Context, val scope: CoroutineScope) {
         }
     }
 
-    /** 入口行的小字：当前主模型 + 识图模型（留空就写「同主模型」） */
+    /** 入口行的小字：本地 CLI 显示对应来源；HTTP 显示当前主模型 + 识图模型（留空就写「同主模型」） */
     val llmSummary: String
-        get() = if (!keyConfigured) {
-            "没配 Key：只跑连通测试"
-        } else {
-            "在用 " + curModel + " · 识图 " + curVision.ifBlank { "同主模型" }
+        get() = when (curProvider) {
+            LocalCliRunner.PROVIDER_CODEX ->
+                "本地 CLI · Codex" + if (curLocalModel.isNotBlank()) " · $curLocalModel" else ""
+            LocalCliRunner.PROVIDER_AGY ->
+                "本地 CLI · Antigravity" + if (curLocalModel.isNotBlank()) " · $curLocalModel" else ""
+            else -> if (!keyConfigured) {
+                "没配 Key：只跑连通测试"
+            } else {
+                "在用 " + curModel + " · 识图 " + curVision.ifBlank { "同主模型" }
+            }
         }
 
     /**
@@ -758,7 +777,7 @@ private fun MiuixSettingsBody(
             }
         }
 
-        // ② 模型配置：入口行（当前模型名挂在 summary），点进独立的二级页
+        // ② 模型配置与模型拓展：入口行（当前模型名挂在 summary），点进独立的二级页
         item(key = "llm") {
             PrefSection {
                 PrefArrowRow(
@@ -767,6 +786,13 @@ private fun MiuixSettingsBody(
                     summary = vm.llmSummary,
                     icon = Icons.Filled.Key,
                     onClick = actions.onOpenModelConfig,
+                )
+                PrefArrowRow(
+                    title = "模型拓展",
+                    modifier = Modifier.navTransitionSource(route = Route.ModelExtensions),
+                    summary = "管理本地 CLI 登录与测试",
+                    icon = PanelIcons.Layers,
+                    onClick = actions.onOpenModelExtensions,
                 )
             }
         }

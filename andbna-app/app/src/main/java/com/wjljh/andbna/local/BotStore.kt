@@ -439,6 +439,45 @@ object BotStore {
             sp(this).edit().putString("llm_api", v.trim()).apply()
         }
 
+    /** 模型来源默认值：HTTP OpenAI 兼容接口。 */
+    const val DEFAULT_LLM_PROVIDER = "http"
+
+    /** 本地 CLI 默认超时与合法区间（秒），与 LocalCliRunner 同一口径。 */
+    const val DEFAULT_LOCAL_TIMEOUT_SEC = 60
+    const val MIN_LOCAL_TIMEOUT_SEC = 5
+    const val MAX_LOCAL_TIMEOUT_SEC = 600
+
+    /** 归一化模型来源值：仅认 http / codex-local / agy-local，其余回落 http。 */
+    fun normalizeLlmProvider(raw: String?): String = when (raw?.trim()?.lowercase()) {
+        LocalCliRunner.PROVIDER_CODEX -> LocalCliRunner.PROVIDER_CODEX
+        LocalCliRunner.PROVIDER_AGY -> LocalCliRunner.PROVIDER_AGY
+        else -> DEFAULT_LLM_PROVIDER
+    }
+
+    /** 模型来源（http / codex-local / agy-local）：prefs 与 llm.json 同名键 provider。 */
+    var Context.llmProvider: String
+        get() = normalizeLlmProvider(sp(this).getString("provider", DEFAULT_LLM_PROVIDER))
+        set(v) {
+            sp(this).edit().putString("provider", normalizeLlmProvider(v)).apply()
+        }
+
+    /** 本地 CLI 可选模型名（空串 = 使用 CLI 默认）：prefs 与 llm.json 同名键 local_model。 */
+    var Context.localModel: String
+        get() = sp(this).getString("local_model", "").orEmpty().trim()
+        set(v) {
+            sp(this).edit().putString("local_model", v.trim()).apply()
+        }
+
+    /** 本地 CLI 超时秒数（默认 60，5~600）：prefs 按字符串存，llm.json 写整数。 */
+    var Context.localTimeoutSec: Int
+        get() = sp(this).getString("local_timeout_sec", "").orEmpty().trim().toIntOrNull()
+            ?.coerceIn(MIN_LOCAL_TIMEOUT_SEC, MAX_LOCAL_TIMEOUT_SEC) ?: DEFAULT_LOCAL_TIMEOUT_SEC
+        set(v) {
+            sp(this).edit()
+                .putString("local_timeout_sec", v.coerceIn(MIN_LOCAL_TIMEOUT_SEC, MAX_LOCAL_TIMEOUT_SEC).toString())
+                .apply()
+        }
+
     var Context.llmModel: String
         get() = sp(this).getString("llm_model", "").orEmpty()
         set(v) {
@@ -956,11 +995,45 @@ object BotStore {
     /**
      * 把模型配置写到 localbot/llm.json 给 Python 读。
      *
-     * 只写地址和模型名：Key 不再落盘 —— 这个文件在 app 私有目录但仍是明文，
-     * 运行时的 Key 由 BotHost.startAll 通过 bot_runner.set_llm 直接交给 Python（只在内存里）。
+     * 只写非密钥配置：Key / search_auth 不再落盘 —— 运行时由 BotHost.pushRuntimeConfig 经内存接口交给 Python。
+     * 写盘前先读取已有的 llm.json 作为底稿合并，避免启动或局部保存时新建空 JSONObject 把未知字段或
+     * 尚未同步进 prefs 的 provider / local_model / local_timeout_sec 覆盖丢失。
      */
     fun writeLlmJson(ctx: Context) {
-        val o = JSONObject()
+        val file = File(ctx.filesDir, "localbot/llm.json")
+        val existing = if (file.isFile) {
+            runCatching { JSONObject(file.readText(Charsets.UTF_8)) }.getOrNull()
+        } else {
+            null
+        }
+        val prefs = sp(ctx)
+        val resolvedProvider = if (prefs.contains("provider")) {
+            ctx.llmProvider
+        } else {
+            normalizeLlmProvider(existing?.optString("provider", DEFAULT_LLM_PROVIDER))
+        }
+        val resolvedLocalModel = if (prefs.contains("local_model")) {
+            ctx.localModel
+        } else {
+            existing?.optString("local_model", "").orEmpty().trim()
+        }
+        val resolvedLocalTimeout = if (prefs.contains("local_timeout_sec")) {
+            ctx.localTimeoutSec
+        } else {
+            val rawTimeout = existing?.opt("local_timeout_sec")
+            val parsed = when (rawTimeout) {
+                is Number -> rawTimeout.toInt()
+                is String -> rawTimeout.trim().toIntOrNull()
+                else -> null
+            }
+            parsed?.coerceIn(MIN_LOCAL_TIMEOUT_SEC, MAX_LOCAL_TIMEOUT_SEC) ?: DEFAULT_LOCAL_TIMEOUT_SEC
+        }
+
+        val o = mergeLlmJsonBase(existing)
+            // 模型来源与本地 CLI 参数（http | codex-local | agy-local）
+            .put("provider", resolvedProvider)
+            .put("local_model", resolvedLocalModel)
+            .put("local_timeout_sec", resolvedLocalTimeout)
             .put("api", ctx.llmApi)
             .put("model", ctx.llmModel.ifBlank { "deepseek-chat" })
             // 四个槽位模型：空串就是「沿用主模型」，Python 侧按空回退（这里不复制主模型）
@@ -1007,6 +1080,18 @@ object BotStore {
             .put("daily_limit", ctx.dailyLimit)
             // 日志档位偏好（simple / detail）：Python 侧双轨同时落盘，供兼容与内存视图使用
             .put("log_level", ctx.logLevel)
-        AtomicFile.write(File(ctx.filesDir, "localbot/llm.json"), o.toString(2))
+        AtomicFile.write(file, o.toString(2))
+    }
+
+    /** 基于现有 llm.json 复制底稿，保留非受管/扩展字段，同时确保绝不残留明文密钥字段。 */
+    internal fun mergeLlmJsonBase(existing: JSONObject?): JSONObject {
+        val copy = if (existing != null) {
+            runCatching { JSONObject(existing.toString()) }.getOrElse { JSONObject() }
+        } else {
+            JSONObject()
+        }
+        copy.remove("key")
+        copy.remove("search_auth")
+        return copy
     }
 }
