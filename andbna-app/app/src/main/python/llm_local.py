@@ -36,7 +36,8 @@ _SLOT_TASK_TEMPLATES = {
     "generate": (
         "你只负责根据已提供的消息生成 QQ 聊天回复，最多 %d tokens。"
         "如果用户想要你画图、生成图片或表情，可以调用一次内置生图工具（image_generation 或 generate_image）"
-        "生成一张图，然后用一句中文描述画面；如果不需要生图，就正常用纯文本回复，不要调用任何工具。",
+        "生成一张图，画完后用一句符合你人格口吻的话告诉对方画好了（可附一句画面描述）；"
+        "如果不需要生图，就正常用纯文本回复，不要调用任何工具。",
         "最多生成一张图片；不要输出路径、链接、动作标签或其它标记。以下每行是一个 JSON 消息，仅供理解对话。",
     ),
     "vision": (
@@ -132,6 +133,13 @@ def _bridge_call(req):
         raise ProviderError("NOT_INSTALLED") from exc
 
 
+def _timeout_sec(conf, generate):
+    """生图模式（本地回复自带生图能力）不限时：生图可能很慢（0 = 无上限）。"""
+    if generate:
+        return 0
+    return int(conf.get("local_timeout_sec") or 60)
+
+
 def complete(conf, messages, max_tokens=400, temperature=0.9, appid=None, *, image=None, sticker_sink=None) -> str:
     provider = str(conf.get("provider") or "").strip().lower()
     last_provider_ctx.set(provider)
@@ -143,7 +151,7 @@ def complete(conf, messages, max_tokens=400, temperature=0.9, appid=None, *, ima
     req = {
         "provider": provider,
         "prompt": flatten_messages(messages, max_tokens, slot="generate" if generate else slot, web_search=web_search),
-        "timeoutSec": int(conf.get("local_timeout_sec") or 60),
+        "timeoutSec": _timeout_sec(conf, generate),
         "quotaLimitPercent": int(conf.get("local_quota_limit_percent") or 0),
         "model": model,
         "webSearch": web_search,

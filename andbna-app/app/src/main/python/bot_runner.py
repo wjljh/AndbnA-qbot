@@ -12010,6 +12010,30 @@ async def sticker_nl(appid, botdir, message, key, text, gid="", mid=""):
     return True
 
 
+async def _interim_say(appid, key, text):
+    """回复前的过渡句（如生图预告「在画了」）：不写记忆/存档，失败只记日志。"""
+    text = " ".join(str(text or "").split()).strip()
+    if not text:
+        return False
+    key = str(key or "")
+    api = _gm_api_ctx.get() or _bot_api_of(appid)
+    if api is None:
+        return False
+    try:
+        if key.startswith("p"):
+            mid = _peer_mid_ctx.get()
+            await api.post_c2c_message(openid=key[1:], msg_type=0, msg_id=mid,
+                                       msg_seq=_next_msg_seq(appid, mid), content=text)
+        else:
+            mid = _GM_SELF_NOTE_MID.get() or _peer_mid_ctx.get()
+            await _post_group(api, appid, key[1:], mid, content=text)
+    except Exception as e:
+        log("过渡句发送失败：%r" % e, appid, cat="错误")
+        return False
+    log("过渡句 · %s" % text[:60], appid, cat="回复")
+    return True
+
+
 async def _post_group(api, appid, gid, mid, content="", markdown=None, at_names=None):
     """发一条群消息：msg_seq 由 _next_msg_seq 分配，冲突就换序号重试一次。
 
@@ -12480,6 +12504,7 @@ _gm_announce_inflight = {}                      # (bot_key, gid, loop_id) -> asy
 _gm_announce_reloading = set()                  # (abs_botdir, gid)：防压缩后重读并发堆叠
 _gm_bg_tasks = set()                            # 持强引用，避免后台任务被 GC 回收
 _gm_api_ctx = contextvars.ContextVar("andbna_gm_api", default=None)
+_peer_mid_ctx = contextvars.ContextVar("andbna_peer_mid", default="")
 _msg_idx_write_lock = threading.Lock()   # 串行化 msg_idx/msg_ts 的写盘（快照 vs 落盘）
 _msg_idx_flush_lock = threading.Lock()   # 保护 _msg_idx_dirty / worker 标志
 _msg_idx_dirty = {}       # msg_idx.json 路径 -> botdir：等待后台落盘
@@ -18002,9 +18027,11 @@ async def _handle_c2c(appid, botdir, message):
         # 私聊的会话键用 p + 对方 openid（之前误用了群的 g + group_openid，
         # 而 C2CMessage 根本没有 group_openid 属性 → 回私聊必报 AttributeError）
         _gn_tok = _c2c_owner_ctx.set(_gn_is_owner(botdir, message, pkey))
+        _pm_tok = _peer_mid_ctx.set(str(getattr(message, "id", "") or ""))
         try:
             say = await _reply(appid, botdir, pkey, "", text, images=images)
         finally:
+            _peer_mid_ctx.reset(_pm_tok)
             _c2c_owner_ctx.reset(_gn_tok)
         parts = _reply_parts_take()
         pend = _sticker_take()
@@ -18352,6 +18379,19 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
         vblock = await asyncio.to_thread(_video_block, appid, botdir, incoming or "")
         if vblock:
             msgs.insert(len(msgs) - 1, {"role": "system", "content": vblock})
+        if generate and _wants_drawing(original_text):
+            try:
+                pre_msgs = list(msgs) + [
+                    {"role": "system",
+                     "content": "现在只用符合你人格口吻的一句话（不超过 30 字）告诉对方你这就去画、稍等；只输出这一句话。"},
+                ]
+                pre = await asyncio.to_thread(_call_llm_sync, conf, pre_msgs, 80)
+                pre = _strip_local_action_tags(str(pre or ""))
+                pre = next((x.strip() for x in pre.splitlines() if x.strip()), "")[:60]
+                if pre:
+                    await _interim_say(appid, key, pre)
+            except Exception as e:
+                log("生图预告失败（忽略）：%r" % e, appid, cat="错误")
         source_sink = {"provider": "", "is_local": False, "generate": generate}
         _sink_tok = _llm_source_sink.set(source_sink)
         try:

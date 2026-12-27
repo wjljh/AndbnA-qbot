@@ -342,8 +342,11 @@ object LocalCliRunner {
             )
         }
 
-        val timeoutSec = req.timeoutSec.coerceIn(5, 600)
-        val deadlineNs = System.nanoTime() + timeoutSec.toLong() * 1_000_000_000L
+        // timeoutSec <= 0：不限时（生图模式，生成图片可能很慢）
+        val unlimitedTime = req.timeoutSec <= 0
+        val timeoutSec = if (unlimitedTime) 0 else req.timeoutSec.coerceIn(5, 600)
+        val deadlineNs = if (unlimitedTime) Long.MAX_VALUE
+                         else System.nanoTime() + timeoutSec.toLong() * 1_000_000_000L
 
         // 防同线程重入死锁（正常调用链不会嵌套，但显式保护避免意外重入）
         if (execLock.isHeldByCurrentThread) {
@@ -1840,7 +1843,8 @@ object LocalCliRunner {
     }
 
     private fun remainingMs(deadlineNs: Long): Long =
-        TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime())
+        if (deadlineNs == Long.MAX_VALUE) Long.MAX_VALUE / 2_000_000L
+        else TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime())
 
     private fun extractPid(p: Process): Int {
         runCatching {
