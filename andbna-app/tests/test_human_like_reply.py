@@ -269,7 +269,7 @@ def main():
     # 4a: 三档阈值（保守 0.60 / 标准 0.85 / 积极 0.95）
     reset()
     br._call_llm_sync = lambda conf, msgs, mt=400, tp=0.9: "1"
-    jconf = {"model": "stub-m", "judge_level": "normal"}
+    jconf = br._llm_conf(BASE)
     probs = [("conservative", 0.60), ("normal", 0.85), ("eager", 0.95)]
     ok_4a = True
     for lv, th in probs:

@@ -49,6 +49,13 @@ object BackupIO {
     /** 备份格式版本：以后结构变了靠它分流 */
     const val VERSION = 1
 
+    /** 导入允许的 provider 白名单（严格字符串校验，防止非法值静默覆写现有配置） */
+    private val VALID_IMPORT_PROVIDERS = setOf(
+        BotStore.DEFAULT_LLM_PROVIDER,
+        LocalCliRunner.PROVIDER_CODEX,
+        LocalCliRunner.PROVIDER_AGY,
+    )
+
     /** 密钥占位符：导出写这个，导入时忽略（绝不把占位符当成真密钥落盘） */
     const val PLACEHOLDER = "<需重新填写>"
 
@@ -131,11 +138,12 @@ object BackupIO {
             .put("created_at", SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date()))
             .put("app", JSONObject().put("package", ctx.packageName))
 
-        // 全局：模型三件套（不含 Key）+ 通知 / 自动拉回 / 运行模式
+        // 全局：模型三件套（不含 Key）+ 通知 / 自动拉回 / 运行模式（本地三键取有效配置，覆盖仅存在于 llm.json 的情况）
+        val localCfg = BotStore.readEffectiveLocalConfig(ctx)
         val llm = JSONObject()
-            .put("provider", ctx.llmProvider)
-            .put("local_model", ctx.localModel)
-            .put("local_timeout_sec", ctx.localTimeoutSec)
+            .put("provider", localCfg.provider)
+            .put("local_model", localCfg.localModel)
+            .put("local_timeout_sec", localCfg.localTimeoutSec)
             .put("api", ctx.llmApi)
             .put("model", ctx.llmModel)
             .put("vision_model", ctx.llmVisionModel)
@@ -389,11 +397,24 @@ object BackupIO {
             return Result(false, "导入中止：自动备份失败（" + why + "），现有数据未改动")
         }
         log("已备份现有数据到 files/" + auto.name + "/")
+        // 内存中暂存导入前密文 Key（绝不写进备份磁盘），用于导入失败回滚时恢复被跨域名导入解绑的原 Key
+        val sp = ctx.getSharedPreferences("andbna_local", Context.MODE_PRIVATE)
+        val prevHasLlmKey = sp.contains("llm_key")
+        val prevRawLlmKey = if (prevHasLlmKey) sp.getString("llm_key", null) else null
         try {
             writeAll(ctx, plan, replace)
         } catch (e: Throwable) {
             val why = e.message ?: e.javaClass.simpleName
             val rolled = rollback(ctx, auto)
+            runCatching {
+                val edit = sp.edit()
+                if (prevHasLlmKey && prevRawLlmKey != null) {
+                    edit.putString("llm_key", prevRawLlmKey)
+                } else {
+                    edit.remove("llm_key")
+                }
+                edit.commit()
+            }
             if (BotHost.pythonReady) {
                 BotHost.pushRuntimeConfig(ctx)
                 wasRunning.forEach { id -> BotHost.startOne(ctx, id, "配置导入回滚") }
@@ -496,7 +517,9 @@ object BackupIO {
 
         // ④ 全局
         plan.global?.let { applyGlobal(ctx, it) }
-        BotStore.writeLlmJson(ctx)
+        if (!BotStore.writeLlmJson(ctx)) {
+            throw IOException("写入 llm.json 失败")
+        }
     }
 
     private fun importBot(p: JSONObject, old: LocalBot?): LocalBot = LocalBot(
@@ -528,21 +551,67 @@ object BackupIO {
 
     private fun applyGlobal(ctx: Context, g: JSONObject) {
         g.optJSONObject("llm")?.let { l ->
-            if (l.has("provider")) ctx.llmProvider = l.optString("provider", BotStore.DEFAULT_LLM_PROVIDER)
-            if (l.has("local_model")) ctx.localModel = l.optString("local_model", "")
-            if (l.has("local_timeout_sec")) {
-                val rawTimeout = l.opt("local_timeout_sec")
-                val parsed = when (rawTimeout) {
-                    is Number -> rawTimeout.toInt()
-                    is String -> rawTimeout.trim().toIntOrNull()
-                    else -> null
+            var keyUnbound = false
+            // provider / local_model / local_timeout_sec 严格类型与范围校验，非法值不覆盖现有配置
+            if (l.has("provider")) {
+                val rawProvider = l.opt("provider")
+                val cleanProvider = (rawProvider as? String)?.trim()?.lowercase(Locale.US)
+                if (cleanProvider in VALID_IMPORT_PROVIDERS) {
+                    ctx.llmProvider = cleanProvider!!
+                } else {
+                    log("导入忽略非法 provider 字段（保留现有值）")
                 }
-                if (parsed != null) ctx.localTimeoutSec = parsed
             }
-            if (l.has("api")) ctx.llmApi = l.optString("api")
-            if (l.has("model")) ctx.llmModel = l.optString("model")
-            if (l.has("vision_model")) ctx.llmVisionModel = l.optString("vision_model")
-            if (l.has("reasoning_effort")) ctx.llmReasoningEffort = l.optString("reasoning_effort")
+            if (l.has("local_model")) {
+                val rawLocalModel = l.opt("local_model")
+                if (rawLocalModel is String &&
+                    rawLocalModel.trim().length <= 128 &&
+                    rawLocalModel.none { it.code < 0x20 || it.code == 0x7F }
+                ) {
+                    ctx.localModel = rawLocalModel.trim()
+                } else {
+                    log("导入忽略非法 local_model 字段（保留现有值）")
+                }
+            }
+            if (l.has("local_timeout_sec")) {
+                val parsed = BotStore.parseStrictLocalTimeout(l.opt("local_timeout_sec"))
+                if (parsed != null) {
+                    ctx.localTimeoutSec = parsed
+                } else {
+                    log("导入忽略非法 local_timeout_sec 字段（要求 5~600 整数，保留现有值）")
+                }
+            }
+            if (l.has("api")) {
+                val rawApi = l.opt("api")
+                if (rawApi is String) {
+                    val prevApi = ctx.llmApi
+                    val nextApi = rawApi.trim()
+                    val originChanged = nextApi.isNotEmpty() && !BotStore.sameOrigin(prevApi, nextApi)
+                    ctx.llmApi = nextApi
+                    if (originChanged) {
+                        val sp = ctx.getSharedPreferences("andbna_local", Context.MODE_PRIVATE)
+                        if (sp.getString("llm_key", "").orEmpty().isNotEmpty()) {
+                            SecureStore.writePref(sp, "llm_key", "", allowClearBroken = true)
+                            keyUnbound = true
+                            log("导入变更了接口域名，已解除本机 API Key 绑定（需重新填写）")
+                        }
+                    }
+                } else {
+                    log("导入忽略非法 api 字段（保留现有值）")
+                }
+            }
+            if (l.has("model")) {
+                val rawModel = l.opt("model")
+                if (rawModel is String) ctx.llmModel = rawModel
+            }
+            if (l.has("vision_model")) {
+                val rawVision = l.opt("vision_model")
+                if (rawVision is String) ctx.llmVisionModel = rawVision
+            }
+            if (l.has("reasoning_effort")) {
+                val rawEffort = l.opt("reasoning_effort")
+                if (rawEffort is String) ctx.llmReasoningEffort = rawEffort
+            }
             // 这 4 个键是后加的：旧备份里没有，就按默认值写（不报错），别让换机恢复缺项
             val old = !l.has("judge_model") && !l.has("summary_model") &&
                 !l.has("context_window") && !l.has("web_search_enabled")
@@ -553,7 +622,6 @@ object BackupIO {
             ctx.llmJudgeLevel = l.optString("judge_level", "normal")
             ctx.nameHitAsCall = l.optString("name_hit_as_call", "1").trim() != "0"
             ctx.webSearchEnabled = truthy(l.optString("web_search_enabled", "true"), true)
-            BotStore.writeLlmJson(ctx)
             log(
                 "模型配置已写入：" + ctx.llmApi + " / " + ctx.llmModel +
                     "（判定 " + ctx.llmJudgeModel.ifBlank { "同主模型" } +
@@ -563,7 +631,8 @@ object BackupIO {
                     " / 窗口 " + ctx.llmContextWindow +
                     " / 联网 " + (if (ctx.webSearchEnabled) "开" else "关") +
                     (if (old) "；旧备份无这 4 个键，已按默认值写" else "") +
-                    "；Key 不在备份里，没有改动）"
+                    (if (keyUnbound) "；接口域名变化，本机 Key 已解绑" else "；Key 不在备份里，没有改动") +
+                    "）"
             )
         }
         if (g.has("running_notification")) {
@@ -615,10 +684,12 @@ object BackupIO {
                 throw IOException("复制 " + rel + " 失败：" + (e.message ?: e.javaClass.simpleName), e)
             }
         }
+        val sp = ctx.getSharedPreferences("andbna_local", Context.MODE_PRIVATE)
         val prefsSnap = JSONObject()
-            .put("provider", ctx.llmProvider)
-            .put("local_model", ctx.localModel)
-            .put("local_timeout_sec", ctx.localTimeoutSec)
+            // 精确保留 prefs 中新三键的缺键态（JSONObject.NULL 表示原 prefs 无此键），避免回滚误写入默认值覆盖 llm.json
+            .put("provider", if (sp.contains("provider")) sp.getString("provider", BotStore.DEFAULT_LLM_PROVIDER) else JSONObject.NULL)
+            .put("local_model", if (sp.contains("local_model")) sp.getString("local_model", "") else JSONObject.NULL)
+            .put("local_timeout_sec", if (sp.contains("local_timeout_sec")) sp.getString("local_timeout_sec", "") else JSONObject.NULL)
             .put("llm_api", ctx.llmApi)
             .put("llm_model", ctx.llmModel)
             .put("llm_vision_model", ctx.llmVisionModel)
@@ -697,11 +768,37 @@ object BackupIO {
         if (prefsFile.isFile) {
             runCatching {
                 val ps = JSONObject(prefsFile.readText(Charsets.UTF_8))
-                if (ps.has("provider")) ctx.llmProvider = ps.optString("provider", ctx.llmProvider)
-                if (ps.has("local_model")) ctx.localModel = ps.optString("local_model", ctx.localModel)
-                if (ps.has("local_timeout_sec")) {
-                    ctx.localTimeoutSec = ps.optInt("local_timeout_sec", ctx.localTimeoutSec)
+                val sp = ctx.getSharedPreferences("andbna_local", Context.MODE_PRIVATE)
+                val edit = sp.edit()
+                // 精确保留原 prefs 的缺键状态：快照中为 null 表示原 prefs 无此键，回滚时移除而非写默认值
+                if (ps.has("provider")) {
+                    if (ps.isNull("provider")) {
+                        edit.remove("provider")
+                    } else {
+                        val v = ps.opt("provider")
+                        if (v is String) edit.putString("provider", BotStore.normalizeLlmProvider(v))
+                    }
                 }
+                if (ps.has("local_model")) {
+                    if (ps.isNull("local_model")) {
+                        edit.remove("local_model")
+                    } else {
+                        val v = ps.opt("local_model")
+                        if (v is String) edit.putString("local_model", v.trim())
+                    }
+                }
+                if (ps.has("local_timeout_sec")) {
+                    if (ps.isNull("local_timeout_sec")) {
+                        edit.remove("local_timeout_sec")
+                    } else {
+                        val raw = ps.opt("local_timeout_sec")
+                        val sec = BotStore.parseStrictLocalTimeout(raw)
+                            ?: (raw as? String)?.trim()?.toIntOrNull()
+                                ?.takeIf { it in BotStore.MIN_LOCAL_TIMEOUT_SEC..BotStore.MAX_LOCAL_TIMEOUT_SEC }
+                        if (sec != null) edit.putString("local_timeout_sec", sec.toString())
+                    }
+                }
+                edit.commit()
                 ctx.llmApi = ps.optString("llm_api", ctx.llmApi)
                 ctx.llmModel = ps.optString("llm_model", ctx.llmModel)
                 ctx.llmVisionModel = ps.optString("llm_vision_model", ctx.llmVisionModel)

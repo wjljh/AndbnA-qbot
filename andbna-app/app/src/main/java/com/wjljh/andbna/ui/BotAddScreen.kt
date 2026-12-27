@@ -66,13 +66,13 @@ fun BotAddScreen(metrics: Metrics, onBack: () -> Unit, onCreated: (String) -> Un
     var loaded by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
-        val plist = withContext(Dispatchers.IO) { PersonaAssets.listAll(ctx) }
+        val plist = withContext(Dispatchers.IO) { PersonaAssets.listWithNone(ctx) }
         val k = withContext(Dispatchers.IO) { ctx.llmKey }
         val a = withContext(Dispatchers.IO) { ctx.llmApi }
         val m = withContext(Dispatchers.IO) { ctx.llmModel }
         personas = plist
-        // 默认选中第一个人格：否则下拉右侧已显示候选首项、说明却写「还没选」，看着自相矛盾
-        persona = plist.firstOrNull().orEmpty()
+        // 默认选中第一个内置人格（没有则回退首项），避免新建时默认无语料
+        persona = plist.firstOrNull { !PersonaAssets.isNone(it) } ?: plist.firstOrNull().orEmpty()
         llmK = k
         llmA = a
         llmM = m
@@ -83,7 +83,7 @@ fun BotAddScreen(metrics: Metrics, onBack: () -> Unit, onCreated: (String) -> Un
         .map { it.removePrefix(PersonaAssets.CUSTOM_PREFIX) }
     val openPersonaPicker = rememberPersonaImporter(
         onImported = { n ->
-            personas = PersonaAssets.listAll(ctx)
+            personas = PersonaAssets.listWithNone(ctx)
             persona = PersonaAssets.CUSTOM_PREFIX + n
             AppToast.show("人格已导入：" + n)
         },
@@ -198,7 +198,7 @@ fun BotAddScreen(metrics: Metrics, onBack: () -> Unit, onCreated: (String) -> Un
             onImport = { openPersonaPicker() },
             onDeleteCustom = { full ->
                 PersonaAssets.deleteCustom(ctx, full)
-                personas = PersonaAssets.listAll(ctx)
+                personas = PersonaAssets.listWithNone(ctx)
                 if (persona == full) persona = ""
                 AppToast.show("已删除人格：" + full.removePrefix(PersonaAssets.CUSTOM_PREFIX))
             },

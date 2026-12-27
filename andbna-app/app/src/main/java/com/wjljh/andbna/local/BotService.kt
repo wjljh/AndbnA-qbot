@@ -24,9 +24,12 @@ import com.wjljh.andbna.local.BotStore.llmApi
 import com.wjljh.andbna.local.BotStore.llmJudgeModel
 import com.wjljh.andbna.local.BotStore.llmKey
 import com.wjljh.andbna.local.BotStore.llmModel
+import com.wjljh.andbna.local.BotStore.llmProvider
 import com.wjljh.andbna.local.BotStore.llmSearchModel
 import com.wjljh.andbna.local.BotStore.llmSummaryModel
 import com.wjljh.andbna.local.BotStore.llmVisionModel
+import com.wjljh.andbna.local.BotStore.localModel
+import com.wjljh.andbna.local.BotStore.localTimeoutSec
 import com.wjljh.andbna.local.BotStore.replyJudge
 import com.wjljh.andbna.local.BotStore.searchAuth
 import java.io.File
@@ -481,14 +484,41 @@ object BotHost {
         ctx = c
         val m = ensure() ?: return false
         return try {
-            // 模型配置先落到数据目录，Python 侧读得到
-            BotStore.writeLlmJson(c)
+            // 模型配置先落到数据目录，Python 侧读得到；落盘失败立即返回 false 避免假同步
+            if (!BotStore.writeLlmJson(c)) {
+                lastError = "写入模型配置失败（llm.json）"
+                return false
+            }
+            val localCfg = BotStore.readEffectiveLocalConfig(c)
             // Key / search_auth / B 站 Cookie 均不明文落盘，仅经内存接口推入 Python 进程
             // 四个槽位（识图/判定/摘要/搜索）留空 = 沿用主模型，由 Python 侧 _conf_for 回退
-            m.callAttr(
-                "set_llm", c.llmKey, c.llmApi, c.llmModel, c.llmVisionModel,
-                c.llmJudgeModel, c.llmSummaryModel, c.llmSearchModel,
-            )
+            // 若 Python 侧 set_llm 已扩展本地三键则直接传参，否则兼容 7 参调用并同步到 _llm 内存字典
+            val setLlmSupportsLocal = runCatching {
+                val fn = m["set_llm"]
+                val inspect = Python.getInstance().getModule("inspect")
+                val params = inspect.callAttr("signature", fn)["parameters"]
+                params != null && params.callAttr("__contains__", "provider").toBoolean()
+            }.getOrDefault(false)
+            if (setLlmSupportsLocal) {
+                m.callAttr(
+                    "set_llm", c.llmKey, c.llmApi, c.llmModel, c.llmVisionModel,
+                    c.llmJudgeModel, c.llmSummaryModel, c.llmSearchModel,
+                    localCfg.provider, localCfg.localModel, localCfg.localTimeoutSec,
+                )
+            } else {
+                m.callAttr(
+                    "set_llm", c.llmKey, c.llmApi, c.llmModel, c.llmVisionModel,
+                    c.llmJudgeModel, c.llmSummaryModel, c.llmSearchModel,
+                )
+                runCatching {
+                    val llmDict = m["_llm"]
+                    if (llmDict != null) {
+                        llmDict.callAttr("__setitem__", "provider", localCfg.provider)
+                        llmDict.callAttr("__setitem__", "local_model", localCfg.localModel)
+                        llmDict.callAttr("__setitem__", "local_timeout_sec", localCfg.localTimeoutSec)
+                    }
+                }
+            }
             m.callAttr("set_search_auth", c.searchAuth)
             m.callAttr("set_bili_cookie", BiliAuth.cookieHeader(c))
             // 「回复判定」：非 @ 消息由模型判要不要插话（random 则按「闲聊概率」掷骰子）

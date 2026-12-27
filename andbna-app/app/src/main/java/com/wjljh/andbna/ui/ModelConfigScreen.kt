@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -89,9 +90,8 @@ fun ModelConfigScreen(
     val isLocalProvider = llmProvider != BotStore.DEFAULT_LLM_PROVIDER
 
     var api by remember { mutableStateOf(ModelPrefs.read(ctx, "llm_api")) }
-    val initKeyState = remember { ModelPrefs.readKeyState(ctx) }
-    var key by remember { mutableStateOf(initKeyState.plain) }
-    var keyBroken by remember { mutableStateOf(initKeyState.broken) }
+    var key by remember { mutableStateOf("") }
+    var keyBroken by remember { mutableStateOf(false) }
     var mainModel by remember { mutableStateOf(ModelPrefs.read(ctx, "llm_model")) }
     var visionModel by remember { mutableStateOf(ModelPrefs.read(ctx, "llm_vision_model")) }
     var judgeModel by remember { mutableStateOf(ModelPrefs.read(ctx, "llm_judge_model")) }
@@ -121,11 +121,30 @@ fun ModelConfigScreen(
     }
     var searchBase by remember { mutableStateOf(ModelPrefs.read(ctx, "search_base")) }
     var searchFields by remember { mutableStateOf(ModelPrefs.read(ctx, "search_fields")) }
-    val authRaw = remember { ModelPrefs.read(ctx, "search_auth") }
-    // 鉴权："" = 跟随默认（deepseek 用 bearer、其它用 none）
-    var authMode by remember { mutableStateOf(authModeOf(authRaw)) }
-    var authName by remember { mutableStateOf(authNameOf(authRaw)) }
-    var authValue by remember { mutableStateOf(authValueOf(authRaw)) }
+    // 鉴权："" = 跟随默认（deepseek 用 bearer、其它用 none）；密钥类字段与仅在 llm.json 中的本地配置在 IO 加载
+    var authMode by remember { mutableStateOf("") }
+    var authName by remember { mutableStateOf("") }
+    var authValue by remember { mutableStateOf("") }
+    var configLoaded by remember { mutableStateOf(false) }
+    var saving by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        val loaded = withContext(Dispatchers.IO) {
+            val eff = BotStore.readEffectiveLocalConfig(ctx)
+            val keyState = ModelPrefs.readKeyState(ctx)
+            val authRaw = ModelPrefs.read(ctx, "search_auth")
+            LoadedModelConfig(eff, keyState, authRaw)
+        }
+        llmProvider = loaded.effectiveLocal.provider
+        localModel = loaded.effectiveLocal.localModel
+        localTimeoutSec = loaded.effectiveLocal.localTimeoutSec.toString()
+        key = loaded.keyState.plain
+        keyBroken = loaded.keyState.broken
+        authMode = authModeOf(loaded.searchAuthRaw)
+        authName = authNameOf(loaded.searchAuthRaw)
+        authValue = authValueOf(loaded.searchAuthRaw)
+        configLoaded = true
+    }
     // 老配置可能存过大写（显示值）：预设项一律归一到小写发送值，自定义值原样保留
     var effort by remember {
         mutableStateOf(
@@ -159,6 +178,10 @@ fun ModelConfigScreen(
     var models by remember { mutableStateOf<List<String>>(emptyList()) }
 
     fun readInto(target: String) {
+        if (isLocalProvider) {
+            AppToast.show("本地 CLI 模式下不支持 HTTP 读取模型")
+            return
+        }
         if (api.isBlank() || key.isBlank()) {
             AppToast.show("先填「接口地址」和「API Key」，再读取模型")
             return
@@ -167,6 +190,11 @@ fun ModelConfigScreen(
         scope.launch {
             val out = withContext(Dispatchers.IO) { ModelCatalog.fetch(api, key) }
             busy = ""
+            if (isLocalProvider) {
+                models = emptyList()
+                sheetFor = ""
+                return@launch
+            }
             if (out.ok) {
                 models = out.models
                 sheetFor = target
@@ -179,48 +207,86 @@ fun ModelConfigScreen(
     }
 
     fun save() {
-        // 保存前后各取一次指纹：值真变了才重启 bot（点保存不看改动就把 bot 踢下线很烦）
-        val before = ModelPrefs.snapshot(ctx)
+        if (!configLoaded || saving) return
         val resolvedTimeout = (localTimeoutSec.trim().toIntOrNull() ?: BotStore.DEFAULT_LOCAL_TIMEOUT_SEC)
             .coerceIn(BotStore.MIN_LOCAL_TIMEOUT_SEC, BotStore.MAX_LOCAL_TIMEOUT_SEC)
         localTimeoutSec = resolvedTimeout.toString()
-        ModelPrefs.save(
-            ctx,
-            llmProvider = llmProvider,
-            localModel = localModel,
-            localTimeoutSec = resolvedTimeout,
-            api = api, key = key.trim(), model = mainModel, vision = visionModel,
-            judge = judgeModel, summary = summaryModel, search = searchModel,
-            window = contextWindow, web = webOn, personaStyle = personaStyle,
-            autoDecide = autoDecide, effort = effort,
-            searchProvider = provider, searchBase = searchBase,
-            searchAuth = authWire(authMode, authName, authValue, provider),
-            searchFields = searchFields,
-        )
-        keyBroken = ModelPrefs.readKeyState(ctx).broken
-        val restarted = if (ModelPrefs.snapshot(ctx) != before) {
-            // 全局配置：所有启用中的 bot 都要重连（Key / 模型名只在进程内存里，光重启不够）
-            BotRestarts.requestAllEnabled(ctx, "模型配置保存")
-        } else {
-            0
+        val snapProvider = llmProvider
+        val snapLocalModel = localModel
+        val snapIsLocal = snapProvider != BotStore.DEFAULT_LLM_PROVIDER
+        val snapApi = api
+        val snapKey = key.trim()
+        val snapMainModel = mainModel
+        val snapVision = visionModel
+        val snapJudge = judgeModel
+        val snapSummary = summaryModel
+        val snapSearch = searchModel
+        val snapWindow = contextWindow
+        val snapWeb = webOn
+        val snapPersonaStyle = personaStyle
+        val snapAutoDecide = autoDecide
+        val snapEffort = effort
+        val snapSearchProvider = provider
+        val snapSearchBase = searchBase
+        val snapSearchAuth = authWire(authMode, authName, authValue, provider)
+        val snapSearchFields = searchFields
+
+        saving = true
+        scope.launch {
+            try {
+                // 保存（含 Keystore 加密、prefs 写盘、llm.json 合并写与 fsync）全放 IO 线程，避免卡主线程
+                val outcome = withContext(Dispatchers.IO) {
+                    val before = ModelPrefs.snapshot(ctx)
+                    val writeOk = ModelPrefs.save(
+                        ctx,
+                        llmProvider = snapProvider,
+                        localModel = snapLocalModel,
+                        localTimeoutSec = resolvedTimeout,
+                        api = snapApi, key = snapKey, model = snapMainModel, vision = snapVision,
+                        judge = snapJudge, summary = snapSummary, search = snapSearch,
+                        window = snapWindow, web = snapWeb, personaStyle = snapPersonaStyle,
+                        autoDecide = snapAutoDecide, effort = snapEffort,
+                        searchProvider = snapSearchProvider, searchBase = snapSearchBase,
+                        searchAuth = snapSearchAuth,
+                        searchFields = snapSearchFields,
+                    )
+                    val broken = ModelPrefs.readKeyState(ctx).broken
+                    val restarted = if (writeOk && ModelPrefs.snapshot(ctx) != before) {
+                        // 全局配置：所有启用中的 bot 都要重连（Key / 模型名只在进程内存里，光重启不够）
+                        BotRestarts.requestAllEnabled(ctx, "模型配置保存")
+                    } else {
+                        0
+                    }
+                    SaveModelOutcome(ok = writeOk, keyBroken = broken, restarted = restarted)
+                }
+                keyBroken = outcome.keyBroken
+                if (!outcome.ok) {
+                    AppToast.show("保存失败：写入 llm.json 失败，配置未同步，未触发重启")
+                    return@launch
+                }
+                val summaryToast = if (snapIsLocal) {
+                    "已保存 · 模型来源 " + llmProviderLabel(snapProvider) +
+                        " · 超时 " + resolvedTimeout + " 秒"
+                } else {
+                    "已保存 · 主模型 " + snapMainModel.trim().ifBlank { "deepseek-chat" } +
+                        " · 窗口 " + snapWindow.trim().ifBlank { BotStore.DEFAULT_CONTEXT_WINDOW } +
+                        (if (snapWeb) " · 联网开" else " · 联网关")
+                }
+                AppToast.show(
+                    summaryToast + if (outcome.restarted > 0) "，在重启 " + outcome.restarted + " 个 bot…" else ""
+                )
+            } finally {
+                saving = false
+            }
         }
-        // 保存成功是一条「操作结果」，走全局提示条（页内不再留提示条）
-        // 思考强度空串也存：等于「请求体不带该字段」，不是「没保存」
-        val summaryToast = if (isLocalProvider) {
-            "已保存 · 模型来源 " + llmProviderLabel(llmProvider) +
-                " · 超时 " + resolvedTimeout + " 秒"
-        } else {
-            "已保存 · 主模型 " + mainModel.trim().ifBlank { "deepseek-chat" } +
-                " · 窗口 " + contextWindow.trim().ifBlank { BotStore.DEFAULT_CONTEXT_WINDOW } +
-                (if (webOn) " · 联网开" else " · 联网关")
-        }
-        AppToast.show(
-            summaryToast + if (restarted > 0) "，在重启 " + restarted + " 个 bot…" else ""
-        )
     }
 
     /** 验证思考强度：用当前配置发一次最小请求（留空也照发，那就是平台默认行为）。 */
     fun runVerify() {
+        if (isLocalProvider) {
+            AppToast.show("本地 CLI 模式下不支持验证 HTTP 思考强度")
+            return
+        }
         if (api.isBlank() || key.isBlank()) {
             AppToast.show("先填「接口地址」和「API Key」，再验证思考强度")
             return
@@ -238,6 +304,7 @@ fun ModelConfigScreen(
             }
             val o = runCatching { JSONObject(raw) }.getOrNull()
             verifyBusy = false
+            if (isLocalProvider) return@launch
             AppToast.show(
                 o?.optString("line").orEmpty().ifBlank { "未验出结果：接口一个结论都没回" }
             )
@@ -270,7 +337,14 @@ fun ModelConfigScreen(
                 items = LLM_PROVIDER_LABELS,
                 selectedIndex = LLM_PROVIDERS.indexOf(llmProvider).coerceAtLeast(0),
                 onSelectedIndexChange = { i ->
-                    llmProvider = LLM_PROVIDERS[i]
+                    val next = LLM_PROVIDERS[i]
+                    llmProvider = next
+                    if (next != BotStore.DEFAULT_LLM_PROVIDER) {
+                        sheetFor = ""
+                        models = emptyList()
+                        verifyDetail = ""
+                        verifyOpen = false
+                    }
                     AppToast.show("模型来源已选「" + LLM_PROVIDER_LABELS[i] + "」，点保存才落盘")
                 },
             )
@@ -354,145 +428,159 @@ fun ModelConfigScreen(
             }
         }
 
-        // ③ 四个槽位模型：识图 / 判定 / 摘要 / 搜索。留空 = 沿用主模型（落盘存空串）。
-        //    版式完全一样，所以**合成一张卡**：组与组之间用 13sp 小标签 + 分隔线表达，
-        //    不再一屏四张同样的卡（原来这四张卡把页面撑得很长）。
+        // ③ 四个槽位模型：识图 / 判定 / 摘要 / 搜索。本地 CLI 模式下隐藏 HTTP 槽位读取，保留原配置。
         PrefSection(title = "其他模型") {
-            PrefCardContent {
-                SlotBlock(
-                    title = "识图模型",
-                    help = "留空则沿用主模型",
-                    value = visionModel,
-                    main = mainModel,
-                    busy = busy == "vision",
-                    anyBusy = busy.isNotEmpty(),
-                    onValueChange = { visionModel = it },
-                    onRead = { readInto("vision") },
+            if (isLocalProvider) {
+                PrefBasicRow(
+                    title = "识图 / 判定 / 摘要 / 搜索模型",
+                    summary = "本地 CLI 模式下不适用，原有 HTTP 槽位配置会保留",
+                    enabled = false,
                 )
-            }
-            PrefDivider()
-            PrefCardContent {
-                SlotBlock(
-                    title = "判定模型",
-                    help = "留空则沿用主模型",
-                    value = judgeModel,
-                    main = mainModel,
-                    busy = busy == "judge",
-                    anyBusy = busy.isNotEmpty(),
-                    onValueChange = { judgeModel = it },
-                    onRead = { readInto("judge") },
-                )
-            }
-            PrefDivider()
-            PrefCardContent {
-                SlotBlock(
-                    title = "摘要模型",
-                    help = "留空则沿用主模型",
-                    value = summaryModel,
-                    main = mainModel,
-                    busy = busy == "summary",
-                    anyBusy = busy.isNotEmpty(),
-                    onValueChange = { summaryModel = it },
-                    onRead = { readInto("summary") },
-                )
-            }
-            PrefDivider()
-            PrefCardContent {
-                SlotBlock(
-                    title = "搜索模型",
-                    help = "留空则沿用主模型，#搜 / #读 转述靠它",
-                    value = searchModel,
-                    main = mainModel,
-                    busy = busy == "search",
-                    anyBusy = busy.isNotEmpty(),
-                    onValueChange = { searchModel = it },
-                    onRead = { readInto("search") },
-                )
+            } else {
+                PrefCardContent {
+                    SlotBlock(
+                        title = "识图模型",
+                        help = "留空则沿用主模型",
+                        value = visionModel,
+                        main = mainModel,
+                        busy = busy == "vision",
+                        anyBusy = busy.isNotEmpty(),
+                        onValueChange = { visionModel = it },
+                        onRead = { readInto("vision") },
+                    )
+                }
+                PrefDivider()
+                PrefCardContent {
+                    SlotBlock(
+                        title = "判定模型",
+                        help = "留空则沿用主模型",
+                        value = judgeModel,
+                        main = mainModel,
+                        busy = busy == "judge",
+                        anyBusy = busy.isNotEmpty(),
+                        onValueChange = { judgeModel = it },
+                        onRead = { readInto("judge") },
+                    )
+                }
+                PrefDivider()
+                PrefCardContent {
+                    SlotBlock(
+                        title = "摘要模型",
+                        help = "留空则沿用主模型",
+                        value = summaryModel,
+                        main = mainModel,
+                        busy = busy == "summary",
+                        anyBusy = busy.isNotEmpty(),
+                        onValueChange = { summaryModel = it },
+                        onRead = { readInto("summary") },
+                    )
+                }
+                PrefDivider()
+                PrefCardContent {
+                    SlotBlock(
+                        title = "搜索模型",
+                        help = "留空则沿用主模型，#搜 / #读 转述靠它",
+                        value = searchModel,
+                        main = mainModel,
+                        busy = busy == "search",
+                        anyBusy = busy.isNotEmpty(),
+                        onValueChange = { searchModel = it },
+                        onRead = { readInto("search") },
+                    )
+                }
             }
         }
 
-        // ④ 思考强度：点一行 → 弹列表面板（与人格选择器同一个 miuix 下拉）→ 选中回填
+        // ④ 思考强度：点一行 → 弹列表面板（本地 CLI 模式隐藏 HTTP 验证入口）
         PrefSection(title = "思考强度") {
-            PrefDropdownRow(
-                title = "取值",
-                // 不指定 = 请求体里不带 reasoning_effort（用平台默认），右侧直接显示选中项
-                summary = if (effortTrim.isEmpty()) "不带这个字段"
-                else "发出去的是 " + effortTrim,
-                items = EFFORT_ITEMS,
-                selectedIndex = effortIndex,
-                onSelectedIndexChange = { i ->
-                    verifyDetail = ""
-                    verifyOpen = false
-                    when {
-                        // 「自定义…」只是就地摊开输入框，不改当前值
-                        i == EFFORT_ITEMS.lastIndex -> {
-                            customOpen = true
-                            AppToast.show("各家取值不同，比如 default，填完点确定")
+            if (isLocalProvider) {
+                PrefBasicRow(
+                    title = "思考强度与验证",
+                    summary = "本地 CLI 模式下不适用（仅 HTTP 接口支持）",
+                    enabled = false,
+                )
+            } else {
+                PrefDropdownRow(
+                    title = "取值",
+                    // 不指定 = 请求体里不带 reasoning_effort（用平台默认），右侧直接显示选中项
+                    summary = if (effortTrim.isEmpty()) "不带这个字段"
+                    else "发出去的是 " + effortTrim,
+                    items = EFFORT_ITEMS,
+                    selectedIndex = effortIndex,
+                    onSelectedIndexChange = { i ->
+                        verifyDetail = ""
+                        verifyOpen = false
+                        when {
+                            // 「自定义…」只是就地摊开输入框，不改当前值
+                            i == EFFORT_ITEMS.lastIndex -> {
+                                customOpen = true
+                                AppToast.show("各家取值不同，比如 default，填完点确定")
+                            }
+                            i == 0 -> {
+                                customOpen = false
+                                effort = ""
+                                AppToast.show("选了不指定，请求里不带 reasoning_effort")
+                            }
+                            else -> {
+                                customOpen = false
+                                // 显示大写，存/发小写（协议要的就是小写）
+                                effort = effortWire(EFFORT_DISPLAYS[i - 1])
+                                AppToast.show(
+                                    "已选「" + EFFORT_DISPLAYS[i - 1] +
+                                        "」，发送值 " + effort + "，点保存才落盘"
+                                )
+                            }
                         }
-                        i == 0 -> {
-                            customOpen = false
-                            effort = ""
-                            AppToast.show("选了不指定，请求里不带 reasoning_effort")
-                        }
-                        else -> {
-                            customOpen = false
-                            // 显示大写，存/发小写（协议要的就是小写）
-                            effort = effortWire(EFFORT_DISPLAYS[i - 1])
-                            AppToast.show(
-                                "已选「" + EFFORT_DISPLAYS[i - 1] +
-                                    "」，发送值 " + effort + "，点保存才落盘"
+                    },
+                )
+                // 大写只用于显示：这里把真正会发出去的值写死给用户看，免得以为发了 Upper
+                PrefNote(
+                    text = if (effortTrim.isEmpty())
+                        "这次不带 reasoning_effort，按平台默认"
+                    else "这次发出去的是 " + effortTrim + "，大写只是显示",
+                    color = PanelColors.primary,
+                )
+                if (customShown) {
+                    PrefCardContent {
+                        PanelEllipsisField(
+                            value = effort,
+                            onValueChange = { effort = it },
+                            hint = "填任意值，例如 default",
+                            label = "自定义思考强度",
+                            mono = false,
+                        )
+                        PanelChip(
+                            text = "确定",
+                            onClick = { customOpen = false },
+                        )
+                    }
+                }
+                PrefNote(
+                    text = "官方 DeepSeek 可选 None / Minimal / Low / Medium / High / " +
+                        "Xhigh / Ultra / Max",
+                )
+                PrefCardContent {
+                    PanelPillRow {
+                        PanelPrimaryButton(
+                            text = if (verifyBusy) "验证中…" else "验证思考强度",
+                            modifier = Modifier.fillMaxWidth(),
+                            enabled = !verifyBusy && busy.isEmpty(),
+                            onClick = { runVerify() },
+                        )
+                    }
+                    if (verifyDetail.isNotBlank()) {
+                        PanelChip(
+                            text = if (verifyOpen) "收起详情" else "展开详情",
+                            onClick = { verifyOpen = !verifyOpen },
+                        )
+                        if (verifyOpen) {
+                            Text(
+                                text = verifyDetail,
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = PanelColors.onSurfaceVariantSummary,
                             )
                         }
-                    }
-                },
-            )
-            // 大写只用于显示：这里把真正会发出去的值写死给用户看，免得以为发了 Upper
-            PrefNote(
-                text = if (effortTrim.isEmpty())
-                    "这次不带 reasoning_effort，按平台默认"
-                else "这次发出去的是 " + effortTrim + "，大写只是显示",
-                color = PanelColors.primary,
-            )
-            if (customShown) {
-                PrefCardContent {
-                    PanelEllipsisField(
-                        value = effort,
-                        onValueChange = { effort = it },
-                        hint = "填任意值，例如 default",
-                        label = "自定义思考强度",
-                        mono = false,
-                    )
-                    PanelChip(
-                        text = "确定",
-                        onClick = { customOpen = false },
-                    )
-                }
-            }
-            PrefNote(
-                text = "官方 DeepSeek 可选 None / Minimal / Low / Medium / High / " +
-                    "Xhigh / Ultra / Max",
-            )
-            PrefCardContent {
-                PanelPillRow {
-                    PanelPrimaryButton(
-                        text = if (verifyBusy) "验证中…" else "验证思考强度",
-                        modifier = Modifier.fillMaxWidth(),
-                        enabled = !verifyBusy && busy.isEmpty(),
-                        onClick = { runVerify() },
-                    )
-                }
-                if (verifyDetail.isNotBlank()) {
-                    PanelChip(
-                        text = if (verifyOpen) "收起详情" else "展开详情",
-                        onClick = { verifyOpen = !verifyOpen },
-                    )
-                    if (verifyOpen) {
-                        Text(
-                            text = verifyDetail,
-                            fontSize = 12.sp,
-                            fontFamily = FontFamily.Monospace,
-                            color = PanelColors.onSurfaceVariantSummary,
-                        )
                     }
                 }
             }
@@ -641,8 +729,13 @@ fun ModelConfigScreen(
         // ⑦ 保存：只在这里落盘（先读取后保存的顺序也成立）。
         //    按钮自己就有软底，不再给它套一层卡。
         PanelPrimaryButton(
-            text = "保存",
+            text = when {
+                !configLoaded -> "加载中…"
+                saving -> "保存中…"
+                else -> "保存"
+            },
             modifier = Modifier.fillMaxWidth(),
+            enabled = configLoaded && !saving,
             onClick = { save() },
         )
         PrefFooterHint(text = "这一页改完点保存才生效，没保存的不算。")
@@ -651,7 +744,7 @@ fun ModelConfigScreen(
     // 底部选择卡片：miuix 的 WindowBottomSheet（motion = SheetMotion.Glass）+ miuix 的 BasicComponent 行
     // 常驻组合、靠 show 开关：退出动画要留在组合里才播得完（material3 的 if 包法会直接抽掉）
     ModelPickSheet(
-        show = sheetFor.isNotBlank(),
+        show = !isLocalProvider && sheetFor.isNotBlank(),
         title = when (sheetFor) {
             "vision" -> "选择识图模型"
             "judge" -> "选择判定模型"
@@ -870,6 +963,18 @@ private fun effortWire(display: String): String = display.lowercase()
 private fun effortPresetIndex(wire: String): Int =
     if (wire.isEmpty()) -1 else EFFORT_DISPLAYS.indexOfFirst { it.equals(wire, ignoreCase = true) }
 
+private data class LoadedModelConfig(
+    val effectiveLocal: BotStore.EffectiveLocalConfig,
+    val keyState: SecureStore.PrefState,
+    val searchAuthRaw: String,
+)
+
+private data class SaveModelOutcome(
+    val ok: Boolean,
+    val keyBroken: Boolean,
+    val restarted: Int,
+)
+
 /** 模型配置的读写：Key 走 SecureStore（密文落盘），其余字段是普通 prefs。 */
 private object ModelPrefs {
     private fun sp(ctx: Context) = ctx.getSharedPreferences("andbna_local", Context.MODE_PRIVATE)
@@ -884,12 +989,19 @@ private object ModelPrefs {
         "search_fields", "llm_reasoning_effort",
     )
 
-    fun snapshot(ctx: Context): String = SAVED_KEYS.joinToString("\u0000") { k ->
-        if (k == "llm_key" || k == "search_auth") {
-            val st = SecureStore.readPrefState(sp(ctx), k)
-            "${st.plain}|${st.broken}"
-        } else {
-            read(ctx, k)
+    fun snapshot(ctx: Context): String {
+        val localCfg = BotStore.readEffectiveLocalConfig(ctx)
+        return SAVED_KEYS.joinToString("\u0000") { k ->
+            when (k) {
+                "provider" -> localCfg.provider
+                "local_model" -> localCfg.localModel
+                "local_timeout_sec" -> localCfg.localTimeoutSec.toString()
+                "llm_key", "search_auth" -> {
+                    val st = SecureStore.readPrefState(sp(ctx), k)
+                    "${st.plain}|${st.broken}"
+                }
+                else -> read(ctx, k)
+            }
         }
     }
 
@@ -926,13 +1038,13 @@ private object ModelPrefs {
         searchBase: String,
         searchAuth: String,
         searchFields: String,
-    ) {
+    ): Boolean {
         val normProvider = BotStore.normalizeLlmProvider(llmProvider)
         val normTimeout = localTimeoutSec.coerceIn(
             BotStore.MIN_LOCAL_TIMEOUT_SEC,
             BotStore.MAX_LOCAL_TIMEOUT_SEC,
         )
-        sp(ctx).edit()
+        val prefsOk = sp(ctx).edit()
             .putString("provider", normProvider)
             .putString("local_model", localModel.trim())
             .putString("local_timeout_sec", normTimeout.toString())
@@ -957,9 +1069,10 @@ private object ModelPrefs {
             .putString("llm_reasoning_effort", effort.trim())
             // 老键读完就删：只保留一个识图模型键
             .remove("vision_model")
-            .apply()
+            .commit()
         SecureStore.writePref(sp(ctx), "llm_key", key.trim())
         SecureStore.writePref(sp(ctx), "search_auth", searchAuth.trim())
-        BotStore.writeLlmJson(ctx)
+        val fileOk = BotStore.writeLlmJson(ctx)
+        return prefsOk && fileOk
     }
 }

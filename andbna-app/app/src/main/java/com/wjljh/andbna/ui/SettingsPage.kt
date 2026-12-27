@@ -292,11 +292,11 @@ private class SettingsVm(val ctx: Context, val scope: CoroutineScope) {
     val judgeOptions = listOf("模型判断", "随机")
     val numberKeys = KeyboardOptions(keyboardType = KeyboardType.Number)
     val decimalKeys = KeyboardOptions(keyboardType = KeyboardType.Decimal)
-    var curProvider by mutableStateOf(ctx.llmProvider)
-    var curLocalModel by mutableStateOf(ctx.localModel)
+    // 不在组合期直接读 llm.json 或触发 Keystore/TEE 解密，改由 refreshModelSummary 在 IO 线程刷新有效配置
+    var curProvider by mutableStateOf(BotStore.DEFAULT_LLM_PROVIDER)
+    var curLocalModel by mutableStateOf("")
     var curModel by mutableStateOf(SettingsPrefs.ui(ctx, "llm_model").ifBlank { "deepseek-chat" })
     var curVision by mutableStateOf(SettingsPrefs.ui(ctx, "llm_vision_model"))
-    // 不在组合期直接触发 Keystore/TEE 解密，改由 refreshModelSummary 在 IO 线程刷新
     var keyConfigured by mutableStateOf(false)
     private var chatProbJob: Job? = null
     private var dailyLimitJob: Job? = null
@@ -304,9 +304,10 @@ private class SettingsVm(val ctx: Context, val scope: CoroutineScope) {
     fun refreshModelSummary() {
         scope.launch {
             val snap = withContext(Dispatchers.IO) {
+                val localCfg = BotStore.readEffectiveLocalConfig(ctx)
                 arrayOf(
-                    ctx.llmProvider,
-                    ctx.localModel,
+                    localCfg.provider,
+                    localCfg.localModel,
                     SettingsPrefs.ui(ctx, "llm_model").ifBlank { "deepseek-chat" },
                     SettingsPrefs.ui(ctx, "llm_vision_model"),
                     if (SettingsPrefs.ui(ctx, "llm_key").isNotBlank()) "1" else "0",
@@ -530,12 +531,16 @@ private class SettingsVm(val ctx: Context, val scope: CoroutineScope) {
         dailyLimitJob?.cancel()
         dailyLimitJob = scope.launch {
             if (debounce) delay(350L)
-            withContext(Dispatchers.IO) {
+            val ok = withContext(Dispatchers.IO) {
                 ctx.dailyLimit = clean
                 BotStore.writeLlmJson(ctx)
             }
             AppToast.show(
-                "每日上限：" + if (clean <= 0) "无上限" else clean.toString() + " 条/天"
+                if (ok) {
+                    "每日上限：" + if (clean <= 0) "无上限" else clean.toString() + " 条/天"
+                } else {
+                    "保存失败：写入 llm.json 失败，请重试"
+                }
             )
         }
     }
@@ -648,8 +653,8 @@ private class SettingsVm(val ctx: Context, val scope: CoroutineScope) {
     private fun persistBotChat(block: () -> Unit, note: String) {
         block()
         scope.launch {
-            withContext(Dispatchers.IO) { BotStore.writeLlmJson(ctx) }
-            AppToast.show(note)
+            val ok = withContext(Dispatchers.IO) { BotStore.writeLlmJson(ctx) }
+            AppToast.show(if (ok) note else "保存失败：写入 llm.json 失败，请重试")
         }
     }
 

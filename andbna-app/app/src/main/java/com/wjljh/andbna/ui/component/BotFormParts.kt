@@ -232,7 +232,11 @@ fun BotFormPersonaSection(
         PrefDropdownRow(
             title = "人格",
             // 没选中时右侧会显示候选首项（dropdown 自身行为），说明里点明「点开才算选中」
-            summary = if (selected.isBlank()) "未选择，点右侧展开" else "当前：" + selected,
+            summary = when {
+                selected.isBlank() -> "未选择，点右侧展开"
+                PersonaAssets.isNone(selected) -> "当前：无人格（不注入人格语料）"
+                else -> "当前：" + selected
+            },
             items = items,
             selectedIndex = personas.indexOf(selected).coerceAtLeast(0),
             onSelectedIndexChange = { i ->

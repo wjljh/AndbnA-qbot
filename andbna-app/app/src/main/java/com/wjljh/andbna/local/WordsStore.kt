@@ -162,15 +162,20 @@ object WordsStore {
         }
     }
 
-    /** 改自定义人格的时段表；内置人格（文件里 preset=true）拒绝写入，返回 false。 */
-    fun saveBotSlots(ctx: Context, appid: String, slots: List<Slot>): Boolean {
+    /** 改自定义人格（或「无人格」）的时段表；内置人格（文件里 preset=true）未显式允许切出时拒绝写入，返回 false。 */
+    fun saveBotSlots(
+        ctx: Context,
+        appid: String,
+        slots: List<Slot>,
+        allowClearPreset: Boolean = false,
+    ): Boolean {
         val f = botFile(ctx, appid, GREETINGS)
         val cur = try {
             JSONObject(f.readText())
         } catch (e: Exception) {
             JSONObject()
         }
-        if (cur.optBoolean("preset", false)) return false
+        if (!allowClearPreset && cur.optBoolean("preset", false)) return false
         return try {
             val arr = JSONArray()
             slots.forEach { s ->

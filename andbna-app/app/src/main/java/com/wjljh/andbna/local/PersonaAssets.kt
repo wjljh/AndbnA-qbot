@@ -30,6 +30,12 @@ object PersonaAssets {
     /** 自定义人格的显示前缀（也是 bot.persona 落盘的值的一部分）。 */
     const val CUSTOM_PREFIX = "自定义："
 
+    /** 「无人格」固定选项名：选中后不注入任何人格语料，不按自定义或内置人格查找文件。 */
+    const val NONE_NAME = "无人格"
+
+    /** 判断是否是「无人格」选项。 */
+    fun isNone(name: String): Boolean = name.trim() == NONE_NAME
+
     /** 人格档位后缀（与 bot_runner._TIER_SUFFIXES 同一套：查内置表的键要先去掉它）。 */
     val TIER_SUFFIXES = listOf("-完整", "-精华", "-精简")
 
@@ -106,11 +112,16 @@ object PersonaAssets {
     fun listAll(ctx: Context): List<String> =
         list(ctx) + customNames(ctx).map { CUSTOM_PREFIX + it }
 
+    /** 人格下拉完整选项：「无人格」置顶 + 内置档 + 自定义档。 */
+    fun listWithNone(ctx: Context): List<String> = listOf(NONE_NAME) + listAll(ctx)
+
     fun isCustom(name: String): Boolean = name.startsWith(CUSTOM_PREFIX)
 
-    /** 读某档正文：自定义读私有文件（强制目录边界校验），内置读 assets。读不到返回 null。 */
+    /** 读某档正文：「无人格」返回空串（不查文件），自定义读私有文件（强制目录边界校验），内置读 assets。读不到返回 null。 */
     fun readText(ctx: Context, name: String): String? = try {
-        if (isCustom(name)) {
+        if (isNone(name)) {
+            ""
+        } else if (isCustom(name)) {
             val f = customFile(ctx, name) ?: return null
             if (f.isFile) f.readText(Charsets.UTF_8).trim() else null
         } else {
@@ -150,6 +161,17 @@ object PersonaAssets {
      * Python 侧就只能按名字猜来源 —— 这正是「导入的同名人格被当成内置」的根因。
      */
     fun writeTo(ctx: Context, name: String, dir: java.io.File): Boolean {
+        if (isNone(name)) {
+            return try {
+                dir.mkdirs()
+                val okBody = AtomicFile.write(File(dir, "persona.txt"), "")
+                val okName = AtomicFile.write(File(dir, "persona_name.txt"), NONE_NAME + "\n")
+                val okMeta = writePersonaMeta(dir, builtin = false, name = NONE_NAME)
+                okBody && okName && okMeta
+            } catch (e: Exception) {
+                false
+            }
+        }
         val text = readText(ctx, name) ?: return false
         return try {
             dir.mkdirs()
@@ -162,9 +184,9 @@ object PersonaAssets {
         }
     }
 
-    /** 这个名字是不是内置档（assets/personas 里那份）。自定义档一律带前缀，所以先看前缀。 */
+    /** 这个名字是不是内置档（assets/personas 里那份）。「无人格」与自定义档均不算内置。 */
     fun isBuiltinName(ctx: Context, name: String): Boolean =
-        !isCustom(name) && list(ctx).contains(name.trim())
+        !isNone(name) && !isCustom(name) && list(ctx).contains(name.trim())
 
     /**
      * 写 <botdir>/persona_meta.json —— 所有写人格的路径都从这里过，别各处散写。
@@ -238,9 +260,9 @@ object PersonaAssets {
         return try {
             val dir = customDir(ctx)
             dir.mkdirs()
-            // 撞名内置预设就加个后缀：否则这个自定义档会被「内置预设不可删」挡死，永远删不掉
+            // 撞名内置预设或「无人格」就加个后缀：避免与固定选项/内置档冲突
             var stem = safeName(display.substringBeforeLast('.', display))
-            if (list(ctx).contains(stem)) stem = safeName(stem + "-自定义")
+            if (list(ctx).contains(stem) || isNone(stem)) stem = safeName(stem + "-自定义")
             if (!AtomicFile.write(File(dir, stem + ".txt"), text.trimEnd() + "\n")) {
                 return ImportResult(message = "写入失败：无法保存人格文件")
             }
@@ -273,6 +295,10 @@ object PersonaAssets {
     fun removePersona(ctx: Context, name: String): DeleteResult {
         val clean = name.removePrefix(CUSTOM_PREFIX).trim()
         if (clean.isBlank()) return DeleteResult(message = "名字是空的")
+        if (isNone(clean)) {
+            Log.w(TAG, "拒绝删除「无人格」默认选项")
+            return DeleteResult(name = clean, message = BUILTIN_LOCKED)
+        }
         if (list(ctx).contains(clean)) {
             Log.w(TAG, "拒绝删除内置预设：$clean")
             return DeleteResult(name = clean, message = BUILTIN_LOCKED)

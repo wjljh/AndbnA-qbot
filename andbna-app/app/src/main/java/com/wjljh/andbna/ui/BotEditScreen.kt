@@ -247,7 +247,7 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
     // 「自定义…（导入文件）」：OpenDocument(text/*) → files/personas/<安全名>.txt → 直接选中它
     val openPersonaPicker = rememberPersonaImporter(
         onImported = { n ->
-            personas = PersonaAssets.listAll(ctx)
+            personas = PersonaAssets.listWithNone(ctx)
             onPersonaSelected(PersonaAssets.CUSTOM_PREFIX + n)
             AppToast.show("人格已导入：" + n)
         },
@@ -276,7 +276,7 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
         val k = withContext(Dispatchers.IO) { ctx.llmKey }
         val a = withContext(Dispatchers.IO) { ctx.llmApi }
         val m = withContext(Dispatchers.IO) { ctx.llmModel }
-        val plist = withContext(Dispatchers.IO) { PersonaAssets.listAll(ctx) }
+        val plist = withContext(Dispatchers.IO) { PersonaAssets.listWithNone(ctx) }
         bot = loaded
         title = loaded?.title ?: appid
         name = loaded?.name.orEmpty()
@@ -319,11 +319,12 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
         greetOwner = words.ownerTarget
         greetGroups = words.groupsTarget
         // 内置人格的候选文案只在运行时那张表里（文件里 slots 的 lines 是空的），问它一次只读快照
+        val curPersonaName = presetPersonaName(curPersona)
         val fixedRaw = withContext(Dispatchers.IO) {
-            BotHost.presetGreetings(presetPersonaName(loaded?.persona.orEmpty()))
+            if (curPersonaName.isBlank()) "[]" else BotHost.presetGreetings(curPersonaName)
         }
         val fixed = parsePresetSlots(fixedRaw)
-        preset = fixed.isNotEmpty() || words.preset
+        preset = if (PersonaAssets.isNone(curPersona)) false else (fixed.isNotEmpty() || words.preset)
         slots = mergeGreetSlots(fixed, words.slots.map { it.toGreetSlot() })
         slotsBaseline = slots
 
@@ -417,8 +418,13 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                     // 内置人格：落 name / at / window_min / disabled，preset 保持 true（内容由运行时给）
                     WordsStore.saveBotSlotTimes(ctx, appid, normalized.map { it.toWordsSlot() })
                 } else {
-                    // 自定义人格：关掉的时段照样写盘（disabled=true），运行侧跳过 —— 不删，随时能开回来
-                    WordsStore.saveBotSlots(ctx, appid, normalized.map { it.toWordsSlot() })
+                    // 自定义人格 / 无人格：关掉的时段照样写盘（disabled=true），允许从原内置人格切出时清掉 preset=true
+                    WordsStore.saveBotSlots(
+                        ctx,
+                        appid,
+                        normalized.map { it.toWordsSlot() },
+                        allowClearPreset = true,
+                    )
                 }
                 if (!okSlots) wordsErr = "时段没写进 greetings.json"
                 // 进群欢迎：写 <botdir>/group_admin/_default.json 的 welcome（已配规则的群同步一份）
@@ -588,7 +594,7 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                     onImport = { openPersonaPicker() },
                     onDeleteCustom = { full ->
                         PersonaAssets.deleteCustom(ctx, full)
-                        personas = PersonaAssets.listAll(ctx)
+                        personas = PersonaAssets.listWithNone(ctx)
                         if (persona == full) onPersonaSelected("")
                         AppToast.show("已删除人格：" + full.removePrefix(PersonaAssets.CUSTOM_PREFIX))
                     },
@@ -997,6 +1003,7 @@ private fun ReadOnlyWelcomeField(value: String, hint: String) {
  * 「自定义：」前缀判断 —— 与 Python 侧的回退完全一致。
  */
 private fun builtinPersona(ctx: android.content.Context, appid: String, persona: String): Boolean {
+    if (PersonaAssets.isNone(persona)) return false
     val dir = java.io.File(BotHost.dataDir(ctx), appid)
     val meta = java.io.File(dir, PersonaAssets.META)
     if (meta.isFile) {
@@ -1005,7 +1012,10 @@ private fun builtinPersona(ctx: android.content.Context, appid: String, persona:
     }
     val raw = runCatching { java.io.File(dir, "persona_name.txt").readText(Charsets.UTF_8) }
         .getOrNull().orEmpty().trim()
-    if (raw.isNotBlank()) return !raw.startsWith(PersonaAssets.CUSTOM_PREFIX)
+    if (raw.isNotBlank()) {
+        if (PersonaAssets.isNone(raw)) return false
+        return !raw.startsWith(PersonaAssets.CUSTOM_PREFIX)
+    }
     return PersonaAssets.isBuiltinName(ctx, persona)
 }
 
@@ -1165,8 +1175,9 @@ private fun normalizeGreetSlots(slots: List<GreetSlot>, preset: Boolean): Pair<L
     return out to ""
 }
 
-/** 人格下拉里的名字 → bot_runner 认的角色名（去掉「自定义：」前缀与 -完整/-精华/-精简 后缀）。 */
+/** 人格下拉里的名字 → bot_runner 认的角色名（「无人格」返回空串，其余去掉「自定义：」前缀与档位后缀）。 */
 private fun presetPersonaName(persona: String): String {
+    if (PersonaAssets.isNone(persona)) return ""
     val n = persona.removePrefix(PersonaAssets.CUSTOM_PREFIX).trim()
     for (suf in PersonaAssets.TIER_SUFFIXES) {
         if (n.endsWith(suf)) return n.dropLast(suf.length)

@@ -138,6 +138,137 @@ class LocalToolsTests(unittest.TestCase):
                 download.assert_not_called()
                 http.assert_not_called()
 
+    def test_local_reply_with_explicit_http_vision(self):
+        config = {"provider": "agy-local", "vision_provider": "http", "vision_model": "eyes",
+                  "api": "https://example.org", "key": "k"}
+        images = [{"url": "https://example.org/a.png"}]
+        with patch.object(br, "_sticker_self_identify", return_value=""), \
+                patch.object(br, "_vision_suffix", return_value="图中有猫") as vision:
+            prompts = self.reply(config, "看看", images)
+        vconf = vision.call_args.args[1]
+        self.assertEqual((vconf["slot"], vconf["provider"], vconf["model"]),
+                         ("vision", "http", "eyes"))
+        self.assertIn("图中有猫", prompts[0][-1]["content"])
+
+
+class SlotTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name, "localbot")
+        self.bot = self.base / "bot"
+        self.bot.mkdir(parents=True)
+        for context in (patch.object(br, "_base_dir", str(self.base)), patch.dict(br._llm, clear=True)):
+            context.start()
+            self.addCleanup(context.stop)
+
+    def configure(self, **settings):
+        tmp = self.base / "llm.tmp"
+        tmp.write_text(json.dumps(settings), encoding="utf-8")
+        tmp.replace(self.base / "llm.json")
+
+    def test_provider_matrix_and_model_fallback(self):
+        fields = {"judge": "judge_provider", "summary": "summary_provider",
+                  "search": "search_llm_provider", "vision": "vision_provider"}
+        for main in ("http", "codex-local", "agy-local"):
+            defaults = dict(provider=main, model="main", api="https://example.org", key="k",
+                            search_provider="searxng")
+            self.configure(**defaults)
+            conf = br._llm_conf(str(self.base))
+            for kind, field in fields.items():
+                self.assertEqual(conf[field], "inherit")
+                for choice in ("", "inherit", "off", "http", "codex-local", "agy-local"):
+                    with self.subTest(main=main, kind=kind, choice=choice):
+                        model = "special" if choice == "http" else ""
+                        self.configure(**defaults, **{field: choice, kind + "_model": model})
+                        slot = br._conf_for(kind)
+                        want = main if choice in ("", "inherit") else choice
+                        if want == "off" or (kind == "vision" and want != "http"):
+                            self.assertIsNone(slot)
+                        else:
+                            self.assertEqual(slot["provider"], want)
+                            self.assertEqual(slot["model"], model or "main")
+                            self.assertEqual(slot["search_provider"], "searxng")
+                        reply = br._conf_for("reply")
+                        self.assertEqual((reply["provider"], reply["model"]), (main, "main"))
+
+    def test_credentials_follow_selected_provider(self):
+        self.configure(provider="codex-local", judge_provider="agy-local", summary_provider="http",
+                       search_llm_provider="http", vision_provider="http", judge_model="judge-m")
+        self.assertEqual(br._conf_for("reply")["provider"], "codex-local")
+        judge = br._conf_for("judge")
+        self.assertEqual((judge["provider"], judge["model"]), ("agy-local", "judge-m"))
+        for kind in ("summary", "search", "vision"):
+            self.assertIsNone(br._conf_for(kind))
+        self.configure(summary_provider="codex-local")
+        self.assertIsNone(br._conf_for("reply"))
+        self.assertEqual(br._conf_for("summary")["provider"], "codex-local")
+
+    def test_three_providers_dispatch_in_one_config(self):
+        self.configure(provider="codex-local", judge_provider="agy-local", summary_provider="http",
+                       api="https://example.org", key="k", summary_model="small")
+        conf = br._llm_conf(str(self.base))
+        with patch.object(llm_local, "_bridge_call", side_effect=[
+                {"ok": True, "text": "0"}, {"ok": True, "text": "你好"}]) as bridge, \
+                patch.object(br, "_call_http_sync", return_value="摘要") as http:
+            self.assertFalse(asyncio.run(br._should_reply(conf, "你好")))
+            self.assertEqual(br._video_points("bot", ["字幕"]), ["摘要"])
+            self.assertEqual(br._call_llm_sync(conf, [QUESTION]), "你好")
+        self.assertEqual([c.args[0]["provider"] for c in bridge.call_args_list],
+                         ["agy-local", "codex-local"])
+        http.assert_called_once()
+        self.assertEqual(http.call_args.args[0]["model"], "small")
+
+    def test_off_skips_model_calls_and_image_prefetch(self):
+        self.configure(api="https://example.org", key="k", judge_provider="off",
+                       summary_provider="off", search_llm_provider="off", vision_provider="off")
+        bot = str(self.bot)
+        (self.bot / "persona.txt").write_text("测试人格", encoding="utf-8")
+        conf = br._llm_conf(str(self.base))
+        self.assertEqual(conf["provider"], "http")
+        with patch.object(br, "_call_llm_sync", return_value="收到") as call, \
+                patch.object(br, "_sticker_self_identify") as identify, \
+                patch.object(br, "_vision_suffix") as vision:
+            self.assertFalse(asyncio.run(br._should_reply(conf, "你好")))
+            self.assertTrue(asyncio.run(br._turn_is_complete("bot", conf, [])))
+            self.assertEqual(asyncio.run(br._gm_model_ask("bot", bot, "g", {}, "你好")), ("", ""))
+            self.assertEqual(br.persona_summary_sync(bot), "测试人格")
+            self.assertEqual(asyncio.run(br._search_answer_styled("bot", bot, [], "q", conf)),
+                             ("", False, ""))
+            self.assertEqual(asyncio.run(br._no_result_reply("bot", bot, "q", conf)), "")
+            self.assertEqual(asyncio.run(br._fetch_reply_styled("bot", bot, "正文", "url", conf)), "")
+            self.assertEqual(asyncio.run(br._ask_next_query("bot", bot, conf, "q", [], 1)), "")
+            call.assert_not_called()
+            asyncio.run(br._reply("bot", bot, "p1", "", "看看", [{"url": "https://example.org"}]))
+            identify.assert_not_called()
+            vision.assert_not_called()
+            call.assert_called_once()
+            self.assertEqual(call.call_args.args[0]["slot"], "reply")
+
+    def test_no_persona_skips_lookup_and_corpus(self):
+        bot = str(self.bot)
+        (self.bot / "persona_summary.txt").write_text("旧摘要", encoding="utf-8")
+        for name, body in (("", ""), ("无人格", ""), ("无人格", "旧人格")):
+            with self.subTest(name=name, body=body), \
+                    patch.object(br, "_load_text_cached", wraps=br._load_text_cached) as read:
+                (self.bot / "persona.txt").write_text(body, encoding="utf-8")
+                (self.bot / "persona_name.txt").write_text(name, encoding="utf-8")
+                self.assertEqual(br._persona(bot), "")
+                self.assertEqual(br._persona_name(bot), "")
+                if name:
+                    self.assertEqual(br.persona_summary(bot), "")
+                msgs = br._build_messages(bot, "p1", "", "你好")
+                self.assertEqual([m["content"] for m in msgs if m["role"] == "user"], ["你好"])
+                self.assertFalse(any("无人格" in m["content"] for m in msgs))
+                self.assertFalse(any("personas" in Path(c.args[0]).parts for c in read.call_args_list))
+
+    def test_named_custom_persona_still_loads(self):
+        custom = self.base.parent / "personas"
+        custom.mkdir()
+        (custom / "小鱼.txt").write_text("自定义语料", encoding="utf-8")
+        (self.bot / "persona_name.txt").write_text("自定义：小鱼", encoding="utf-8")
+        self.assertEqual(br._persona(str(self.bot)), "自定义语料")
+
 
 class DispatchTests(unittest.TestCase):
     def read_conf(self, config):

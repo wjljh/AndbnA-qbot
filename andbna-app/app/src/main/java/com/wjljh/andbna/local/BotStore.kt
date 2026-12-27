@@ -99,6 +99,9 @@ object BotStore {
 
     private val storeLock = Any()
 
+    /** 保护 localbot/llm.json 的读改写互斥，防止 SettingsPage / ModelConfigScreen / BotService 并发丢更新。 */
+    private val llmJsonLock = Any()
+
     private data class LoadCache(
         val path: String,
         val mtime: Long,
@@ -454,24 +457,117 @@ object BotStore {
         else -> DEFAULT_LLM_PROVIDER
     }
 
-    /** 模型来源（http / codex-local / agy-local）：prefs 与 llm.json 同名键 provider。 */
+    /** 严格解析本地超时秒数（仅接受 5..600 的整数，非法返回 null）。 */
+    internal fun parseStrictLocalTimeout(raw: Any?): Int? {
+        val v: Long = when (raw) {
+            is Int -> raw.toLong()
+            is Long -> raw
+            is Short -> raw.toLong()
+            is Byte -> raw.toLong()
+            is Double -> {
+                if (!raw.isFinite() || raw % 1.0 != 0.0) return null
+                if (raw < Int.MIN_VALUE || raw > Int.MAX_VALUE) return null
+                raw.toLong()
+            }
+            is Float -> {
+                if (!raw.isFinite() || raw % 1.0f != 0.0f) return null
+                raw.toLong()
+            }
+            else -> return null
+        }
+        return if (v in MIN_LOCAL_TIMEOUT_SEC.toLong()..MAX_LOCAL_TIMEOUT_SEC.toLong()) {
+            v.toInt()
+        } else {
+            null
+        }
+    }
+
+    /** 提取 http/https URL 的规范 origin（scheme://host:port），非法或带 userInfo 返回 null。 */
+    internal fun extractOrigin(raw: String?): String? {
+        val text = raw?.trim().orEmpty()
+        if (text.isEmpty()) return null
+        val uri = runCatching { java.net.URI(text) }.getOrNull() ?: return null
+        val scheme = uri.scheme?.lowercase(java.util.Locale.US) ?: return null
+        if (scheme != "http" && scheme != "https") return null
+        if (!uri.rawUserInfo.isNullOrEmpty()) return null
+        val host = uri.host?.lowercase(java.util.Locale.US)?.takeIf { it.isNotBlank() } ?: return null
+        val port = if (uri.port >= 0) uri.port else if (scheme == "https") 443 else 80
+        return "$scheme://$host:$port"
+    }
+
+    /** 两个 http/https URL 是否严格同源（协议 + 主机 + 端口一致）。 */
+    internal fun sameOrigin(urlA: String?, urlB: String?): Boolean {
+        val a = extractOrigin(urlA) ?: return false
+        val b = extractOrigin(urlB) ?: return false
+        return a == b
+    }
+
+    /** 有效本地模型配置（prefs 缺键时回退读 localbot/llm.json，避免仅文件配置被 UI 误判成 HTTP）。 */
+    data class EffectiveLocalConfig(
+        val provider: String,
+        val localModel: String,
+        val localTimeoutSec: Int,
+    )
+
+    private fun readLlmJsonFile(ctx: Context): JSONObject? {
+        val file = File(ctx.filesDir, "localbot/llm.json")
+        if (!file.isFile) return null
+        return runCatching { JSONObject(file.readText(Charsets.UTF_8)) }.getOrNull()
+    }
+
+    private fun resolveLocalConfigFrom(prefs: android.content.SharedPreferences, existing: JSONObject?): EffectiveLocalConfig {
+        val resolvedProvider = if (prefs.contains("provider")) {
+            normalizeLlmProvider(prefs.getString("provider", DEFAULT_LLM_PROVIDER))
+        } else {
+            val raw = existing?.opt("provider")
+            if (raw is String) normalizeLlmProvider(raw) else DEFAULT_LLM_PROVIDER
+        }
+        val resolvedLocalModel = if (prefs.contains("local_model")) {
+            prefs.getString("local_model", "").orEmpty().trim()
+        } else {
+            val raw = existing?.opt("local_model")
+            if (raw is String) raw.trim() else ""
+        }
+        val resolvedLocalTimeout = if (prefs.contains("local_timeout_sec")) {
+            prefs.getString("local_timeout_sec", "").orEmpty().trim().toIntOrNull()
+                ?.coerceIn(MIN_LOCAL_TIMEOUT_SEC, MAX_LOCAL_TIMEOUT_SEC) ?: DEFAULT_LOCAL_TIMEOUT_SEC
+        } else {
+            val rawTimeout = existing?.opt("local_timeout_sec")
+            parseStrictLocalTimeout(rawTimeout)
+                ?: (rawTimeout as? String)?.trim()?.toIntOrNull()
+                    ?.takeIf { it in MIN_LOCAL_TIMEOUT_SEC..MAX_LOCAL_TIMEOUT_SEC }
+                ?: DEFAULT_LOCAL_TIMEOUT_SEC
+        }
+        return EffectiveLocalConfig(resolvedProvider, resolvedLocalModel, resolvedLocalTimeout)
+    }
+
+    /** 在互斥锁下读取有效本地配置：prefs 存在则优先 prefs，缺失则读取 llm.json。 */
+    fun readEffectiveLocalConfig(ctx: Context): EffectiveLocalConfig = synchronized(llmJsonLock) {
+        val prefs = sp(ctx)
+        val needFile = !prefs.contains("provider") ||
+            !prefs.contains("local_model") ||
+            !prefs.contains("local_timeout_sec")
+        val existing = if (needFile) readLlmJsonFile(ctx) else null
+        resolveLocalConfigFrom(prefs, existing)
+    }
+
+    /** 模型来源（http / codex-local / agy-local）：prefs 缺键时回退读 llm.json。 */
     var Context.llmProvider: String
-        get() = normalizeLlmProvider(sp(this).getString("provider", DEFAULT_LLM_PROVIDER))
+        get() = readEffectiveLocalConfig(this).provider
         set(v) {
             sp(this).edit().putString("provider", normalizeLlmProvider(v)).apply()
         }
 
-    /** 本地 CLI 可选模型名（空串 = 使用 CLI 默认）：prefs 与 llm.json 同名键 local_model。 */
+    /** 本地 CLI 可选模型名（空串 = 使用 CLI 默认）：prefs 缺键时回退读 llm.json。 */
     var Context.localModel: String
-        get() = sp(this).getString("local_model", "").orEmpty().trim()
+        get() = readEffectiveLocalConfig(this).localModel
         set(v) {
             sp(this).edit().putString("local_model", v.trim()).apply()
         }
 
-    /** 本地 CLI 超时秒数（默认 60，5~600）：prefs 按字符串存，llm.json 写整数。 */
+    /** 本地 CLI 超时秒数（默认 60，5~600）：prefs 缺键时回退读 llm.json。 */
     var Context.localTimeoutSec: Int
-        get() = sp(this).getString("local_timeout_sec", "").orEmpty().trim().toIntOrNull()
-            ?.coerceIn(MIN_LOCAL_TIMEOUT_SEC, MAX_LOCAL_TIMEOUT_SEC) ?: DEFAULT_LOCAL_TIMEOUT_SEC
+        get() = readEffectiveLocalConfig(this).localTimeoutSec
         set(v) {
             sp(this).edit()
                 .putString("local_timeout_sec", v.coerceIn(MIN_LOCAL_TIMEOUT_SEC, MAX_LOCAL_TIMEOUT_SEC).toString())
@@ -996,45 +1092,22 @@ object BotStore {
      * 把模型配置写到 localbot/llm.json 给 Python 读。
      *
      * 只写非密钥配置：Key / search_auth 不再落盘 —— 运行时由 BotHost.pushRuntimeConfig 经内存接口交给 Python。
-     * 写盘前先读取已有的 llm.json 作为底稿合并，避免启动或局部保存时新建空 JSONObject 把未知字段或
-     * 尚未同步进 prefs 的 provider / local_model / local_timeout_sec 覆盖丢失。
+     * 整个读改写受 [llmJsonLock] 串行保护，防止并发丢更新；返回是否原子落盘成功。
+     * 保留的 balance_api 仅在 HTTP 模式且与当前 api 严格同源时允许留存，非同源或本地模式一律清理。
      */
-    fun writeLlmJson(ctx: Context) {
+    fun writeLlmJson(ctx: Context): Boolean = synchronized(llmJsonLock) {
         val file = File(ctx.filesDir, "localbot/llm.json")
-        val existing = if (file.isFile) {
-            runCatching { JSONObject(file.readText(Charsets.UTF_8)) }.getOrNull()
-        } else {
-            null
-        }
+        val existing = readLlmJsonFile(ctx)
         val prefs = sp(ctx)
-        val resolvedProvider = if (prefs.contains("provider")) {
-            ctx.llmProvider
-        } else {
-            normalizeLlmProvider(existing?.optString("provider", DEFAULT_LLM_PROVIDER))
-        }
-        val resolvedLocalModel = if (prefs.contains("local_model")) {
-            ctx.localModel
-        } else {
-            existing?.optString("local_model", "").orEmpty().trim()
-        }
-        val resolvedLocalTimeout = if (prefs.contains("local_timeout_sec")) {
-            ctx.localTimeoutSec
-        } else {
-            val rawTimeout = existing?.opt("local_timeout_sec")
-            val parsed = when (rawTimeout) {
-                is Number -> rawTimeout.toInt()
-                is String -> rawTimeout.trim().toIntOrNull()
-                else -> null
-            }
-            parsed?.coerceIn(MIN_LOCAL_TIMEOUT_SEC, MAX_LOCAL_TIMEOUT_SEC) ?: DEFAULT_LOCAL_TIMEOUT_SEC
-        }
+        val localCfg = resolveLocalConfigFrom(prefs, existing)
+        val api = ctx.llmApi
 
-        val o = mergeLlmJsonBase(existing)
+        val o = mergeLlmJsonBase(existing, api = api, provider = localCfg.provider)
             // 模型来源与本地 CLI 参数（http | codex-local | agy-local）
-            .put("provider", resolvedProvider)
-            .put("local_model", resolvedLocalModel)
-            .put("local_timeout_sec", resolvedLocalTimeout)
-            .put("api", ctx.llmApi)
+            .put("provider", localCfg.provider)
+            .put("local_model", localCfg.localModel)
+            .put("local_timeout_sec", localCfg.localTimeoutSec)
+            .put("api", api)
             .put("model", ctx.llmModel.ifBlank { "deepseek-chat" })
             // 四个槽位模型：空串就是「沿用主模型」，Python 侧按空回退（这里不复制主模型）
             .put("vision_model", ctx.llmVisionModel)
@@ -1083,8 +1156,16 @@ object BotStore {
         AtomicFile.write(file, o.toString(2))
     }
 
-    /** 基于现有 llm.json 复制底稿，保留非受管/扩展字段，同时确保绝不残留明文密钥字段。 */
-    internal fun mergeLlmJsonBase(existing: JSONObject?): JSONObject {
+    /**
+     * 基于现有 llm.json 复制底稿，保留非受管/扩展字段，同时：
+     * - 确保绝不残留明文密钥字段（key / search_auth）
+     * - 本地模式或与 api 非同源的 balance_api 一律丢弃，防止 HTTP Key 被发往非预期域名
+     */
+    internal fun mergeLlmJsonBase(
+        existing: JSONObject?,
+        api: String = "",
+        provider: String = DEFAULT_LLM_PROVIDER,
+    ): JSONObject {
         val copy = if (existing != null) {
             runCatching { JSONObject(existing.toString()) }.getOrElse { JSONObject() }
         } else {
@@ -1092,6 +1173,14 @@ object BotStore {
         }
         copy.remove("key")
         copy.remove("search_auth")
+        val rawBalance = copy.opt("balance_api")
+        val keepBalance = provider == DEFAULT_LLM_PROVIDER &&
+            rawBalance is String &&
+            rawBalance.isNotBlank() &&
+            sameOrigin(rawBalance, api)
+        if (!keepBalance) {
+            copy.remove("balance_api")
+        }
         return copy
     }
 }

@@ -1263,6 +1263,19 @@ def set_reply_judge(judge, prob):
 
 
 _LOCAL_PROVIDERS = ("codex-local", "agy-local")
+# search_provider 是联网后端，搜索转述用独立的 search_llm_provider。
+_SLOT_PROVIDERS = {"judge": "judge_provider", "summary": "summary_provider",
+                   "search": "search_llm_provider", "vision": "vision_provider"}
+
+
+def _provider_for(conf, kind):
+    main = conf.get("provider") or "http"
+    field = _SLOT_PROVIDERS.get(kind)
+    choice = conf.get(field) if field else None
+    if not choice or choice == "inherit":
+        return main
+    # 未识别的槽位来源不能误发到已有的 HTTP 服务。
+    return choice if choice == "http" or choice in _LOCAL_PROVIDERS else "off"
 
 
 def _has_http_credentials(conf):
@@ -1270,11 +1283,15 @@ def _has_http_credentials(conf):
 
 
 def _can_use_vision(conf):
-    # 视觉槽位与主模型共用地址和密钥，切到本地后不能把图发给旧 HTTP 服务。
-    return _has_http_credentials(conf) and conf.get("provider") not in _LOCAL_PROVIDERS
+    return _has_http_credentials(conf) and _provider_for(conf, "vision") == "http"
 
 
 def _llm_conf(base_dir):
+    """主回复配置。其他槽位单独校验凭据，主 HTTP 缺 key 不影响本地槽位。"""
+    return _slot_conf(_llm_settings(base_dir), "reply")
+
+
+def _llm_settings(base_dir):
     """{key, api, model, vision_model, judge_model, summary_model, reasoning_effort, ...}。
 
     api / model / 四个槽位模型 / reasoning_effort 都可能来自落盘的 llm.json；key 只在内存里
@@ -1331,11 +1348,11 @@ def _llm_conf(base_dir):
     if isinstance(ae, str):
         ae = ae.strip().lower() in ("1", "true", "yes", "on")
     action_enabled = bool(ae) if isinstance(ae, bool) else False
-    if llm_provider not in _LOCAL_PROVIDERS and (not api or not key):
-        return None
+    providers = {field: str(c.get(field) or "").strip().lower() or "inherit"
+                 for field in _SLOT_PROVIDERS.values()}
     if api and not api.endswith("/chat/completions"):
         api = api.rstrip("/") + "/chat/completions"
-    return {"provider": llm_provider,
+    return {"provider": llm_provider, **providers,
             "local_model": str(c.get("local_model") or "").strip(),
             "local_timeout_sec": c.get("local_timeout_sec") or 60,
             "key": key, "api": api, "model": model, "vision_model": vision_model,
@@ -1364,14 +1381,23 @@ def _conf_for(kind, base_dir=""):
     所以调用方只看 conf["model"] 即可，别自己去挑 vision_model 那一类字段。
     HTTP 配置不全（缺 api/key）返回 None，本地 CLI 不依赖这两项。
     """
-    conf = _llm_conf(base_dir or _base_dir)
+    return _slot_conf(_llm_settings(base_dir or _base_dir), kind)
+
+
+def _slot_conf(conf, kind):
+    """从同一份配置解析槽位；关闭或不可用时不再回退到主来源。"""
     if not conf:
         return None
-    out = dict(conf)
-    field = _SLOTS.get(str(kind or "").strip().lower(), "")
+    kind = str(kind or "reply").strip().lower() or "reply"
+    provider = _provider_for(conf, kind)
+    if provider == "off" or (kind == "vision" and provider != "http"):
+        return None
+    if provider not in _LOCAL_PROVIDERS and not _has_http_credentials(conf):
+        return None
+    out = dict(conf, provider=provider, slot=kind)
+    field = _SLOTS.get(kind)
     if field:
         out["model"] = (conf.get(field) or "").strip() or conf["model"]
-    out["slot"] = str(kind or "reply").strip().lower() or "reply"
     return out
 
 
@@ -1857,11 +1883,11 @@ async def _should_reply(conf, text, level="", appid=""):
         hit = _random.random() <= _judge["prob"]
         log("判定（随机 %.2f）：%s" % (_judge["prob"], "接" if hit else "不接"), appid, cat="判定")
         return hit
-    if not conf:
-        log("判定跳过：模型配置没填（llm.json 缺 key / 地址）", appid, cat="判定")
+    jconf = _slot_conf(conf, "judge")
+    if not jconf:
+        log("判定跳过：判定槽位已关闭或配置不全", appid, cat="判定")
         return False
     lv = level if level in _JUDGE_LEVELS else _judge_level(conf)
-    jconf = _conf_for("judge") or conf
     prompt = _judge_prompt(text, lv)
     try:
         raw = await asyncio.to_thread(
@@ -1995,11 +2021,11 @@ def _parse_turn_complete(raw):
 
 
 async def _turn_is_complete(appid, conf, messages):
-    """请主模型（判断槽位）判断该发送者是否已经把话说完。
+    """请判定模型判断该发送者是否已经把话说完。
 
     无法判断（无配置 / 返回不可解析 / 异常）一律按 True（说完）处理，绝不抛异常。
     """
-    jconf = _conf_for("judge") or conf
+    jconf = _slot_conf(conf, "judge")
     if not jconf:
         return True
     prompt = _turn_prompt(messages)
@@ -3333,10 +3359,12 @@ def _persona(botdir):
     """人格正文：优先 bot 目录下的 persona.txt（Kotlin 侧选中时写好的那份），
     没有就按 persona_name.txt 去 files/personas/ 找 —— 自定义人格（导入的 md/txt）
     就落在那里，名字可能带「自定义：」前缀。走 mtime+size+ino 缓存。"""
+    raw_name = _persona_name_raw(botdir)
+    if raw_name == "无人格":
+        return ""
     text = _load_text_cached(os.path.join(botdir, "persona.txt"), "").strip()
     if text:
         return text
-    raw_name = _load_text_cached(os.path.join(botdir, "persona_name.txt"), "").strip()
     name = raw_name.replace(_CUSTOM_PREFIX, "").strip()
     if name:
         # botdir = <files>/localbot/<appid>；自定义人格在 <files>/personas/
@@ -3570,8 +3598,8 @@ def _strip_tier(name):
 
 def _persona_name(botdir):
     """persona_name.txt 里的角色名（去掉「自定义：」前缀与 -完整/-精华/-精简 后缀）。"""
-    raw = _load_text_cached(os.path.join(_bot_root(botdir), "persona_name.txt"), "").strip()
-    if not raw:
+    raw = _persona_name_raw(botdir)
+    if not raw or raw == "无人格":
         return ""
     name = raw.replace(_CUSTOM_PREFIX, "").strip()
     return _strip_tier(name)
@@ -4664,7 +4692,7 @@ async def _maybe_compress(botdir, key, appid=""):
             return False
         sconf = _conf_for("summary")
         if not sconf:
-            log("上下文压缩跳过：模型配置没填（llm.json 缺 key / 地址）", appid, cat="系统", lv="detail")
+            log("上下文压缩跳过：摘要槽位已关闭或配置不全", appid, cat="系统", lv="detail")
             return False
         old_sum = str(old.get("summary") or "").strip()
         prompt = (
@@ -6385,9 +6413,9 @@ async def _search_answer_styled(appid, botdir, hits, query, conf, left=_SRCH_MAX
 
     文字为空 = 这次没成（调用失败/没内容），调用方自己决定退回哪条路。
     """
-    if not conf:
+    sconf = _slot_conf(conf, "search")
+    if not sconf:
         return "", False, ""
-    sconf = _conf_for("search") or conf
     t0 = time.time()
     try:
         raw = await asyncio.to_thread(
@@ -6424,9 +6452,9 @@ async def _no_result_reply(appid, botdir, query, conf, rounds=1, hits=None):
 
     返回 "" = 模型没给出可用的话（调用方用 _NO_RESULT_FALLBACK）。
     """
-    if not conf:
+    sconf = _slot_conf(conf, "search")
+    if not sconf:
         return ""
-    sconf = _conf_for("search") or conf
     clues = ""
     for h in (hits or [])[-2:]:
         t = " ".join(str(h.get("title") or "").split())[:60]
@@ -6472,9 +6500,9 @@ def _fetch_style_prompt(botdir, content):
 
 async def _fetch_reply_styled(appid, botdir, content, url, conf):
     """#读 的人设化回复：≤300 字摘要 + 原链接。返回 "" = 没成（退回原始贴法）。"""
-    if not conf or not str(content or "").strip():
+    sconf = _slot_conf(conf, "search")
+    if not sconf or not str(content or "").strip():
         return ""
-    sconf = _conf_for("search") or conf
     t0 = time.time()
     try:
         raw = await asyncio.to_thread(
@@ -6513,9 +6541,9 @@ def _is_owner_msg(botdir, message, key=""):
 
 async def _ask_next_query(appid, botdir, conf, user_query, tries, left):
     """一轮没搜到：问模型要不要换关键词再查。返回新关键词，"" = 它觉得够了。"""
-    if not conf or left <= 0:
+    sconf = _slot_conf(conf, "search")
+    if not sconf or left <= 0:
         return ""
-    sconf = _conf_for("search") or conf
     prompt = (
         "你是下面这个人格。有人问你：%s\n\n"
         "【人格】\n%s\n\n"
@@ -6584,7 +6612,7 @@ async def _local_web_cmd(appid, message, text, key="", group_openid="", botdir="
         log("联网：非主人使用 # 指令，降级为普通聊天（不触发）", appid, cat="系统")
         return False
     api = getattr(message, "_api", None)
-    conf = _llm_conf(_base_dir) if _base_dir else None
+    conf = _llm_settings(_base_dir) if _base_dir else None
 
     async def _send(reply):
         try:
@@ -6602,8 +6630,8 @@ async def _local_web_cmd(appid, message, text, key="", group_openid="", botdir="
     if not arg:
         await _send("用法：#搜 关键词（我上网看看再答你）｜#读 网址（看完说两句）")
         return True
-    if conf is None:
-        log("联网指令跳过：模型配置没填（llm.json 缺 key / 地址）", appid, cat="系统")
+    if not (_slot_conf(conf, "reply") or _slot_conf(conf, "search")):
+        log("联网指令跳过：回复和搜索槽位均不可用", appid, cat="系统")
         return False
     if not conf.get("web_search_enabled", True):
         log("联网指令 %s 跳过：联网搜索已关闭（web_search_enabled=0），一个请求都不发" % kind, appid, cat="系统")
@@ -7426,7 +7454,7 @@ def _video_points(appid, chunks):
         return []
     conf = _conf_for("summary")
     if not conf:
-        log("视频：字幕太长但摘要槽位没配（llm.json 缺 key / 地址）→ 只给前 %d 字"
+        log("视频：字幕太长但摘要槽位已关闭或配置不全 → 只给前 %d 字"
             % _VIDEO_HEAD, appid, cat="判定")
         return []
     out = []
@@ -9577,6 +9605,8 @@ def persona_summary(botdir):
     内置人格 → 写死的固定摘要；导入人格 → persona_summary.txt；
     都拿不到 → 原文前 300 字（宁可长一点，也不能让总模型瞎猜这个人是谁）。
     """
+    if _persona_name_raw(botdir) == "无人格":
+        return ""
     name = _persona_name(botdir)
     if name in _PERSONA_SUMMARIES:
         return _PERSONA_SUMMARIES[name]
@@ -9592,7 +9622,7 @@ def persona_summary(botdir):
 
 
 def _summary_call(conf, persona_text, appid=""):
-    """调主模型生成摘要（同步）。单测替换这一个函数就不用联网。"""
+    """调摘要模型生成摘要（同步）。单测替换这一个函数就不用联网。"""
     prompt = ("下面是一个 QQ 群角色的人格设定。请用 %d 字以内概括它：语气、说话习惯、"
               "擅长的话题、忌讳。只输出概括本身，不要标题，不要复述原文，不要分点列举。"
               "%s%s" % (_SUMMARY_MAX, chr(10) + chr(10), persona_text[:6000]))
@@ -9627,9 +9657,9 @@ def persona_summary_sync(botdir, appid="", force=False):
         cached = ""
     if cached and have == want and not force:
         return cached
-    conf = _llm_conf(_base_dir) if _base_dir else None
+    conf = _conf_for("summary") if _base_dir else None
     if conf is None:
-        log("人格摘要跳过生成：模型配置没填（llm.json 缺 key / 地址）→ 先用原文兜底", appid, cat="系统")
+        log("人格摘要跳过生成：摘要槽位已关闭或配置不全 → 先用原文兜底", appid, cat="系统")
         return cached or text[:_SUMMARY_FALLBACK]
     for i in range(3):
         out = ""
@@ -10567,7 +10597,7 @@ async def _gate_run(appid, gid, gconf, roster, level, gkey=None):
     cap = gconf["bot_max_turns"]
     conf = _conf_for("judge")
     if conf is None:
-        log("总模型跳过：判定槽位没有模型配置（llm.json 缺 key / 地址）→ 退回自判", appid, cat="判定")
+        log("总模型跳过：判定槽位已关闭或配置不全 → 退回自判", appid, cat="判定")
         return {"action": "fallback", "bot": "", "why": "没有模型配置"}
     _log_gate_candidates(appid, roster)
     prompt = _gate_prompt(appid, gid, gconf, roster, level, gkey=gk)
@@ -12277,7 +12307,7 @@ def _gm_parse_yes(raw):
 
 async def _gm_model_ask(appid, botdir, gid, hit, text):
     """复核一次（判定模型）→ ("yes"/"no"/"", 原始输出)；单测直接替换这个函数。"""
-    conf = _conf_for("judge") or _llm_conf(_base_dir)
+    conf = _conf_for("judge")
     if not conf:
         log("群管理：没有判定模型配置 → 按未违规处理（不误伤）", appid, cat="系统")
         return "", ""
@@ -15246,6 +15276,7 @@ _GM_WELCOME_BUILTIN = {
     "沃雅妮莎": "喔——新来的呀，快进来坐前排，下一首正好唱给你听。",
     "鲸鱼娘": "唔，新来的鱼片？主人没提过呀，先坐本鱼旁边。",
     "猫娘": "嗯？新来的。进来坐吧，喵~",
+    "Gemini": "欢迎呀，叫我哈基米就行，来一起聊！",
 }
 
 # 进群欢迎后的「记得看群公告」提醒句表（贴合各自语料卡口吻，无括号动作，不用「你必须」）
@@ -15257,6 +15288,7 @@ _GM_ANNOUNCE_REMIND_BUILTIN = {
     "沃雅妮莎": "对了，记得瞄一眼群公告，里头写了不少事呢。",
     "鲸鱼娘": "对了，群公告记得看一眼喔，本鱼刚也翻过啦。",
     "猫娘": "对了，群公告记得看一眼。",
+    "Gemini": "对了，抽空瞄一眼群公告呀。",
 }
 
 
@@ -17746,7 +17778,8 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
     conf = _llm_conf(_base_dir) if _base_dir else None
     self_sticker_fact = ""
     if images:
-        if not _can_use_vision(conf):
+        vconf = _slot_conf(conf, "vision")
+        if not vconf:
             log("识图跳过：没有可用的 HTTP 视觉配置，这条按纯文本处理", appid, cat="系统")
         else:
             prefetched = {}
@@ -17756,7 +17789,7 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
                 )
             # 识图槽位（vision_model，留空 = 主模型）：实际用的就是 conf["model"]
             extra = await _vision_suffix(
-                appid, _conf_for("vision") or conf, images, prefetched=prefetched
+                appid, vconf, images, prefetched=prefetched
             )
             if extra:
                 incoming = incoming + extra

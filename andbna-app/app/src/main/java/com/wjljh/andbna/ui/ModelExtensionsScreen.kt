@@ -1,10 +1,13 @@
 package com.wjljh.andbna.ui
 
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import android.os.PersistableBundle
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -122,7 +125,12 @@ private class ExtensionCardState(
     var testResultOk by mutableStateOf<Boolean?>(null)
     var testResultText by mutableStateOf("")
 
+    // 登录世代号与三类协程任务：每次启动/取消/登出/卸载递增世代号并取消旧任务，忽略旧代回调
+    var loginGen: Long = 0L
+    var startJob: Job? = null
+    var submitJob: Job? = null
     var pollJob: Job? = null
+    var cancelJob: Job? = null
 
     val isInstalled: Boolean get() = installed == true
     val isLoggedIn: Boolean get() = isInstalled && authState == LocalAuthManager.AUTH_STATE_LOGGED_IN
@@ -268,16 +276,35 @@ fun ModelExtensionsScreen(
         state.pollJob = null
     }
 
-    fun startPolling(state: ExtensionCardState, immediateFirst: Boolean) {
+    /** 推进登录世代号并取消所有旧代启动/提交/轮询任务，防止旧回调回写 UI 或新会话。 */
+    fun bumpLoginGeneration(state: ExtensionCardState): Long {
+        state.loginGen += 1L
+        state.startJob?.cancel()
+        state.startJob = null
+        state.submitJob?.cancel()
+        state.submitJob = null
+        state.pollJob?.cancel()
+        state.pollJob = null
+        return state.loginGen
+    }
+
+    fun startPolling(
+        state: ExtensionCardState,
+        gen: Long,
+        immediateFirst: Boolean,
+        keepPhaseTextWhilePending: Boolean = false,
+    ) {
         stopPolling(state)
         state.pollJob = scope.launch {
             var first = true
-            while (isActive) {
+            while (isActive && state.loginGen == gen) {
                 if (!first || !immediateFirst) {
                     delay(AUTH_POLL_INTERVAL_MS)
                 }
                 first = false
+                if (state.loginGen != gen) break
                 val raw = withContext(Dispatchers.IO) { LocalAuthManager.pollLogin(state.provider) }
+                if (state.loginGen != gen) break
                 val obj = runCatching { JSONObject(raw) }.getOrNull()
                 val pollState = obj?.optString("state", "").orEmpty()
                 val detail = obj?.optString("detail", "").orEmpty()
@@ -296,7 +323,7 @@ fun ModelExtensionsScreen(
                         break
                     }
                     else -> {
-                        if (detail.isNotBlank()) {
+                        if (!keepPhaseTextWhilePending && detail.isNotBlank()) {
                             state.loginPhaseText = detail
                             state.loginIsError = false
                         }
@@ -307,12 +334,16 @@ fun ModelExtensionsScreen(
     }
 
     fun startLogin(state: ExtensionCardState) {
-        stopPolling(state)
+        val gen = bumpLoginGeneration(state)
+        val pendingCancel = state.cancelJob
         state.loginBusy = true
         state.loginIsError = false
         state.loginPhaseText = ""
-        scope.launch {
+        state.startJob = scope.launch {
+            pendingCancel?.join()
+            if (state.loginGen != gen) return@launch
             val raw = withContext(Dispatchers.IO) { LocalAuthManager.startLogin(state.provider) }
+            if (state.loginGen != gen) return@launch
             val obj = runCatching { JSONObject(raw) }.getOrNull()
             state.loginBusy = false
             if (obj?.optBoolean("ok", false) == true) {
@@ -324,9 +355,11 @@ fun ModelExtensionsScreen(
                 state.loginIsError = false
                 if (state.provider == LocalCliRunner.PROVIDER_CODEX) {
                     state.loginPhaseText = "请复制设备码并在浏览器完成登录，页面会自动检查状态"
-                    startPolling(state, immediateFirst = false)
+                    startPolling(state, gen = gen, immediateFirst = false)
                 } else {
-                    state.loginPhaseText = "请打开授权页完成登录，并将授权码粘贴到下方提交"
+                    state.loginPhaseText = "请打开授权页完成登录，并在 10 分钟内将授权码粘贴到下方提交"
+                    // 等待授权码期间同样周期轮询，及时感知 10 分钟会话超时或登录进程提前退出
+                    startPolling(state, gen = gen, immediateFirst = false, keepPhaseTextWhilePending = true)
                 }
             } else {
                 val code = obj?.optString("code", "").orEmpty()
@@ -339,22 +372,30 @@ fun ModelExtensionsScreen(
     }
 
     fun submitAgyCode(state: ExtensionCardState) {
+        if (!state.loginActive || state.loginBusy || state.agyCodeSubmitted) return
         val trimmed = state.agyCodeInput.trim()
         if (trimmed.isEmpty()) {
             AppToast.show("请先粘贴授权码")
             return
         }
+        // 提交后尽早清空输入框中的敏感授权码，避免在校验等待期滞留明文状态
+        state.agyCodeInput = ""
+        val gen = state.loginGen
+        // 提交期间暂停等待期轮询，防止与 submitCode 并发竞态
+        stopPolling(state)
+        state.submitJob?.cancel()
         state.loginBusy = true
         state.loginIsError = false
-        scope.launch {
+        state.submitJob = scope.launch {
             val raw = withContext(Dispatchers.IO) { LocalAuthManager.submitCode(state.provider, trimmed) }
+            if (state.loginGen != gen) return@launch
             val obj = runCatching { JSONObject(raw) }.getOrNull()
             state.loginBusy = false
             if (obj?.optBoolean("ok", false) == true) {
                 state.agyCodeSubmitted = true
                 state.loginPhaseText = "授权码已提交，正在确认登录状态…"
                 state.loginIsError = false
-                startPolling(state, immediateFirst = true)
+                startPolling(state, gen = gen, immediateFirst = true)
             } else {
                 val code = obj?.optString("code", "").orEmpty()
                 val msg = obj?.optString("message", "").orEmpty().ifBlank { "提交授权码失败" }
@@ -362,6 +403,8 @@ fun ModelExtensionsScreen(
                 if (code == "INVALID_CODE") {
                     state.loginPhaseText = line
                     state.loginIsError = true
+                    // 会话仍活跃：恢复等待期超时监测
+                    startPolling(state, gen = gen, immediateFirst = false, keepPhaseTextWhilePending = true)
                 } else {
                     state.resetLoginUi(keepMessage = line, isError = true)
                 }
@@ -371,21 +414,25 @@ fun ModelExtensionsScreen(
     }
 
     fun cancelLogin(state: ExtensionCardState) {
-        stopPolling(state)
+        val gen = bumpLoginGeneration(state)
         state.resetLoginUi(keepMessage = "", isError = false)
-        scope.launch {
+        state.cancelJob = scope.launch {
             withContext(Dispatchers.IO) { LocalAuthManager.cancelLogin(state.provider) }
-            AppToast.show("已取消登录")
+            if (state.loginGen == gen) {
+                AppToast.show("已取消登录")
+            }
         }
     }
 
     fun logout(state: ExtensionCardState) {
-        stopPolling(state)
+        bumpLoginGeneration(state)
+        val pendingCancel = state.cancelJob
         state.logoutBusy = true
         state.resetLoginUi()
         state.testResultOk = null
         state.testResultText = ""
         scope.launch {
+            pendingCancel?.join()
             val raw = withContext(Dispatchers.IO) { LocalAuthManager.logout(state.provider) }
             val obj = runCatching { JSONObject(raw) }.getOrNull()
             state.logoutBusy = false
@@ -433,8 +480,8 @@ fun ModelExtensionsScreen(
     }
 
     fun runUninstall() {
-        stopPolling(codex)
-        stopPolling(agy)
+        bumpLoginGeneration(codex)
+        bumpLoginGeneration(agy)
         codex.resetLoginUi()
         agy.resetLoginUi()
         codex.testResultOk = null
@@ -497,15 +544,17 @@ fun ModelExtensionsScreen(
         refreshStatus(agy)
     }
 
-    // 离开页面时停止所有轮询，并清理尚未结束的交互登录会话
+    // 离开页面时停止所有登录/轮询任务并清理尚未结束的交互登录会话与敏感输入
     DisposableEffect(Unit) {
         onDispose {
-            stopPolling(codex)
-            stopPolling(agy)
             val activeProviders = buildList {
                 if (codex.loginActive || codex.loginBusy) add(codex.provider)
                 if (agy.loginActive || agy.loginBusy) add(agy.provider)
             }
+            bumpLoginGeneration(codex)
+            bumpLoginGeneration(agy)
+            codex.agyCodeInput = ""
+            agy.agyCodeInput = ""
             if (activeProviders.isNotEmpty()) {
                 CoroutineScope(Dispatchers.IO).launch {
                     activeProviders.forEach { p ->
@@ -562,7 +611,7 @@ fun ModelExtensionsScreen(
             envBusy = envMutating,
             onLogin = { startLogin(codex) },
             onCopyCode = {
-                copyToClipboard(ctx, "Codex 设备码", codex.loginUserCode)
+                copyToClipboard(ctx, "Codex 设备码", codex.loginUserCode, sensitive = true)
                 AppToast.show("已复制设备码")
             },
             onOpenUrl = { openExternalUrl(ctx, codex.loginUrl) },
@@ -914,6 +963,7 @@ private fun ExtensionProviderCard(
                         hint = "粘贴浏览器返回的授权码",
                         label = "授权码",
                         mono = true,
+                        secret = true,
                     )
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -978,9 +1028,20 @@ private fun ExtensionProviderCard(
     }
 }
 
-private fun copyToClipboard(ctx: Context, label: String, text: String) {
+private fun copyToClipboard(ctx: Context, label: String, text: String, sensitive: Boolean = false) {
     val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
-    cm.setPrimaryClip(ClipData.newPlainText(label, text))
+    val clip = ClipData.newPlainText(label, text)
+    if (sensitive) {
+        val extras = PersistableBundle().apply {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+            } else {
+                putBoolean("android.content.extra.IS_SENSITIVE", true)
+            }
+        }
+        clip.description.extras = extras
+    }
+    cm.setPrimaryClip(clip)
 }
 
 private fun openExternalUrl(ctx: Context, url: String) {
