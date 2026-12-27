@@ -349,9 +349,13 @@ object RuntimeInstaller {
             ensureRuntimeLayout(rtDir, rootfs)
             updateResolvConf(appCtx)
 
-            // 5. 安装后校验核心文件
+            // 5. 安装后校验核心文件并预检 Codex --disable 特性名
             emit("正在校验安装结果…", 99)
             verifyInstalledComponents(rootfs, selected)
+            LocalCliRunner.invalidateCodexFeatureCache()
+            if (selected.any { it.id == "codex" }) {
+                runCatching { LocalCliRunner.preflightCodexDisableFeatures(appCtx, maxBudgetMs = 5_000L) }
+            }
 
             // 6. 写入安装元数据
             saveInstalledMeta(rtDir, manifest, selected)
@@ -427,6 +431,8 @@ object RuntimeInstaller {
         return try {
             runCatching { LocalAuthManager.cancelLogin(LocalCliRunner.PROVIDER_CODEX) }
             runCatching { LocalAuthManager.cancelLogin(LocalCliRunner.PROVIDER_AGY) }
+            LocalCliRunner.invalidateCodexFeatureCache()
+            LocalCliRunner.invalidateQuotaCache(null)
 
             val rtDir = LocalCliRunner.runtimeDir(appCtx)
             val rootfs = LocalCliRunner.rootfsDir(appCtx)

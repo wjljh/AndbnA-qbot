@@ -299,6 +299,8 @@ private class SettingsVm(val ctx: Context, val scope: CoroutineScope) {
     var curModel by mutableStateOf(SettingsPrefs.ui(ctx, "llm_model").ifBlank { "deepseek-chat" })
     var curHttpCount by mutableStateOf(0)
     var keyConfigured by mutableStateOf(false)
+    var keyBroken by mutableStateOf(false)
+    var providerMissing by mutableStateOf(false)
     private var chatProbJob: Job? = null
     private var dailyLimitJob: Job? = null
 
@@ -306,13 +308,21 @@ private class SettingsVm(val ctx: Context, val scope: CoroutineScope) {
         scope.launch {
             val snap = withContext(Dispatchers.IO) {
                 val localCfg = BotStore.readEffectiveLocalConfig(ctx)
+                val isHttpMissing = BotStore.httpIdOf(localCfg.provider) != null &&
+                    BotStore.findHttpApi(localCfg.httpApis, localCfg.provider) == null
                 val activeHttp = BotStore.findHttpApi(localCfg.httpApis, localCfg.provider)
-                    ?: localCfg.httpApis.firstOrNull()
-                val hasKey = if (activeHttp != null) {
-                    val ks = BotStore.readHttpApiKeyState(ctx, activeHttp.id)
-                    ks.plain.isNotBlank() || ks.broken
-                } else {
-                    SettingsPrefs.ui(ctx, "llm_key").isNotBlank()
+                    ?: if (BotStore.httpIdOf(localCfg.provider) == null) localCfg.httpApis.firstOrNull() else null
+                val (hasKey, isBroken) = when {
+                    activeHttp != null -> {
+                        val ks = BotStore.readHttpApiKeyState(ctx, activeHttp.id, activeHttp.api)
+                        ks.plain.isNotBlank() to ks.broken
+                    }
+                    !localCfg.hasExplicitHttpApis -> {
+                        val sp = ctx.getSharedPreferences("andbna_local", Context.MODE_PRIVATE)
+                        val ks = SecureStore.readPrefState(sp, "llm_key")
+                        ks.plain.isNotBlank() to ks.broken
+                    }
+                    else -> false to false
                 }
                 arrayOf(
                     localCfg.provider,
@@ -322,6 +332,8 @@ private class SettingsVm(val ctx: Context, val scope: CoroutineScope) {
                         ?: SettingsPrefs.ui(ctx, "llm_model").ifBlank { "deepseek-chat" },
                     localCfg.httpApis.size.toString(),
                     if (hasKey) "1" else "0",
+                    if (isBroken) "1" else "0",
+                    if (isHttpMissing) "1" else "0",
                 )
             }
             curProvider = snap[0]
@@ -330,6 +342,8 @@ private class SettingsVm(val ctx: Context, val scope: CoroutineScope) {
             curModel = snap[3]
             curHttpCount = snap[4].toIntOrNull() ?: 0
             keyConfigured = snap[5] == "1"
+            keyBroken = snap[6] == "1"
+            providerMissing = snap[7] == "1"
         }
     }
 
@@ -356,7 +370,7 @@ private class SettingsVm(val ctx: Context, val scope: CoroutineScope) {
         }
     }
 
-    /** 入口行的小字：本地 CLI 显示对应来源；HTTP 显示当前 HTTP API 名字 + 模型 */
+    /** 入口行的小字：本地 CLI 显示对应来源；HTTP 显示当前 HTTP API 名字 + 模型（密钥损坏或来源失效显式提示） */
     val llmSummary: String
         get() = when (curProvider) {
             LocalCliRunner.PROVIDER_CODEX ->
@@ -364,6 +378,10 @@ private class SettingsVm(val ctx: Context, val scope: CoroutineScope) {
             LocalCliRunner.PROVIDER_AGY ->
                 "本地 CLI · Antigravity" + if (curLocalModel.isNotBlank()) " · $curLocalModel" else ""
             else -> when {
+                providerMissing ->
+                    "${BotStore.sourceDisplayName(curProvider, emptyList())} · 来源失效，请重选"
+                keyBroken ->
+                    (if (curHttpName.isNotBlank()) "$curHttpName · " else "") + "密钥损坏，需重填"
                 curHttpCount == 0 && !keyConfigured -> "未配置 HTTP API：只跑连通测试"
                 !keyConfigured -> (if (curHttpName.isNotBlank()) "$curHttpName · " else "") + "未填 Key"
                 curHttpName.isNotBlank() -> "在用 $curHttpName · $curModel"

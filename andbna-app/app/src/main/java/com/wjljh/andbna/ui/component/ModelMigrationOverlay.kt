@@ -15,6 +15,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -28,6 +29,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -58,22 +60,29 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
  * [BotStore.KEY_HTTP_APIS_MIGRATED] 标记）时触发一次：
  *  · 显示全屏半透明遮罩 + 居中进度卡片（约 1.3 秒）；
  *  · 后台 IO 线程执行 [BotStore.runHttpApisMigration]（在应用私有目录内将旧配置迁移至 http-1，无需任何权限）；
- *  · 完成后自动淡出并写入永久标记，后续启动不再出现。
+ *  · 仅持久化成功后才自动淡出并写入永久标记；失败时展示错误并支持重试（且不打完成标记，下次启动可重试）。
  */
 @Composable
 fun ModelMigrationOverlayHost() {
     val ctx = LocalContext.current
     var visible by remember { mutableStateOf(false) }
     var done by remember { mutableStateOf(false) }
+    var failed by remember { mutableStateOf(false) }
+    var attempt by remember { mutableIntStateOf(0) }
     val progress = remember { Animatable(0f) }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(attempt) {
         val need = withContext(Dispatchers.IO) { BotStore.needsHttpApisMigration(ctx) }
-        if (!need) return@LaunchedEffect
-        Log.i("AndbnA", "检测到旧版模型配置，开始一次性迁移遮罩动画")
+        if (!need) {
+            visible = false
+            return@LaunchedEffect
+        }
+        Log.i("AndbnA", "检测到旧版模型配置，开始一次性迁移遮罩动画（第 ${attempt + 1} 次）")
         visible = true
         done = false
+        failed = false
         progress.snapTo(0f)
+        var migratedOk = false
         coroutineScope {
             val migrateJob = async(Dispatchers.IO) {
                 BotStore.runHttpApisMigration(ctx)
@@ -82,16 +91,21 @@ fun ModelMigrationOverlayHost() {
                 targetValue = 0.82f,
                 animationSpec = tween(durationMillis = 850, easing = FastOutSlowInEasing),
             )
-            migrateJob.await()
+            migratedOk = migrateJob.await()
         }
-        progress.animateTo(
-            targetValue = 1f,
-            animationSpec = tween(durationMillis = 250, easing = FastOutSlowInEasing),
-        )
-        done = true
-        delay(280L)
-        visible = false
-        Log.i("AndbnA", "旧版模型配置迁移遮罩动画完成")
+        if (migratedOk) {
+            progress.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(durationMillis = 250, easing = FastOutSlowInEasing),
+            )
+            done = true
+            delay(280L)
+            visible = false
+            Log.i("AndbnA", "旧版模型配置迁移遮罩动画完成")
+        } else {
+            failed = true
+            Log.w("AndbnA", "旧版模型配置迁移失败：未写入完成标记，等待重试")
+        }
     }
 
     AnimatedVisibility(
@@ -120,23 +134,28 @@ fun ModelMigrationOverlayHost() {
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center,
             ) {
+                val badgeTint = if (failed) PanelTokens.ErrorColor else PanelColors.primary
                 Box(
                     modifier = Modifier
                         .size(48.dp)
                         .clip(CircleShape)
-                        .background(PanelColors.primary.copy(alpha = 0.14f)),
+                        .background(badgeTint.copy(alpha = 0.14f)),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
                         imageVector = if (done) PanelIcons.Layers else PanelIcons.Update,
                         contentDescription = null,
-                        tint = PanelColors.primary,
+                        tint = badgeTint,
                         modifier = Modifier.size(24.dp),
                     )
                 }
                 Spacer(Modifier.height(14.dp))
                 Text(
-                    text = if (done) "模型配置迁移完成" else "正在迁移模型配置…",
+                    text = when {
+                        failed -> "模型配置迁移失败"
+                        done -> "模型配置迁移完成"
+                        else -> "正在迁移模型配置…"
+                    },
                     fontSize = 17.sp,
                     fontWeight = FontWeight(600),
                     color = PanelColors.onSurface,
@@ -144,30 +163,48 @@ fun ModelMigrationOverlayHost() {
                 )
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    text = if (done) {
-                        "已整理为多 HTTP API 配置「HTTP API-1」"
-                    } else {
-                        "正在将旧版接口数据整理至多配置目录"
+                    text = when {
+                        failed -> "配置持久化未完成，不会丢弃原配置；可立即重试或下次启动自动重试"
+                        done -> "已整理为多 HTTP API 配置「HTTP API-1」"
+                        else -> "正在将旧版接口数据整理至多配置目录"
                     },
                     fontSize = 13.sp,
                     color = PanelColors.onSurfaceVariantSummary,
                     textAlign = TextAlign.Center,
                 )
                 Spacer(Modifier.height(16.dp))
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(6.dp)
-                        .clip(RoundedCornerShape(3.dp))
-                        .background(PanelColors.surfaceContainerHigh),
-                ) {
+                if (failed) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        PanelSecondaryButton(
+                            text = "稍后",
+                            modifier = Modifier.weight(1f),
+                            onClick = { visible = false },
+                        )
+                        PanelPrimaryButton(
+                            text = "重试",
+                            modifier = Modifier.weight(1f),
+                            onClick = { attempt++ },
+                        )
+                    }
+                } else {
                     Box(
                         modifier = Modifier
-                            .fillMaxWidth(progress.value.coerceIn(0f, 1f))
-                            .fillMaxHeight()
+                            .fillMaxWidth()
+                            .height(6.dp)
                             .clip(RoundedCornerShape(3.dp))
-                            .background(PanelColors.primary),
-                    )
+                            .background(PanelColors.surfaceContainerHigh),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(progress.value.coerceIn(0f, 1f))
+                                .fillMaxHeight()
+                                .clip(RoundedCornerShape(3.dp))
+                                .background(PanelColors.primary),
+                        )
+                    }
                 }
             }
         }

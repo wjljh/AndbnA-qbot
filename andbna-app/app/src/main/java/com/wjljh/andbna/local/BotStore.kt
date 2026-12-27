@@ -556,7 +556,17 @@ object BotStore {
     fun httpSourceValue(id: String): String = HTTP_SOURCE_PREFIX + id.trim().lowercase(Locale.US)
 
     /** 某条 HTTP API 的加密密钥在 SharedPreferences 中的键名。 */
-    fun httpKeyPrefName(id: String): String = "http_api_key_" + id.trim().lowercase(Locale.US)
+    const val HTTP_KEY_PREF_PREFIX = "http_api_key_"
+
+    /** 某条 HTTP API 密钥绑定的 origin（scheme://host:port）在 SharedPreferences 中的键名。 */
+    const val HTTP_ORIGIN_PREF_PREFIX = "http_api_origin_"
+
+    /** 旧全局 llm_key 绑定的 origin（scheme://host:port）。 */
+    const val KEY_LLM_KEY_ORIGIN = "llm_key_origin"
+
+    fun httpKeyPrefName(id: String): String = HTTP_KEY_PREF_PREFIX + id.trim().lowercase(Locale.US)
+
+    fun httpKeyOriginPrefName(id: String): String = HTTP_ORIGIN_PREF_PREFIX + id.trim().lowercase(Locale.US)
 
     /** 本地 CLI 默认超时与合法区间（秒），与 LocalCliRunner 同一口径。 */
     const val DEFAULT_LOCAL_TIMEOUT_SEC = 60
@@ -696,66 +706,184 @@ object BotStore {
         return "HTTP API-$n"
     }
 
-    /** 读取指定 HTTP API 的加密密钥状态（区分「为空」与「原密文暂解不开」）。 */
-    fun readHttpApiKeyState(ctx: Context, id: String): SecureStore.PrefState {
-        val clean = id.trim().lowercase(Locale.US)
-        if (!isValidHttpApiId(clean)) return SecureStore.PrefState("", false)
-        val prefs = sp(ctx)
-        val prefKey = httpKeyPrefName(clean)
-        if (prefs.contains(prefKey)) {
-            return SecureStore.readPrefState(prefs, prefKey)
-        }
-        // 兼容升级兜底：尚未复制密钥时，http-1 允许回退读旧全局 llm_key
-        if (clean == "http-1" && prefs.contains("llm_key")) {
-            return SecureStore.readPrefState(prefs, "llm_key")
-        }
-        return SecureStore.PrefState("", false)
+    private fun readLegacyJsonPlainKey(existing: JSONObject?): String {
+        val raw = (existing?.opt("key") as? String)?.trim().orEmpty()
+        return if (raw.isEmpty() || raw == BackupIO.PLACEHOLDER) "" else raw
     }
 
-    fun readHttpApiKey(ctx: Context, id: String): String = readHttpApiKeyState(ctx, id).plain
+    private fun findStoredHttpApi(
+        prefs: android.content.SharedPreferences,
+        ctx: Context,
+        cleanId: String,
+    ): HttpApiConfig? {
+        val apis = if (prefs.contains(KEY_HTTP_APIS)) {
+            parseHttpApisJson(prefs.getString(KEY_HTTP_APIS, ""))
+        } else {
+            val existing = readLlmJsonFile(ctx)
+            if (existing != null && existing.has(KEY_HTTP_APIS) && !existing.isNull(KEY_HTTP_APIS)) {
+                parseHttpApisJson(existing.opt(KEY_HTTP_APIS))
+            } else {
+                emptyList()
+            }
+        }
+        return apis.firstOrNull { it.id == cleanId }
+    }
+
+    /**
+     * 读取指定 HTTP API 的加密密钥状态（区分「为空」与「原密文暂解不开」），并严格校验 origin 绑定：
+     * - 密钥仅在与绑定 origin（scheme://host:port）完全一致时可用；
+     * - http-1 回读旧全局 llm_key 时同样校验 origin，且仅在未独立存储 http_api_key_http-1 且存在配置时生效。
+     */
+    fun readHttpApiKeyState(
+        ctx: Context,
+        id: String,
+        expectedApi: String? = null,
+    ): SecureStore.PrefState = synchronized(llmJsonLock) {
+        val clean = id.trim().lowercase(Locale.US)
+        if (!isValidHttpApiId(clean)) return@synchronized SecureStore.PrefState("", false)
+        val prefs = sp(ctx)
+        val prefKey = httpKeyPrefName(clean)
+        val originPrefKey = httpKeyOriginPrefName(clean)
+        val storedConfig = findStoredHttpApi(prefs, ctx, clean)
+        val targetApi = expectedApi?.trim()?.ifBlank { null } ?: storedConfig?.api
+        val targetOrigin = extractOrigin(targetApi)
+
+        if (prefs.contains(prefKey)) {
+            val raw = prefs.getString(prefKey, "").orEmpty()
+            if (raw.isEmpty()) return@synchronized SecureStore.PrefState("", false)
+            if (targetOrigin == null) return@synchronized SecureStore.PrefState("", false)
+            val boundOrigin = prefs.getString(originPrefKey, "").orEmpty().trim()
+            if (boundOrigin.isNotEmpty()) {
+                if (boundOrigin != targetOrigin) {
+                    return@synchronized SecureStore.PrefState("", false)
+                }
+            } else {
+                // 兼容老版本写入但尚未落 origin 侧车的键：仅当当前已存同 id 配置的 origin 与目标一致时放行并补写
+                val storedOrigin = extractOrigin(storedConfig?.api)
+                if (storedOrigin == null || storedOrigin != targetOrigin) {
+                    return@synchronized SecureStore.PrefState("", false)
+                }
+                if (clean == "http-1") {
+                    val legacyOrigin = prefs.getString(KEY_LLM_KEY_ORIGIN, "").orEmpty().trim()
+                    if (legacyOrigin.isNotEmpty() && legacyOrigin != targetOrigin) {
+                        return@synchronized SecureStore.PrefState("", false)
+                    }
+                }
+                prefs.edit().putString(originPrefKey, targetOrigin).apply()
+            }
+            return@synchronized SecureStore.readPrefState(prefs, prefKey)
+        }
+        // 兼容升级兜底：尚未复制密钥时，http-1 仅在 origin 严格匹配且配置存在时允许回退读旧全局 llm_key
+        if (clean == "http-1" && prefs.contains("llm_key") && targetOrigin != null) {
+            if (prefs.contains(KEY_HTTP_APIS) && storedConfig == null) {
+                return@synchronized SecureStore.PrefState("", false)
+            }
+            val rawLegacy = prefs.getString("llm_key", "").orEmpty()
+            if (rawLegacy.isEmpty()) return@synchronized SecureStore.PrefState("", false)
+            val legacyOrigin = prefs.getString(KEY_LLM_KEY_ORIGIN, "").orEmpty().trim()
+                .ifEmpty { extractOrigin(prefs.getString("llm_api", "")).orEmpty() }
+            if (legacyOrigin.isEmpty() || legacyOrigin != targetOrigin) {
+                return@synchronized SecureStore.PrefState("", false)
+            }
+            return@synchronized SecureStore.readPrefState(prefs, "llm_key")
+        }
+        SecureStore.PrefState("", false)
+    }
+
+    fun readHttpApiKey(ctx: Context, id: String, expectedApi: String? = null): String =
+        readHttpApiKeyState(ctx, id, expectedApi).plain
 
     fun writeHttpApiKey(
         ctx: Context,
         id: String,
         key: String,
+        api: String? = null,
         allowClearBroken: Boolean = false,
-    ) {
+    ) = synchronized(llmJsonLock) {
         val clean = id.trim().lowercase(Locale.US)
-        if (!isValidHttpApiId(clean)) return
-        SecureStore.writePref(sp(ctx), httpKeyPrefName(clean), key, allowClearBroken = allowClearBroken)
+        if (!isValidHttpApiId(clean)) return@synchronized
+        val prefs = sp(ctx)
+        val prefKey = httpKeyPrefName(clean)
+        val originPrefKey = httpKeyOriginPrefName(clean)
+        val trimmed = key.trim()
+        SecureStore.writePref(prefs, prefKey, trimmed, allowClearBroken = allowClearBroken)
+        val storedAfter = prefs.getString(prefKey, "").orEmpty()
+        val edit = prefs.edit()
+        if (storedAfter.isEmpty()) {
+            edit.remove(originPrefKey)
+        } else if (trimmed.isNotEmpty()) {
+            val resolvedApi = api?.trim()?.ifBlank { null } ?: findStoredHttpApi(prefs, ctx, clean)?.api
+            val origin = extractOrigin(resolvedApi).orEmpty()
+            if (origin.isNotEmpty()) {
+                edit.putString(originPrefKey, origin)
+            } else {
+                edit.remove(originPrefKey)
+            }
+        }
+        edit.commit()
     }
 
-    fun deleteHttpApiKey(ctx: Context, id: String) {
+    fun deleteHttpApiKey(ctx: Context, id: String) = synchronized(llmJsonLock) {
         val clean = id.trim().lowercase(Locale.US)
-        if (!isValidHttpApiId(clean)) return
-        sp(ctx).edit().remove(httpKeyPrefName(clean)).commit()
+        if (!isValidHttpApiId(clean)) return@synchronized
+        sp(ctx).edit()
+            .remove(httpKeyPrefName(clean))
+            .remove(httpKeyOriginPrefName(clean))
+            .commit()
     }
+
+    private data class HttpApisResolveResult(
+        val apis: List<HttpApiConfig>,
+        val hasExplicitList: Boolean,
+        val persistedOk: Boolean,
+    )
 
     /**
      * 读取或迁移 HTTP API 配置列表（仅在 [llmJsonLock] 下调用）。
      *
-     * 若 prefs 与 llm.json 均未含 http_apis，且旧全局 api / key 有值，则自动迁移建 http-1（「HTTP API-1」），
-     * 并把旧 llm_key 密文/明文安全迁移到 http_api_key_http-1。
+     * 严格区分「显式空列表（已迁移/已清空）」与「从未迁移」；
+     * 若 prefs 与 llm.json 均未含 http_apis，且旧全局 api / prefs llm_key / llm.json 明文 key 任一有值，
+     * 则先安全加密迁移至 http_api_key_http-1（绑定 origin）并提交 prefs，持久化失败时返回 persistedOk=false。
      */
-    private fun resolveHttpApisFrom(
+    private fun resolveHttpApisDetailed(
         prefs: android.content.SharedPreferences,
         existing: JSONObject?,
-    ): List<HttpApiConfig> {
+    ): HttpApisResolveResult {
         if (prefs.contains(KEY_HTTP_APIS)) {
-            return parseHttpApisJson(prefs.getString(KEY_HTTP_APIS, ""))
+            return HttpApisResolveResult(
+                apis = parseHttpApisJson(prefs.getString(KEY_HTTP_APIS, "")),
+                hasExplicitList = true,
+                persistedOk = true,
+            )
         }
         if (existing != null && existing.has(KEY_HTTP_APIS) && !existing.isNull(KEY_HTTP_APIS)) {
             val fromFile = parseHttpApisJson(existing.opt(KEY_HTTP_APIS))
-            return fromFile
+            return HttpApisResolveResult(
+                apis = fromFile,
+                hasExplicitList = true,
+                persistedOk = true,
+            )
         }
-        // 旧配置升级迁移：存在全局 api 或 key 时自动建 http-1（「HTTP API-1」）
+        if (prefs.getString(KEY_HTTP_APIS_MIGRATED, "") == "1") {
+            return HttpApisResolveResult(
+                apis = emptyList(),
+                hasExplicitList = true,
+                persistedOk = true,
+            )
+        }
+        // 旧配置升级迁移：存在全局 api、prefs llm_key 或 llm.json 明文 key 时自动建 http-1（「HTTP API-1」）
         val legacyApi = prefs.getString("llm_api", "").orEmpty().trim()
             .ifBlank { (existing?.opt("api") as? String)?.trim().orEmpty() }
         val legacyModel = prefs.getString("llm_model", "").orEmpty().trim()
             .ifBlank { (existing?.opt("model") as? String)?.trim().orEmpty() }
-        val legacyKeyRaw = prefs.getString("llm_key", "").orEmpty().trim()
-        if (legacyApi.isBlank() && legacyKeyRaw.isBlank()) {
-            return emptyList()
+        val legacyPrefKeyRaw = prefs.getString("llm_key", "").orEmpty().trim()
+        val legacyJsonKey = readLegacyJsonPlainKey(existing)
+        if (legacyApi.isBlank() && legacyPrefKeyRaw.isBlank() && legacyJsonKey.isBlank()) {
+            return HttpApisResolveResult(
+                apis = emptyList(),
+                hasExplicitList = false,
+                persistedOk = true,
+            )
         }
         val migrated = listOf(
             HttpApiConfig(
@@ -765,15 +893,42 @@ object BotStore {
                 model = legacyModel.ifBlank { "deepseek-chat" },
             )
         )
-        val edit = prefs.edit().putString(KEY_HTTP_APIS, httpApisToJsonArray(migrated).toString())
         val targetKeyPref = httpKeyPrefName("http-1")
-        if (!prefs.contains(targetKeyPref) && legacyKeyRaw.isNotEmpty()) {
-            if (SecureStore.isEncrypted(legacyKeyRaw)) {
-                edit.putString(targetKeyPref, legacyKeyRaw)
+        val targetOriginPref = httpKeyOriginPrefName("http-1")
+        val origin = extractOrigin(legacyApi).orEmpty()
+        val sourceKeyRaw = legacyPrefKeyRaw.ifEmpty { legacyJsonKey }
+        val needWriteTargetKey = prefs.getString(targetKeyPref, "").orEmpty().isEmpty() && sourceKeyRaw.isNotEmpty()
+        val encryptedTargetKey: String? = if (needWriteTargetKey) {
+            if (SecureStore.isEncrypted(sourceKeyRaw)) {
+                sourceKeyRaw
             } else {
-                val enc = SecureStore.encryptOrNull(legacyKeyRaw)
-                if (enc != null) edit.putString(targetKeyPref, enc)
+                SecureStore.encryptOrNull(sourceKeyRaw) ?: run {
+                    Log.w(TAG, "旧配置明文 Key 加密失败，暂缓迁移以避免丢失密钥")
+                    return HttpApisResolveResult(
+                        apis = migrated,
+                        hasExplicitList = false,
+                        persistedOk = false,
+                    )
+                }
             }
+        } else {
+            null
+        }
+        val edit = prefs.edit().putString(KEY_HTTP_APIS, httpApisToJsonArray(migrated).toString())
+        if (encryptedTargetKey != null) {
+            edit.putString(targetKeyPref, encryptedTargetKey)
+            if (origin.isNotEmpty()) edit.putString(targetOriginPref, origin) else edit.remove(targetOriginPref)
+            if (legacyPrefKeyRaw.isEmpty()) {
+                edit.putString("llm_key", encryptedTargetKey)
+                if (origin.isNotEmpty()) edit.putString(KEY_LLM_KEY_ORIGIN, origin) else edit.remove(KEY_LLM_KEY_ORIGIN)
+            }
+        } else if (prefs.getString(targetKeyPref, "").orEmpty().isNotEmpty() &&
+            origin.isNotEmpty() && !prefs.contains(targetOriginPref)
+        ) {
+            edit.putString(targetOriginPref, origin)
+        }
+        if (legacyPrefKeyRaw.isNotEmpty() && origin.isNotEmpty() && !prefs.contains(KEY_LLM_KEY_ORIGIN)) {
+            edit.putString(KEY_LLM_KEY_ORIGIN, origin)
         }
         // 旧值 "http" 顺手迁到 "http:http-1"
         if (prefs.contains("provider") && prefs.getString("provider", "").orEmpty().trim().equals("http", true)) {
@@ -787,15 +942,32 @@ object BotStore {
         if (prefs.getString(KEY_HTTP_APIS_MIGRATED, "") != "1") {
             edit.putString(KEY_HTTP_APIS_MIGRATION_PENDING_UI, "1")
         }
-        edit.commit()
-        return migrated
+        val committed = edit.commit()
+        if (!committed) {
+            Log.w(TAG, "旧配置迁移写入 prefs 失败，将等待重试")
+            return HttpApisResolveResult(
+                apis = migrated,
+                hasExplicitList = false,
+                persistedOk = false,
+            )
+        }
+        return HttpApisResolveResult(
+            apis = migrated,
+            hasExplicitList = true,
+            persistedOk = true,
+        )
     }
+
+    private fun resolveHttpApisFrom(
+        prefs: android.content.SharedPreferences,
+        existing: JSONObject?,
+    ): List<HttpApiConfig> = resolveHttpApisDetailed(prefs, existing).apis
 
     /**
      * 是否需要展示一次性升级迁移遮罩动画：
      * - 已打过 [KEY_HTTP_APIS_MIGRATED] 标记 → false（绝不重复弹）；
      * - 后台已先迁移并留下 pending_ui 标记 → true；
-     * - prefs 与 llm.json 均无 http_apis 且存在旧版 api/key → true；
+     * - prefs 与 llm.json 均无 http_apis 且存在旧版 api/key（含仅 llm.json 明文 key） → true；
      * - 其余（全新安装或已是新版）→ false。
      */
     fun needsHttpApisMigration(ctx: Context): Boolean = synchronized(llmJsonLock) {
@@ -810,23 +982,25 @@ object BotStore {
         val legacyApi = prefs.getString("llm_api", "").orEmpty().trim()
             .ifBlank { (existing?.opt("api") as? String)?.trim().orEmpty() }
         val legacyKeyRaw = prefs.getString("llm_key", "").orEmpty().trim()
-        legacyApi.isNotBlank() || legacyKeyRaw.isNotBlank()
+        val legacyJsonKey = readLegacyJsonPlainKey(existing)
+        legacyApi.isNotBlank() || legacyKeyRaw.isNotBlank() || legacyJsonKey.isNotBlank()
     }
 
     /**
      * 执行旧版单套模型配置向多 HTTP API 配置（http-1「HTTP API-1」）的一次性迁移，
-     * 写回 localbot/llm.json 并打上永久完成标记（幂等、仅在 app 私有目录内操作）。
+     * 仅在 prefs 持久化与 localbot/llm.json 写入均成功后才打上永久完成标记；失败可重试。
      */
     fun runHttpApisMigration(ctx: Context): Boolean = synchronized(llmJsonLock) {
         val prefs = sp(ctx)
         val existing = readLlmJsonFile(ctx)
-        resolveHttpApisFrom(prefs, existing)
+        val resolved = resolveHttpApisDetailed(prefs, existing)
+        if (!resolved.persistedOk) return@synchronized false
         val writeOk = writeLlmJson(ctx)
+        if (!writeOk) return@synchronized false
         prefs.edit()
             .putString(KEY_HTTP_APIS_MIGRATED, "1")
             .remove(KEY_HTTP_APIS_MIGRATION_PENDING_UI)
             .commit()
-        writeOk
     }
 
     /** 线程安全读取全局 HTTP API 列表（含自动旧配置迁移）。 */
@@ -836,7 +1010,12 @@ object BotStore {
         resolveHttpApisFrom(prefs, existing)
     }
 
-    /** 保存 HTTP API 列表到 prefs + llm.json（不含 key）。 */
+    /**
+     * 保存 HTTP API 列表到 prefs + llm.json（不含 key）：
+     * - 同步清理已被移除 id 的残留密钥与 origin 绑定；
+     * - 列表非空时将首条同步到旧镜像（且仅同源密钥可同步，异源/无密钥则清旧 llm_key）；
+     * - 列表清空时一并清理旧 llm_api/llm_model/llm_key/llm_key_origin 镜像，防止旧 "http" 回退旧凭据。
+     */
     fun saveHttpApis(ctx: Context, apis: List<HttpApiConfig>): Boolean = synchronized(llmJsonLock) {
         val clean = apis.mapNotNull { item ->
             val id = item.id.trim().lowercase(Locale.US)
@@ -848,18 +1027,73 @@ object BotStore {
                 model = item.model.trim(),
             )
         }
+        val validIds = clean.map { it.id }.toSet()
         val first = clean.firstOrNull()
-        val edit = sp(ctx).edit()
+        val prefs = sp(ctx)
+        val edit = prefs.edit()
             .putString(KEY_HTTP_APIS, httpApisToJsonArray(clean).toString())
+        // 清理已不在列表中的孤儿密钥与 origin 绑定
+        for (prefName in prefs.all.keys) {
+            when {
+                prefName.startsWith(HTTP_KEY_PREF_PREFIX) -> {
+                    val keyId = prefName.removePrefix(HTTP_KEY_PREF_PREFIX)
+                    if (keyId !in validIds) edit.remove(prefName)
+                }
+                prefName.startsWith(HTTP_ORIGIN_PREF_PREFIX) -> {
+                    val keyId = prefName.removePrefix(HTTP_ORIGIN_PREF_PREFIX)
+                    if (keyId !in validIds) edit.remove(prefName)
+                }
+            }
+        }
         if (first != null) {
             edit.putString("llm_api", first.api)
             edit.putString("llm_model", first.model)
+            val firstKeyPref = httpKeyPrefName(first.id)
+            val firstOriginPref = httpKeyOriginPrefName(first.id)
+            val firstOrigin = extractOrigin(first.api).orEmpty()
+            val firstRawKey = prefs.getString(firstKeyPref, "").orEmpty()
+            val firstBoundOrigin = prefs.getString(firstOriginPref, "").orEmpty().trim()
+            if (firstRawKey.isNotEmpty() &&
+                firstOrigin.isNotEmpty() &&
+                (firstBoundOrigin.isEmpty() || firstBoundOrigin == firstOrigin)
+            ) {
+                edit.putString("llm_key", firstRawKey)
+                edit.putString(KEY_LLM_KEY_ORIGIN, firstOrigin)
+                if (firstBoundOrigin.isEmpty()) {
+                    edit.putString(firstOriginPref, firstOrigin)
+                }
+            } else if (first.id == "http-1" &&
+                !prefs.contains(firstKeyPref) &&
+                firstOrigin.isNotEmpty()
+            ) {
+                val legacyRawKey = prefs.getString("llm_key", "").orEmpty()
+                val legacyOrigin = prefs.getString(KEY_LLM_KEY_ORIGIN, "").orEmpty().trim()
+                    .ifEmpty { extractOrigin(prefs.getString("llm_api", "")).orEmpty() }
+                if (legacyRawKey.isNotEmpty() && legacyOrigin == firstOrigin) {
+                    // 同源旧 llm_key 尚未复制到 http_api_key_http-1 时顺手安全绑定，不丢失同源密钥
+                    edit.putString(firstKeyPref, legacyRawKey)
+                    edit.putString(firstOriginPref, firstOrigin)
+                    edit.putString(KEY_LLM_KEY_ORIGIN, firstOrigin)
+                } else {
+                    edit.remove("llm_key")
+                    edit.remove(KEY_LLM_KEY_ORIGIN)
+                }
+            } else {
+                edit.remove("llm_key")
+                edit.remove(KEY_LLM_KEY_ORIGIN)
+            }
+        } else {
+            // 显式清空最后一套 HTTP 配置：同步清理旧镜像，禁止旧 "http" 回退旧凭据
+            edit.putString("llm_api", "")
+            edit.putString("llm_model", "")
+            edit.remove("llm_key")
+            edit.remove(KEY_LLM_KEY_ORIGIN)
         }
         val prefsOk = edit.commit()
         prefsOk && writeLlmJson(ctx)
     }
 
-    /** 新增或更新单个 HTTP API（含其加密 key）并原子写入 llm.json。 */
+    /** 新增或更新单个 HTTP API（含其加密 key 与 origin 绑定）并原子写入 llm.json。 */
     fun upsertHttpApi(
         ctx: Context,
         item: HttpApiConfig,
@@ -876,21 +1110,26 @@ object BotStore {
             model = item.model.trim(),
         )
         val idx = current.indexOfFirst { it.id == id }
+        val prev = if (idx >= 0) current[idx] else null
+        val originChanged = prev != null && !sameOrigin(prev.api, cleanItem.api)
         if (idx >= 0) current[idx] = cleanItem else current.add(cleanItem)
-        writeHttpApiKey(ctx, id, key, allowClearBroken = allowClearBroken)
+        writeHttpApiKey(
+            ctx = ctx,
+            id = id,
+            key = key,
+            api = cleanItem.api,
+            allowClearBroken = allowClearBroken || originChanged,
+        )
         // 如果这是第一个 HTTP API 且原主来源是空/旧值 "http"，顺手绑定到它
         val prefs = sp(ctx)
         val rawProvider = prefs.getString("provider", "").orEmpty().trim().lowercase(Locale.US)
         if (current.size == 1 && (rawProvider.isEmpty() || rawProvider == DEFAULT_LLM_PROVIDER)) {
             prefs.edit().putString("provider", httpSourceValue(id)).commit()
         }
-        if (id == current.firstOrNull()?.id) {
-            SecureStore.writePref(prefs, "llm_key", key, allowClearBroken = allowClearBroken)
-        }
         saveHttpApis(ctx, current)
     }
 
-    /** 删除单个 HTTP API 及其加密密钥，并原子更新 llm.json。调用前应先检查 [httpApiReferences]。 */
+    /** 删除单个 HTTP API 及其加密密钥与 origin 绑定，并原子更新 llm.json。调用前应先检查 [httpApiReferences]。 */
     fun deleteHttpApi(ctx: Context, id: String): Boolean = synchronized(llmJsonLock) {
         val cleanId = id.trim().lowercase(Locale.US)
         val current = resolveHttpApisFrom(sp(ctx), readLlmJsonFile(ctx))
@@ -945,7 +1184,7 @@ object BotStore {
                     .put("name", item.name)
                     .put("api", item.api)
                     .put("model", item.model)
-                    .put("key", readHttpApiKey(ctx, item.id))
+                    .put("key", readHttpApiKey(ctx, item.id, item.api))
             )
         }
         return arr.toString()
@@ -974,8 +1213,10 @@ object BotStore {
         }
     }
 
-    /** 严格解析本地超时秒数（仅接受 5..600 的整数，非法返回 null）。 */
-    internal fun parseStrictLocalTimeout(raw: Any?): Int? {
+    private val STRICT_INT_RE = Regex("^[+-]?\\d+$")
+
+    /** 统一严格整数解析（用于校验与正常读取统一口径）：接受整数、整值浮点及纯十进制整数字符串（如 "60"/"80"），拒绝布尔、小数、单位后缀与越界值。 */
+    private fun parseStrictIntInRange(raw: Any?, min: Int, max: Int): Int? {
         val v: Long = when (raw) {
             is Int -> raw.toLong()
             is Long -> raw
@@ -990,43 +1231,37 @@ object BotStore {
                 if (!raw.isFinite() || raw % 1.0f != 0.0f) return null
                 raw.toLong()
             }
-            else -> return null
-        }
-        return if (v in MIN_LOCAL_TIMEOUT_SEC.toLong()..MAX_LOCAL_TIMEOUT_SEC.toLong()) {
-            v.toInt()
-        } else {
-            null
-        }
-    }
-
-    /** 严格解析本地额度上限百分比（仅接受 0..100 的整数，非法返回 null）。 */
-    internal fun parseStrictQuotaLimitPercent(raw: Any?): Int? {
-        val v: Long = when (raw) {
-            is Int -> raw.toLong()
-            is Long -> raw
-            is Short -> raw.toLong()
-            is Byte -> raw.toLong()
-            is Double -> {
-                if (!raw.isFinite() || raw % 1.0 != 0.0) return null
-                if (raw < Int.MIN_VALUE || raw > Int.MAX_VALUE) return null
-                raw.toLong()
-            }
-            is Float -> {
-                if (!raw.isFinite() || raw % 1.0f != 0.0f) return null
-                raw.toLong()
+            is String -> {
+                val s = raw.trim()
+                if (!STRICT_INT_RE.matches(s)) return null
+                s.toLongOrNull() ?: return null
             }
             else -> return null
         }
-        return if (v in MIN_LOCAL_QUOTA_LIMIT_PERCENT.toLong()..MAX_LOCAL_QUOTA_LIMIT_PERCENT.toLong()) {
-            v.toInt()
-        } else {
-            null
-        }
+        return if (v in min.toLong()..max.toLong()) v.toInt() else null
     }
 
-    /** 严格解析布尔值（JSON Boolean 或 "1"/"0"/"true"/"false" 字符串，其余返回 null）。 */
+    /** 严格解析本地超时秒数（仅接受 5..600 的整数或纯整数字符串，非法返回 null）。 */
+    internal fun parseStrictLocalTimeout(raw: Any?): Int? =
+        parseStrictIntInRange(raw, MIN_LOCAL_TIMEOUT_SEC, MAX_LOCAL_TIMEOUT_SEC)
+
+    /** 严格解析本地额度上限百分比（仅接受 0..100 的整数或纯整数字符串，非法返回 null）。 */
+    internal fun parseStrictQuotaLimitPercent(raw: Any?): Int? =
+        parseStrictIntInRange(raw, MIN_LOCAL_QUOTA_LIMIT_PERCENT, MAX_LOCAL_QUOTA_LIMIT_PERCENT)
+
+    /** 严格解析布尔值（JSON Boolean、0/1 整数或 "1"/"0"/"true"/"false" 字符串，其余返回 null）。 */
     internal fun parseStrictBool(raw: Any?): Boolean? = when (raw) {
         is Boolean -> raw
+        is Int -> when (raw) {
+            1 -> true
+            0 -> false
+            else -> null
+        }
+        is Long -> when (raw) {
+            1L -> true
+            0L -> false
+            else -> null
+        }
         is String -> when (raw.trim().lowercase(java.util.Locale.US)) {
             "1", "true" -> true
             "0", "false" -> false
@@ -1071,6 +1306,8 @@ object BotStore {
         val localModelCodex: String = "",
         val localModelAgy: String = "",
         val httpApis: List<HttpApiConfig> = emptyList(),
+        /** 区分「显式空列表/已迁移」与「从未迁移」，避免最后一套 HTTP 删除后仍回退旧镜像凭据。 */
+        val hasExplicitHttpApis: Boolean = false,
     ) {
         /** 按本地来源解析最终生效的模型名：优先专用键，留空回落通用 local_model。 */
         fun effectiveLocalModelFor(targetProvider: String): String = when (targetProvider) {
@@ -1115,7 +1352,7 @@ object BotStore {
         key: String,
         defaultVal: Boolean,
     ): Boolean = if (prefs.contains(key)) {
-        val raw = prefs.getString(key, if (defaultVal) "1" else "0")
+        val raw = runCatching { prefs.all[key] }.getOrNull()
         parseStrictBool(raw) ?: defaultVal
     } else if (existing != null && existing.has(key) && !existing.isNull(key)) {
         parseStrictBool(existing.opt(key)) ?: defaultVal
@@ -1123,8 +1360,13 @@ object BotStore {
         defaultVal
     }
 
-    private fun resolveLocalConfigFrom(prefs: android.content.SharedPreferences, existing: JSONObject?): EffectiveLocalConfig {
-        val httpApis = resolveHttpApisFrom(prefs, existing)
+    private fun resolveLocalConfigFrom(
+        prefs: android.content.SharedPreferences,
+        existing: JSONObject?,
+        resolvedApis: HttpApisResolveResult? = null,
+    ): EffectiveLocalConfig {
+        val apisResult = resolvedApis ?: resolveHttpApisDetailed(prefs, existing)
+        val httpApis = apisResult.apis
         val resolvedProvider = if (prefs.contains("provider")) {
             normalizeLlmProvider(prefs.getString("provider", DEFAULT_LLM_PROVIDER), httpApis)
         } else {
@@ -1151,13 +1393,10 @@ object BotStore {
             if (raw is String) raw.trim() else ""
         }
         val resolvedLocalTimeout = if (prefs.contains("local_timeout_sec")) {
-            prefs.getString("local_timeout_sec", "").orEmpty().trim().toIntOrNull()
-                ?.coerceIn(MIN_LOCAL_TIMEOUT_SEC, MAX_LOCAL_TIMEOUT_SEC) ?: DEFAULT_LOCAL_TIMEOUT_SEC
+            parseStrictLocalTimeout(runCatching { prefs.all["local_timeout_sec"] }.getOrNull())
+                ?: DEFAULT_LOCAL_TIMEOUT_SEC
         } else {
-            val rawTimeout = existing?.opt("local_timeout_sec")
-            parseStrictLocalTimeout(rawTimeout)
-                ?: (rawTimeout as? String)?.trim()?.toIntOrNull()
-                    ?.takeIf { it in MIN_LOCAL_TIMEOUT_SEC..MAX_LOCAL_TIMEOUT_SEC }
+            parseStrictLocalTimeout(existing?.opt("local_timeout_sec"))
                 ?: DEFAULT_LOCAL_TIMEOUT_SEC
         }
         val resolvedJudge = resolveSlotFrom(prefs, existing, "judge_provider", allowLocal = true, httpApis = httpApis)
@@ -1165,8 +1404,9 @@ object BotStore {
         val resolvedSearch = resolveSlotFrom(prefs, existing, "search_llm_provider", allowLocal = true, httpApis = httpApis)
         val resolvedVision = resolveSlotFrom(prefs, existing, "vision_provider", allowLocal = false, httpApis = httpApis)
 
-        // 迁移逻辑：缺键时 enabled_http 默认 true；enabled_codex_local / enabled_agy_local 默认 false，
-        // 但若现有主来源或槽位已是 codex-local / agy-local 则自动迁移为 true
+        // 迁移逻辑（与 Python _provider_enabled 一致）：
+        // 缺键时 enabled_http 默认 true；enabled_codex_local / enabled_agy_local 默认 false，
+        // 但若现有主来源或任一合法辅助槽位（不含识图）已是 codex-local / agy-local 则自动迁移为 true
         val codexUsed = resolvedProvider == LocalCliRunner.PROVIDER_CODEX ||
             resolvedJudge == LocalCliRunner.PROVIDER_CODEX ||
             resolvedSummary == LocalCliRunner.PROVIDER_CODEX ||
@@ -1181,14 +1421,10 @@ object BotStore {
         val resolvedEnabledAgy = resolveEnabledFrom(prefs, existing, "enabled_agy_local", defaultVal = agyUsed)
 
         val resolvedQuotaLimit = if (prefs.contains("local_quota_limit_percent")) {
-            prefs.getString("local_quota_limit_percent", "").orEmpty().trim().toIntOrNull()
-                ?.coerceIn(MIN_LOCAL_QUOTA_LIMIT_PERCENT, MAX_LOCAL_QUOTA_LIMIT_PERCENT)
+            parseStrictQuotaLimitPercent(runCatching { prefs.all["local_quota_limit_percent"] }.getOrNull())
                 ?: DEFAULT_LOCAL_QUOTA_LIMIT_PERCENT
         } else {
-            val rawQuota = existing?.opt("local_quota_limit_percent")
-            parseStrictQuotaLimitPercent(rawQuota)
-                ?: (rawQuota as? String)?.trim()?.toIntOrNull()
-                    ?.takeIf { it in MIN_LOCAL_QUOTA_LIMIT_PERCENT..MAX_LOCAL_QUOTA_LIMIT_PERCENT }
+            parseStrictQuotaLimitPercent(existing?.opt("local_quota_limit_percent"))
                 ?: DEFAULT_LOCAL_QUOTA_LIMIT_PERCENT
         }
 
@@ -1207,6 +1443,7 @@ object BotStore {
             localModelCodex = resolvedLocalModelCodex,
             localModelAgy = resolvedLocalModelAgy,
             httpApis = httpApis,
+            hasExplicitHttpApis = apisResult.hasExplicitList,
         )
     }
 
@@ -1844,12 +2081,52 @@ object BotStore {
         val file = File(ctx.filesDir, "localbot/llm.json")
         val existing = readLlmJsonFile(ctx)
         val prefs = sp(ctx)
-        val localCfg = resolveLocalConfigFrom(prefs, existing)
-        val primaryHttp = findHttpApi(localCfg.httpApis, localCfg.provider)
-            ?: localCfg.httpApis.firstOrNull()
-        val api = primaryHttp?.api ?: ctx.llmApi
-        val model = primaryHttp?.model?.ifBlank { "deepseek-chat" }
-            ?: ctx.llmModel.ifBlank { "deepseek-chat" }
+        val resolvedApis = resolveHttpApisDetailed(prefs, existing)
+        if (!resolvedApis.persistedOk) {
+            Log.w(TAG, "writeLlmJson 中止：旧配置密钥尚未安全加密落盘，拒绝删除 llm.json 原明文 key")
+            return@synchronized false
+        }
+        // 兜底保护：若旧 llm.json 仍含明文 key（非占位符）且未写入 prefs，先加密迁入 prefs 再删 JSON 的 key
+        val strayJsonKey = readLegacyJsonPlainKey(existing)
+        if (strayJsonKey.isNotEmpty() && existing != null && !existing.has(KEY_HTTP_APIS)) {
+            val jsonApi = (existing.opt("api") as? String)?.trim().orEmpty()
+            val targetItem = resolvedApis.apis.firstOrNull { sameOrigin(it.api, jsonApi) }
+                ?: resolvedApis.apis.firstOrNull { it.id == "http-1" && jsonApi.isEmpty() }
+            if (targetItem != null && prefs.getString(httpKeyPrefName(targetItem.id), "").orEmpty().isEmpty()) {
+                val enc = SecureStore.encryptOrNull(strayJsonKey) ?: run {
+                    Log.w(TAG, "writeLlmJson 中止：llm.json 明文 key 加密失败，拒绝覆盖原文件")
+                    return@synchronized false
+                }
+                val origin = extractOrigin(targetItem.api.ifBlank { jsonApi }).orEmpty()
+                val edit = prefs.edit().putString(httpKeyPrefName(targetItem.id), enc)
+                if (origin.isNotEmpty()) edit.putString(httpKeyOriginPrefName(targetItem.id), origin)
+                if (prefs.getString("llm_key", "").orEmpty().isEmpty()) {
+                    edit.putString("llm_key", enc)
+                    if (origin.isNotEmpty()) edit.putString(KEY_LLM_KEY_ORIGIN, origin)
+                }
+                if (!edit.commit()) {
+                    Log.w(TAG, "writeLlmJson 中止：llm.json 明文 key 提交 prefs 失败，拒绝覆盖原文件")
+                    return@synchronized false
+                }
+            }
+        }
+        val localCfg = resolveLocalConfigFrom(prefs, existing, resolvedApis)
+        val api: String
+        val model: String
+        if (localCfg.hasExplicitHttpApis) {
+            if (localCfg.httpApis.isEmpty()) {
+                api = ""
+                model = ""
+            } else {
+                val primaryHttp = findHttpApi(localCfg.httpApis, localCfg.provider)
+                    ?: if (httpIdOf(localCfg.provider) == null) localCfg.httpApis.firstOrNull() else null
+                api = primaryHttp?.api.orEmpty()
+                model = primaryHttp?.model?.ifBlank { "deepseek-chat" }.orEmpty()
+            }
+        } else {
+            api = ctx.llmApi
+            model = ctx.llmModel.ifBlank { "deepseek-chat" }
+        }
 
         val o = mergeLlmJsonBase(existing, api = api, provider = localCfg.provider)
             // 多 HTTP API 配置（不含 key，key 仅走 SecureStore + 内存 pushRuntimeConfig）

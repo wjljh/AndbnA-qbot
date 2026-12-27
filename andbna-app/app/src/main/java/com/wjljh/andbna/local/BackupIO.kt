@@ -434,10 +434,15 @@ object BackupIO {
             return Result(false, "导入中止：自动备份失败（" + why + "），现有数据未改动")
         }
         log("已备份现有数据到 files/" + auto.name + "/")
-        // 内存中暂存导入前密文 Key（绝不写进备份磁盘），用于导入失败回滚时恢复被跨域名导入解绑的原 Key
+        // 内存中暂存导入前所有受管密文 Key 与 origin 侧车（绝不写进备份磁盘），
+        // 用于导入失败回滚时精确恢复被跨域/替换解绑或移除的密钥与缺键状态
         val sp = ctx.getSharedPreferences("andbna_local", Context.MODE_PRIVATE)
-        val prevHasLlmKey = sp.contains("llm_key")
-        val prevRawLlmKey = if (prevHasLlmKey) sp.getString("llm_key", null) else null
+        val prevSecretSnapshot = LinkedHashMap<String, String?>()
+        for ((k, v) in sp.all) {
+            if (isManagedSecretOrOriginKey(k)) {
+                prevSecretSnapshot[k] = v as? String
+            }
+        }
         try {
             writeAll(ctx, plan, replace)
         } catch (e: Throwable) {
@@ -445,10 +450,19 @@ object BackupIO {
             val rolled = rollback(ctx, auto)
             runCatching {
                 val edit = sp.edit()
-                if (prevHasLlmKey && prevRawLlmKey != null) {
-                    edit.putString("llm_key", prevRawLlmKey)
-                } else {
-                    edit.remove("llm_key")
+                // 先移除本次导入期间新增或残留的受管密钥/origin 键，恢复原缺键态
+                for (k in sp.all.keys) {
+                    if (isManagedSecretOrOriginKey(k) && k !in prevSecretSnapshot) {
+                        edit.remove(k)
+                    }
+                }
+                // 再逐键恢复导入前密文与 origin 侧车
+                for ((k, rawVal) in prevSecretSnapshot) {
+                    if (rawVal != null) {
+                        edit.putString(k, rawVal)
+                    } else {
+                        edit.remove(k)
+                    }
                 }
                 edit.commit()
             }
@@ -623,33 +637,230 @@ object BackupIO {
         )
     }
 
+    private fun isManagedSecretOrOriginKey(k: String): Boolean =
+        k == "llm_key" ||
+            k == BotStore.KEY_LLM_KEY_ORIGIN ||
+            k.startsWith(BotStore.HTTP_KEY_PREF_PREFIX) ||
+            k.startsWith(BotStore.HTTP_ORIGIN_PREF_PREFIX)
+
+    private fun parseBackupBool(raw: Any?): Boolean? = when (raw) {
+        is Boolean -> raw
+        is Int -> when (raw) {
+            1 -> true
+            0 -> false
+            else -> null
+        }
+        is Long -> when (raw) {
+            1L -> true
+            0L -> false
+            else -> null
+        }
+        is String -> when (raw.trim().lowercase(Locale.US)) {
+            "1", "true", "on", "yes" -> true
+            "0", "false", "off", "no" -> false
+            else -> null
+        }
+        else -> null
+    }
+
+    private fun parsePositiveContextWindow(raw: Any?): Int? = when (raw) {
+        is Int -> raw.takeIf { it > 0 }
+        is Long -> raw.takeIf { it in 1L..Int.MAX_VALUE.toLong() }?.toInt()
+        is Double -> if (raw.isFinite() && raw % 1.0 == 0.0 && raw >= 1.0 && raw <= Int.MAX_VALUE) raw.toInt() else null
+        is Float -> if (raw.isFinite() && raw % 1.0f == 0.0f && raw >= 1.0f && raw <= Int.MAX_VALUE) raw.toInt() else null
+        is String -> {
+            val s = raw.trim()
+            if (s.matches(Regex("^\\d+$"))) s.toIntOrNull()?.takeIf { it > 0 } else null
+        }
+        else -> null
+    }
+
+    /**
+     * 导入替换 HTTP API 列表并严格执行 origin 绑定校验与残留密钥清理：
+     * - 同 id 仅在原配置存在且 origin 严格一致时保留密钥并补全 origin 绑定；
+     * - 新 id、异源变更或非法地址一律清理对应密钥与 origin 绑定；
+     * - 从列表中移除的 id 以及任意孤儿 http_api_key_* / http_api_origin_* 一并清理；
+     * - 旧全局 llm_key 若与新首条 HTTP API 非同源或列表清空，同步清理防止 http-1 回读复活。
+     */
+    private fun applyImportedHttpApis(
+        ctx: Context,
+        importedApis: List<HttpApiConfig>,
+        prevApis: List<HttpApiConfig>,
+        legacyApiFallbackForOrigin: String = "",
+    ): Boolean {
+        val sp = ctx.getSharedPreferences("andbna_local", Context.MODE_PRIVATE)
+        val prevById = prevApis.associateBy { it.id }
+        val importedIds = importedApis.map { it.id }.toSet()
+        var keyUnbound = false
+
+        val prevLlmKeyRaw = sp.getString("llm_key", "").orEmpty()
+        val prevLlmKeyOrigin = sp.getString(BotStore.KEY_LLM_KEY_ORIGIN, "").orEmpty().trim()
+            .ifEmpty { BotStore.extractOrigin(sp.getString("llm_api", "")).orEmpty() }
+            .ifEmpty { BotStore.extractOrigin(legacyApiFallbackForOrigin).orEmpty() }
+
+        // ① 校验所有导入条目的同源复用条件
+        importedApis.forEach { next ->
+            val prev = prevById[next.id]
+            val keyPref = BotStore.httpKeyPrefName(next.id)
+            val originPref = BotStore.httpKeyOriginPrefName(next.id)
+            val rawKey = sp.getString(keyPref, "").orEmpty()
+            val storedOrigin = sp.getString(originPref, "").orEmpty().trim()
+            val nextOrigin = BotStore.extractOrigin(next.api)
+            val effectivePrevOrigin = storedOrigin.ifEmpty { BotStore.extractOrigin(prev?.api).orEmpty() }
+            val canKeepKey = prev != null &&
+                nextOrigin != null &&
+                effectivePrevOrigin.isNotEmpty() &&
+                effectivePrevOrigin == nextOrigin
+
+            if (!canKeepKey) {
+                if (rawKey.isNotEmpty()) {
+                    keyUnbound = true
+                }
+                BotStore.deleteHttpApiKey(ctx, next.id)
+                if (next.id == "http-1" && prevLlmKeyRaw.isNotEmpty()) {
+                    val llmOriginMatches = nextOrigin != null &&
+                        prevLlmKeyOrigin.isNotEmpty() &&
+                        prevLlmKeyOrigin == nextOrigin
+                    if (!llmOriginMatches) {
+                        sp.edit()
+                            .remove("llm_key")
+                            .remove(BotStore.KEY_LLM_KEY_ORIGIN)
+                            .commit()
+                        keyUnbound = true
+                    }
+                }
+            } else if (rawKey.isNotEmpty() && storedOrigin.isEmpty()) {
+                sp.edit().putString(originPref, nextOrigin).commit()
+            }
+        }
+
+        // ② 同步清理所有被移除 id 及历史孤儿 http_api_key_* / http_api_origin_*
+        val removedIds = LinkedHashSet<String>()
+        prevById.keys.filter { it !in importedIds }.forEach { removedIds.add(it) }
+        for (prefName in sp.all.keys) {
+            when {
+                prefName.startsWith(BotStore.HTTP_KEY_PREF_PREFIX) -> {
+                    val id = prefName.removePrefix(BotStore.HTTP_KEY_PREF_PREFIX)
+                    if (id !in importedIds) removedIds.add(id)
+                }
+                prefName.startsWith(BotStore.HTTP_ORIGIN_PREF_PREFIX) -> {
+                    val id = prefName.removePrefix(BotStore.HTTP_ORIGIN_PREF_PREFIX)
+                    if (id !in importedIds) removedIds.add(id)
+                }
+            }
+        }
+        removedIds.forEach { removedId ->
+            val keyPref = BotStore.httpKeyPrefName(removedId)
+            if (sp.getString(keyPref, "").orEmpty().isNotEmpty()) {
+                keyUnbound = true
+            }
+            BotStore.deleteHttpApiKey(ctx, removedId)
+        }
+
+        // ③ 校验旧全局 llm_key 与导入后首条 HTTP API 是否同源（异源或空表一律清理）
+        val firstNext = importedApis.firstOrNull()
+        val firstNextOrigin = BotStore.extractOrigin(firstNext?.api)
+        if (prevLlmKeyRaw.isNotEmpty()) {
+            val keepLegacy = firstNext != null &&
+                firstNextOrigin != null &&
+                prevLlmKeyOrigin.isNotEmpty() &&
+                prevLlmKeyOrigin == firstNextOrigin
+            if (!keepLegacy) {
+                sp.edit()
+                    .remove("llm_key")
+                    .remove(BotStore.KEY_LLM_KEY_ORIGIN)
+                    .commit()
+                keyUnbound = true
+            }
+        }
+
+        if (!BotStore.saveHttpApis(ctx, importedApis)) {
+            throw IOException("写入 HTTP API 列表失败")
+        }
+        return keyUnbound
+    }
+
     private fun applyGlobal(ctx: Context, g: JSONObject) {
         g.optJSONObject("llm")?.let { l ->
             var keyUnbound = false
+            var httpApisHandled = false
+            var importedHttpNonEmpty = false
+
             if (l.has("http_apis")) {
                 val rawApis = l.opt("http_apis")
                 if (rawApis is JSONArray) {
-                    val prevById = BotStore.loadHttpApis(ctx).associateBy { it.id }
+                    val prevApis = BotStore.loadHttpApis(ctx)
                     val importedApis = BotStore.parseHttpApisJson(rawApis)
-                    // 同 id 且接口域名变化时解绑该 id 的本机加密 Key，防止密钥发往新域名
-                    importedApis.forEach { next ->
-                        val prev = prevById[next.id]
-                        if (prev != null && next.api.isNotEmpty() && !BotStore.sameOrigin(prev.api, next.api)) {
-                            BotStore.writeHttpApiKey(ctx, next.id, "", allowClearBroken = true)
-                            keyUnbound = true
-                        }
+                    if (applyImportedHttpApis(ctx, importedApis, prevApis, legacyApiFallbackForOrigin = ctx.llmApi)) {
+                        keyUnbound = true
                     }
-                    BotStore.saveHttpApis(ctx, importedApis)
+                    httpApisHandled = true
+                    importedHttpNonEmpty = importedApis.isNotEmpty()
                 } else {
                     log("导入忽略非法 http_apis 字段（保留现有值）")
                 }
+            } else if (l.has("api") || l.has("model")) {
+                // 旧版备份（如 2.9.0：仅带 api/model、无 http_apis）：显式转换成 HTTP API 条目覆盖，
+                // 避免设备上已有的 http_apis 屏蔽旧备份的新地址/新模型（同时严格执行异源解绑 Key 规则）
+                val rawApi = if (l.has("api")) l.opt("api") else null
+                val rawModel = if (l.has("model")) l.opt("model") else null
+                val nextApiStr = if (l.has("api")) rawApi as? String else null
+                val nextModelStr = if (l.has("model")) rawModel as? String else null
+                val validApi = l.has("api") && nextApiStr != null
+                val validModel = l.has("model") && nextModelStr != null
+                if (l.has("api") && !validApi) {
+                    log("导入忽略非法 api 字段（保留现有值）")
+                }
+                if (l.has("model") && !validModel) {
+                    log("导入忽略非法 model 字段（保留现有值）")
+                }
+                if (validApi || validModel) {
+                    val prevApis = BotStore.loadHttpApis(ctx)
+                    val prevHttp1 = prevApis.firstOrNull { it.id == "http-1" }
+                    val nextApi = nextApiStr?.trim() ?: (prevHttp1?.api ?: ctx.llmApi)
+                    val nextModel = nextModelStr?.trim() ?: (prevHttp1?.model ?: ctx.llmModel)
+                    val convertedApis = if (nextApi.isBlank() && nextModel.isBlank()) {
+                        emptyList()
+                    } else {
+                        listOf(
+                            HttpApiConfig(
+                                id = "http-1",
+                                name = "HTTP API-1",
+                                api = nextApi,
+                                model = nextModel.ifBlank { "deepseek-chat" },
+                            )
+                        )
+                    }
+                    if (applyImportedHttpApis(ctx, convertedApis, prevApis, legacyApiFallbackForOrigin = ctx.llmApi)) {
+                        keyUnbound = true
+                    }
+                    httpApisHandled = true
+                    importedHttpNonEmpty = convertedApis.isNotEmpty()
+                    if (!l.has("provider")) {
+                        ctx.llmProvider = if (convertedApis.isNotEmpty()) {
+                            BotStore.httpSourceValue("http-1")
+                        } else {
+                            BotStore.DEFAULT_LLM_PROVIDER
+                        }
+                    }
+                    log("旧格式备份已转换为 HTTP API 配置覆盖（${convertedApis.size} 条）")
+                }
             }
+
+            val currentApis = BotStore.loadHttpApis(ctx)
+            var importedProvider: String? = null
+            var importedJudgeProvider: String? = null
+            var importedSummaryProvider: String? = null
+            var importedSearchProvider: String? = null
+
             // provider / local_model / local_timeout_sec 严格类型与范围校验，非法值不覆盖现有配置
             if (l.has("provider")) {
                 val rawProvider = l.opt("provider")
                 val cleanProvider = (rawProvider as? String)?.trim()?.lowercase(Locale.US)
                 if (isValidImportProvider(cleanProvider)) {
-                    ctx.llmProvider = cleanProvider!!
+                    val resolved = BotStore.normalizeLlmProvider(cleanProvider, currentApis)
+                    ctx.llmProvider = resolved
+                    importedProvider = resolved
                 } else {
                     log("导入忽略非法 provider 字段（保留现有值）")
                 }
@@ -723,7 +934,9 @@ object BackupIO {
             if (l.has("judge_provider")) {
                 val clean = (l.opt("judge_provider") as? String)?.trim()?.lowercase(Locale.US)
                 if (isValidImportSlotProvider(clean)) {
-                    ctx.judgeProvider = clean!!
+                    val resolved = BotStore.normalizeSlotProvider(clean, allowLocal = true, currentApis)
+                    ctx.judgeProvider = resolved
+                    importedJudgeProvider = resolved
                 } else {
                     log("导入忽略非法 judge_provider 字段（保留现有值）")
                 }
@@ -731,7 +944,9 @@ object BackupIO {
             if (l.has("summary_provider")) {
                 val clean = (l.opt("summary_provider") as? String)?.trim()?.lowercase(Locale.US)
                 if (isValidImportSlotProvider(clean)) {
-                    ctx.summaryProvider = clean!!
+                    val resolved = BotStore.normalizeSlotProvider(clean, allowLocal = true, currentApis)
+                    ctx.summaryProvider = resolved
+                    importedSummaryProvider = resolved
                 } else {
                     log("导入忽略非法 summary_provider 字段（保留现有值）")
                 }
@@ -739,7 +954,9 @@ object BackupIO {
             if (l.has("search_llm_provider")) {
                 val clean = (l.opt("search_llm_provider") as? String)?.trim()?.lowercase(Locale.US)
                 if (isValidImportSlotProvider(clean)) {
-                    ctx.searchLlmProvider = clean!!
+                    val resolved = BotStore.normalizeSlotProvider(clean, allowLocal = true, currentApis)
+                    ctx.searchLlmProvider = resolved
+                    importedSearchProvider = resolved
                 } else {
                     log("导入忽略非法 search_llm_provider 字段（保留现有值）")
                 }
@@ -747,10 +964,26 @@ object BackupIO {
             if (l.has("vision_provider")) {
                 val clean = (l.opt("vision_provider") as? String)?.trim()?.lowercase(Locale.US)
                 if (isValidImportSlotProvider(clean)) {
-                    ctx.visionProvider = BotStore.normalizeSlotProvider(clean, allowLocal = false)
+                    ctx.visionProvider = BotStore.normalizeSlotProvider(clean, allowLocal = false, currentApis)
                 } else {
                     log("导入忽略非法 vision_provider 字段（保留现有值）")
                 }
+            }
+            // 三路开关缺键迁移一致：旧备份未含 enabled_* 字段但明确配置了对应来源时自动启用该路开关
+            val importedSources = listOfNotNull(
+                importedProvider,
+                importedJudgeProvider,
+                importedSummaryProvider,
+                importedSearchProvider,
+            )
+            if (!l.has("enabled_http") && (importedHttpNonEmpty || importedSources.any { BotStore.isHttpSource(it) })) {
+                ctx.enabledHttp = true
+            }
+            if (!l.has("enabled_codex_local") && importedSources.any { it == LocalCliRunner.PROVIDER_CODEX }) {
+                ctx.enabledCodexLocal = true
+            }
+            if (!l.has("enabled_agy_local") && importedSources.any { it == LocalCliRunner.PROVIDER_AGY }) {
+                ctx.enabledAgyLocal = true
             }
             if (l.has("local_quota_limit_percent")) {
                 val parsed = BotStore.parseStrictQuotaLimitPercent(l.opt("local_quota_limit_percent"))
@@ -760,28 +993,31 @@ object BackupIO {
                     log("导入忽略非法 local_quota_limit_percent 字段（要求 0~100 整数，保留现有值）")
                 }
             }
-            if (l.has("api")) {
-                val rawApi = l.opt("api")
-                if (rawApi is String) {
-                    val prevApi = ctx.llmApi
-                    val nextApi = rawApi.trim()
-                    val originChanged = nextApi.isNotEmpty() && !BotStore.sameOrigin(prevApi, nextApi)
-                    ctx.llmApi = nextApi
-                    if (originChanged) {
-                        val sp = ctx.getSharedPreferences("andbna_local", Context.MODE_PRIVATE)
-                        if (sp.getString("llm_key", "").orEmpty().isNotEmpty()) {
-                            SecureStore.writePref(sp, "llm_key", "", allowClearBroken = true)
-                            keyUnbound = true
-                            log("导入变更了接口域名，已解除本机 API Key 绑定（需重新填写）")
+            if (!httpApisHandled) {
+                if (l.has("api")) {
+                    val rawApi = l.opt("api")
+                    if (rawApi is String) {
+                        val prevApi = ctx.llmApi
+                        val nextApi = rawApi.trim()
+                        val originChanged = nextApi.isNotEmpty() && !BotStore.sameOrigin(prevApi, nextApi)
+                        ctx.llmApi = nextApi
+                        if (originChanged) {
+                            val sp = ctx.getSharedPreferences("andbna_local", Context.MODE_PRIVATE)
+                            if (sp.getString("llm_key", "").orEmpty().isNotEmpty()) {
+                                SecureStore.writePref(sp, "llm_key", "", allowClearBroken = true)
+                                sp.edit().remove(BotStore.KEY_LLM_KEY_ORIGIN).commit()
+                                keyUnbound = true
+                                log("导入变更了接口域名，已解除本机 API Key 绑定（需重新填写）")
+                            }
                         }
+                    } else {
+                        log("导入忽略非法 api 字段（保留现有值）")
                     }
-                } else {
-                    log("导入忽略非法 api 字段（保留现有值）")
                 }
-            }
-            if (l.has("model")) {
-                val rawModel = l.opt("model")
-                if (rawModel is String) ctx.llmModel = rawModel
+                if (l.has("model")) {
+                    val rawModel = l.opt("model")
+                    if (rawModel is String) ctx.llmModel = rawModel
+                }
             }
             if (l.has("vision_model")) {
                 val rawVision = l.opt("vision_model")
@@ -792,7 +1028,7 @@ object BackupIO {
                 val rawEffort = l.opt("reasoning_effort")
                 if (rawEffort is String) ctx.llmReasoningEffort = rawEffort
             }
-            // 槽位模型键：缺键不覆盖，非法类型忽略
+            // 槽位模型键与开关：全部 has() 保护，缺键保留设备现有值，非法类型忽略
             val old = !l.has("judge_model") && !l.has("summary_model") &&
                 !l.has("search_model") && !l.has("context_window") && !l.has("web_search_enabled")
             if (l.has("judge_model")) {
@@ -810,11 +1046,38 @@ object BackupIO {
                 if (rawSearch is String) ctx.llmSearchModel = rawSearch
                 else log("导入忽略非法 search_model 字段（保留现有值）")
             }
-            ctx.llmContextWindow = l.optString("context_window", DEFAULT_CONTEXT_WINDOW)
-            // 旧备份没有这两个键：按默认值（偏积极 / 名字命中即回）写，不报错
-            ctx.llmJudgeLevel = l.optString("judge_level", "normal")
-            ctx.nameHitAsCall = l.optString("name_hit_as_call", "1").trim() != "0"
-            ctx.webSearchEnabled = truthy(l.optString("web_search_enabled", "true"), true)
+            if (l.has("context_window")) {
+                val parsedWin = parsePositiveContextWindow(l.opt("context_window"))
+                if (parsedWin != null) {
+                    ctx.llmContextWindow = parsedWin.toString()
+                } else {
+                    log("导入忽略非法 context_window 字段（保留现有值）")
+                }
+            }
+            if (l.has("judge_level")) {
+                val rawLevel = (l.opt("judge_level") as? String)?.trim()?.lowercase(Locale.US)
+                if (rawLevel in setOf("conservative", "normal", "eager")) {
+                    ctx.llmJudgeLevel = rawLevel!!
+                } else {
+                    log("导入忽略非法 judge_level 字段（保留现有值）")
+                }
+            }
+            if (l.has("name_hit_as_call")) {
+                val parsedNameHit = parseBackupBool(l.opt("name_hit_as_call"))
+                if (parsedNameHit != null) {
+                    ctx.nameHitAsCall = parsedNameHit
+                } else {
+                    log("导入忽略非法 name_hit_as_call 字段（保留现有值）")
+                }
+            }
+            if (l.has("web_search_enabled")) {
+                val parsedWeb = parseBackupBool(l.opt("web_search_enabled"))
+                if (parsedWeb != null) {
+                    ctx.webSearchEnabled = parsedWeb
+                } else {
+                    log("导入忽略非法 web_search_enabled 字段（保留现有值）")
+                }
+            }
             log(
                 "模型配置已写入：" + ctx.llmApi + " / " + ctx.llmModel +
                     "（判定 " + ctx.llmJudgeModel.ifBlank { "同主模型" } +
@@ -824,8 +1087,8 @@ object BackupIO {
                     (if (ctx.nameHitAsCall) "（名字命中即回）" else "（名字不算被叫）") +
                     " / 窗口 " + ctx.llmContextWindow +
                     " / 联网 " + (if (ctx.webSearchEnabled) "开" else "关") +
-                    (if (old) "；旧备份缺部分槽位键，已保留现有值或按默认处理" else "") +
-                    (if (keyUnbound) "；接口域名变化，本机 Key 已解绑" else "；Key 不在备份里，没有改动") +
+                    (if (old) "；旧备份缺部分槽位/开关键，已保留设备现有值" else "") +
+                    (if (keyUnbound) "；接口域名变化或配置移除，相关本机 Key 已解绑" else "；Key 不在备份里，没有改动") +
                     "）"
             )
         }
@@ -1007,10 +1270,7 @@ object BackupIO {
                     if (ps.isNull("local_timeout_sec")) {
                         edit.remove("local_timeout_sec")
                     } else {
-                        val raw = ps.opt("local_timeout_sec")
-                        val sec = BotStore.parseStrictLocalTimeout(raw)
-                            ?: (raw as? String)?.trim()?.toIntOrNull()
-                                ?.takeIf { it in BotStore.MIN_LOCAL_TIMEOUT_SEC..BotStore.MAX_LOCAL_TIMEOUT_SEC }
+                        val sec = BotStore.parseStrictLocalTimeout(ps.opt("local_timeout_sec"))
                         if (sec != null) edit.putString("local_timeout_sec", sec.toString())
                     }
                 }
@@ -1046,10 +1306,7 @@ object BackupIO {
                     if (ps.isNull("local_quota_limit_percent")) {
                         edit.remove("local_quota_limit_percent")
                     } else {
-                        val raw = ps.opt("local_quota_limit_percent")
-                        val pct = BotStore.parseStrictQuotaLimitPercent(raw)
-                            ?: (raw as? String)?.trim()?.toIntOrNull()
-                                ?.takeIf { it in BotStore.MIN_LOCAL_QUOTA_LIMIT_PERCENT..BotStore.MAX_LOCAL_QUOTA_LIMIT_PERCENT }
+                        val pct = BotStore.parseStrictQuotaLimitPercent(ps.opt("local_quota_limit_percent"))
                         if (pct != null) edit.putString("local_quota_limit_percent", pct.toString())
                     }
                 }

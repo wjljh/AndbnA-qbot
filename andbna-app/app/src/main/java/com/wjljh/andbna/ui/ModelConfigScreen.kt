@@ -44,6 +44,7 @@ import com.wjljh.andbna.ui.component.PanelIcons
 import com.wjljh.andbna.ui.component.PanelPillRow
 import com.wjljh.andbna.ui.component.PanelPrimaryButton
 import com.wjljh.andbna.ui.component.PanelSecondaryButton
+import com.wjljh.andbna.ui.component.PanelTokens
 import com.wjljh.andbna.ui.component.PrefArrowRow
 import com.wjljh.andbna.ui.component.PrefBasicRow
 import com.wjljh.andbna.ui.component.PrefCardContent
@@ -189,11 +190,11 @@ fun ModelConfigScreen(
         if (agyOn) add(LocalCliRunner.PROVIDER_AGY)
     }
 
-    // 首次进入加载全部配置（含自动旧配置迁移）
+    // 首次进入加载全部配置（含自动旧配置迁移）；保留任何已删除/失效的来源引用，不静默改绑
     LaunchedEffect(Unit) {
         val loaded = withContext(Dispatchers.IO) {
             val eff = BotStore.readEffectiveLocalConfig(ctx)
-            val keyMap = eff.httpApis.associate { it.id to BotStore.readHttpApiKeyState(ctx, it.id) }
+            val keyMap = eff.httpApis.associate { it.id to BotStore.readHttpApiKeyState(ctx, it.id, it.api) }
             val authRaw = ModelPrefs.read(ctx, "search_auth")
             LoadedModelConfig(eff, keyMap, authRaw)
         }
@@ -204,23 +205,16 @@ fun ModelConfigScreen(
         if (!nextHttp && !nextCodex && !nextAgy) {
             nextHttp = true
         }
-        val enabledKeys = buildEnabledSourceKeys(nextHttp, nextCodex, nextAgy, eff.httpApis)
-        val enabledSet = enabledKeys.toSet()
-        val nextMain = when {
-            eff.provider in enabledSet -> eff.provider
-            enabledKeys.isNotEmpty() -> enabledKeys.first()
-            else -> BotStore.DEFAULT_LLM_PROVIDER
-        }
         httpApis = eff.httpApis
         httpKeyStates = loaded.httpKeyStates
         enabledHttp = nextHttp
         enabledCodexLocal = nextCodex
         enabledAgyLocal = nextAgy
-        llmProvider = nextMain
-        judgeProvider = sanitizeSlotForEnabled(eff.judgeProvider, enabledSet, allowLocal = true, eff.httpApis)
-        summaryProvider = sanitizeSlotForEnabled(eff.summaryProvider, enabledSet, allowLocal = true, eff.httpApis)
-        searchLlmProvider = sanitizeSlotForEnabled(eff.searchLlmProvider, enabledSet, allowLocal = true, eff.httpApis)
-        visionProvider = sanitizeSlotForEnabled(eff.visionProvider, enabledSet, allowLocal = false, eff.httpApis)
+        llmProvider = eff.provider
+        judgeProvider = eff.judgeProvider
+        summaryProvider = eff.summaryProvider
+        searchLlmProvider = eff.searchLlmProvider
+        visionProvider = eff.visionProvider
         localQuotaLimitPercent = eff.localQuotaLimitPercent.toString()
         localModel = eff.localModel
         localModelCodex = eff.localModelCodex
@@ -232,25 +226,16 @@ fun ModelConfigScreen(
         configLoaded = true
     }
 
-    // 新建/编辑/删除 HTTP API 返回后刷新列表与当前来源校验
+    // 新建/编辑/删除 HTTP API 返回后刷新列表（保留原来源引用，不静默改绑）
     LaunchedEffect(httpApisRev) {
         if (httpApisRev == 0) return@LaunchedEffect
         val (apis, keys) = withContext(Dispatchers.IO) {
             val list = BotStore.loadHttpApis(ctx)
-            val map = list.associate { it.id to BotStore.readHttpApiKeyState(ctx, it.id) }
+            val map = list.associate { it.id to BotStore.readHttpApiKeyState(ctx, it.id, it.api) }
             list to map
         }
         httpApis = apis
         httpKeyStates = keys
-        val enabledKeys = buildEnabledSourceKeys(enabledHttp, enabledCodexLocal, enabledAgyLocal, apis)
-        val enabledSet = enabledKeys.toSet()
-        if (llmProvider !in enabledSet) {
-            llmProvider = enabledKeys.firstOrNull() ?: BotStore.DEFAULT_LLM_PROVIDER
-        }
-        judgeProvider = sanitizeSlotForEnabled(judgeProvider, enabledSet, allowLocal = true, apis)
-        summaryProvider = sanitizeSlotForEnabled(summaryProvider, enabledSet, allowLocal = true, apis)
-        searchLlmProvider = sanitizeSlotForEnabled(searchLlmProvider, enabledSet, allowLocal = true, apis)
-        visionProvider = sanitizeSlotForEnabled(visionProvider, enabledSet, allowLocal = false, apis)
     }
 
     // 探测本地 CLI 安装与登录态
@@ -551,10 +536,14 @@ fun ModelConfigScreen(
                 // ① 模型来源卡片：三路总开关 + 状态 + 模型拓展入口
                 val readyHttpCount = httpApis.count { item ->
                     val st = httpKeyStates[item.id]
-                    item.api.isNotBlank() && (st?.plain?.isNotBlank() == true || st?.broken == true)
+                    item.api.isNotBlank() && st?.plain?.isNotBlank() == true
+                }
+                val brokenHttpCount = httpApis.count { item ->
+                    httpKeyStates[item.id]?.broken == true
                 }
                 val httpStatusSubtitle = when {
                     httpApis.isEmpty() -> "未配置（请先新建 HTTP API）"
+                    brokenHttpCount > 0 -> "共 ${httpApis.size} 个（${readyHttpCount} 个可用，${brokenHttpCount} 个密钥损坏需重填）"
                     readyHttpCount == httpApis.size -> "已配置 ${httpApis.size} 个"
                     else -> "共 ${httpApis.size} 个（${readyHttpCount} 个可用）"
                 }
@@ -601,7 +590,7 @@ fun ModelConfigScreen(
                             if (index > 0) PrefDivider()
                             val st = httpKeyStates[item.id]
                             val keySuffix = when {
-                                st?.broken == true -> " · 密钥异常"
+                                st?.broken == true -> " · 密钥损坏，需重填"
                                 st?.plain.isNullOrBlank() -> " · 未填 Key"
                                 else -> ""
                             }
@@ -627,28 +616,56 @@ fun ModelConfigScreen(
                     }
                 }
 
-                // ③ 来源分配：主回复 + 4 个槽位（HTTP 按各个配置名字列出；识图不给本地选项）
-                val mainSourceLabels = enabledSourceKeys.map { BotStore.sourceDisplayName(it, httpApis) }
-                val mainSourceIndex = enabledSourceKeys.indexOf(llmProvider).coerceAtLeast(0)
+                // ③ 来源分配：主回复 + 4 个槽位（HTTP 按各个配置名字列出；识图不给本地选项；失效引用保留并提示修复）
+                val mainOpts = buildMainSourceOptions(enabledSourceKeys, llmProvider, httpApis)
+                val mainSourceIndex = mainOpts.indexOfFirst { it.value == llmProvider }.coerceAtLeast(0)
 
-                val generalSlotKeys = buildList {
-                    add(BotStore.SLOT_PROVIDER_INHERIT)
-                    addAll(enabledSourceKeys)
-                    add(BotStore.SLOT_PROVIDER_OFF)
-                }
-                val generalSlotLabels = generalSlotKeys.map { slotProviderLabel(it, httpApis) }
-
-                val visionSlotKeys = buildList {
+                val judgeOpts = buildSlotSourceOptions(
+                    baseKeys = buildList {
+                        add(BotStore.SLOT_PROVIDER_INHERIT)
+                        addAll(enabledSourceKeys)
+                        add(BotStore.SLOT_PROVIDER_OFF)
+                    },
+                    current = judgeProvider,
+                    apis = httpApis,
+                )
+                val summaryOpts = buildSlotSourceOptions(
+                    baseKeys = buildList {
+                        add(BotStore.SLOT_PROVIDER_INHERIT)
+                        addAll(enabledSourceKeys)
+                        add(BotStore.SLOT_PROVIDER_OFF)
+                    },
+                    current = summaryProvider,
+                    apis = httpApis,
+                )
+                val searchOpts = buildSlotSourceOptions(
+                    baseKeys = buildList {
+                        add(BotStore.SLOT_PROVIDER_INHERIT)
+                        addAll(enabledSourceKeys)
+                        add(BotStore.SLOT_PROVIDER_OFF)
+                    },
+                    current = searchLlmProvider,
+                    apis = httpApis,
+                )
+                val visionBaseKeys = buildList {
                     add(BotStore.SLOT_PROVIDER_INHERIT)
                     if (enabledHttp) {
                         httpApis.forEach { add(BotStore.httpSourceValue(it.id)) }
                     }
                     add(BotStore.SLOT_PROVIDER_OFF)
                 }
-                val visionSlotLabels = visionSlotKeys.map { slotProviderLabel(it, httpApis) }
+                val visionOpts = buildSlotSourceOptions(
+                    baseKeys = visionBaseKeys,
+                    current = visionProvider,
+                    apis = httpApis,
+                )
+
+                val anyInvalidRef = listOf(mainOpts, judgeOpts, summaryOpts, searchOpts, visionOpts)
+                    .any { list -> list.any { it.invalid } }
+                val enabledSet = enabledSourceKeys.toSet()
 
                 PrefSection(title = "来源分配") {
-                    if (enabledSourceKeys.isEmpty()) {
+                    if (mainOpts.isEmpty()) {
                         PrefBasicRow(
                             title = "主回复来源",
                             summary = "暂无可用来源：请先新建 HTTP API 或启用本地来源",
@@ -657,11 +674,15 @@ fun ModelConfigScreen(
                     } else {
                         PrefDropdownRow(
                             title = "主回复来源",
-                            summary = mainSourceSummary(llmProvider, httpApis),
-                            items = mainSourceLabels,
+                            summary = mainSourceSummary(llmProvider, httpApis, enabledSet),
+                            items = mainOpts.map { it.label },
+                            itemEnabled = mainOpts.map { it.enabled },
+                            itemSummaries = mainOpts.map { it.summary },
                             selectedIndex = mainSourceIndex,
                             onSelectedIndexChange = { i ->
-                                val picked = enabledSourceKeys[i]
+                                val pickedOpt = mainOpts.getOrNull(i) ?: return@PrefDropdownRow
+                                if (!pickedOpt.enabled) return@PrefDropdownRow
+                                val picked = pickedOpt.value
                                 llmProvider = picked
                                 if (BotStore.isLocalSource(picked)) {
                                     // 避免 codex / 反重力被判定/摘要/搜索-LLM 频繁调度：切到本地主回复时，
@@ -680,10 +701,10 @@ fun ModelConfigScreen(
                                         AppToast.show("本地 CLI 作主回复时，判定 / 摘要 / 搜索-LLM 需用 HTTP API 或关闭")
                                     } else {
                                         val auxLabel = BotStore.sourceDisplayName(auxDefault, httpApis)
-                                        AppToast.show("主回复已选「${mainSourceLabels[i]}」，判定 / 摘要 / 搜索-LLM 已默认切到「$auxLabel」，点保存才落盘")
+                                        AppToast.show("主回复已选「${pickedOpt.label}」，判定 / 摘要 / 搜索-LLM 已默认切到「$auxLabel」，点保存才落盘")
                                     }
                                 } else {
-                                    AppToast.show("主回复来源已选「${mainSourceLabels[i]}」，点保存才落盘")
+                                    AppToast.show("主回复来源已选「${pickedOpt.label}」，点保存才落盘")
                                 }
                             },
                         )
@@ -691,44 +712,66 @@ fun ModelConfigScreen(
                     PrefDivider()
                     PrefDropdownRow(
                         title = "判定来源",
-                        summary = slotProviderSummary(judgeProvider, llmProvider, allowLocal = true, httpApis),
-                        items = generalSlotLabels,
-                        selectedIndex = generalSlotKeys.indexOf(judgeProvider).coerceAtLeast(0),
+                        summary = slotProviderSummary(judgeProvider, llmProvider, allowLocal = true, httpApis, enabledSet),
+                        items = judgeOpts.map { it.label },
+                        itemEnabled = judgeOpts.map { it.enabled },
+                        itemSummaries = judgeOpts.map { it.summary },
+                        selectedIndex = judgeOpts.indexOfFirst { it.value == judgeProvider }.coerceAtLeast(0),
                         onSelectedIndexChange = { i ->
-                            judgeProvider = generalSlotKeys[i]
-                            AppToast.show("判定来源已选「${generalSlotLabels[i]}」，点保存才落盘")
+                            val pickedOpt = judgeOpts.getOrNull(i) ?: return@PrefDropdownRow
+                            if (!pickedOpt.enabled) return@PrefDropdownRow
+                            judgeProvider = pickedOpt.value
+                            AppToast.show("判定来源已选「${pickedOpt.label}」，点保存才落盘")
                         },
                     )
                     PrefDropdownRow(
                         title = "摘要来源",
-                        summary = slotProviderSummary(summaryProvider, llmProvider, allowLocal = true, httpApis),
-                        items = generalSlotLabels,
-                        selectedIndex = generalSlotKeys.indexOf(summaryProvider).coerceAtLeast(0),
+                        summary = slotProviderSummary(summaryProvider, llmProvider, allowLocal = true, httpApis, enabledSet),
+                        items = summaryOpts.map { it.label },
+                        itemEnabled = summaryOpts.map { it.enabled },
+                        itemSummaries = summaryOpts.map { it.summary },
+                        selectedIndex = summaryOpts.indexOfFirst { it.value == summaryProvider }.coerceAtLeast(0),
                         onSelectedIndexChange = { i ->
-                            summaryProvider = generalSlotKeys[i]
-                            AppToast.show("摘要来源已选「${generalSlotLabels[i]}」，点保存才落盘")
+                            val pickedOpt = summaryOpts.getOrNull(i) ?: return@PrefDropdownRow
+                            if (!pickedOpt.enabled) return@PrefDropdownRow
+                            summaryProvider = pickedOpt.value
+                            AppToast.show("摘要来源已选「${pickedOpt.label}」，点保存才落盘")
                         },
                     )
                     PrefDropdownRow(
                         title = "搜索-LLM 来源",
-                        summary = slotProviderSummary(searchLlmProvider, llmProvider, allowLocal = true, httpApis),
-                        items = generalSlotLabels,
-                        selectedIndex = generalSlotKeys.indexOf(searchLlmProvider).coerceAtLeast(0),
+                        summary = slotProviderSummary(searchLlmProvider, llmProvider, allowLocal = true, httpApis, enabledSet),
+                        items = searchOpts.map { it.label },
+                        itemEnabled = searchOpts.map { it.enabled },
+                        itemSummaries = searchOpts.map { it.summary },
+                        selectedIndex = searchOpts.indexOfFirst { it.value == searchLlmProvider }.coerceAtLeast(0),
                         onSelectedIndexChange = { i ->
-                            searchLlmProvider = generalSlotKeys[i]
-                            AppToast.show("搜索-LLM 来源已选「${generalSlotLabels[i]}」，点保存才落盘")
+                            val pickedOpt = searchOpts.getOrNull(i) ?: return@PrefDropdownRow
+                            if (!pickedOpt.enabled) return@PrefDropdownRow
+                            searchLlmProvider = pickedOpt.value
+                            AppToast.show("搜索-LLM 来源已选「${pickedOpt.label}」，点保存才落盘")
                         },
                     )
                     PrefDropdownRow(
                         title = "识图来源",
-                        summary = slotProviderSummary(visionProvider, llmProvider, allowLocal = false, httpApis),
-                        items = visionSlotLabels,
-                        selectedIndex = visionSlotKeys.indexOf(visionProvider).coerceAtLeast(0),
+                        summary = slotProviderSummary(visionProvider, llmProvider, allowLocal = false, httpApis, enabledSet),
+                        items = visionOpts.map { it.label },
+                        itemEnabled = visionOpts.map { it.enabled },
+                        itemSummaries = visionOpts.map { it.summary },
+                        selectedIndex = visionOpts.indexOfFirst { it.value == visionProvider }.coerceAtLeast(0),
                         onSelectedIndexChange = { i ->
-                            visionProvider = visionSlotKeys[i]
-                            AppToast.show("识图来源已选「${visionSlotLabels[i]}」，点保存才落盘")
+                            val pickedOpt = visionOpts.getOrNull(i) ?: return@PrefDropdownRow
+                            if (!pickedOpt.enabled) return@PrefDropdownRow
+                            visionProvider = pickedOpt.value
+                            AppToast.show("识图来源已选「${pickedOpt.label}」，点保存才落盘")
                         },
                     )
+                    if (anyInvalidRef) {
+                        PrefNote(
+                            text = "检测到失效或未启用的来源引用，已保留原配置不会自动改绑，请手动重新选择并保存。",
+                            color = PanelTokens.ErrorColor,
+                        )
+                    }
                     if (BotStore.isLocalSource(llmProvider)) {
                         val auxDefault = defaultAuxSlotForLocalMain(enabledHttp, httpApis, httpKeyStates)
                         PrefNote(
@@ -1125,7 +1168,7 @@ private fun HttpApiEditScreen(
             val all = BotStore.loadHttpApis(ctx)
             if (editId != null) {
                 val hit = all.firstOrNull { it.id == editId }
-                val ks = BotStore.readHttpApiKeyState(ctx, editId)
+                val ks = BotStore.readHttpApiKeyState(ctx, editId, hit?.api)
                 Triple(
                     hit ?: HttpApiConfig(editId, editId, "", ""),
                     ks,
@@ -1300,7 +1343,10 @@ private fun HttpApiEditScreen(
                     label = "API Key",
                 )
                 if (keyBroken && key.isBlank()) {
-                    PrefNote(text = "原密钥暂时解不开，留空保存将保留原密文")
+                    PrefNote(
+                        text = "原密钥损坏（暂时解不开），请重新填写 API Key；留空保存将保留原密文",
+                        color = PanelTokens.ErrorColor,
+                    )
                 }
                 PanelEllipsisField(
                     value = model,
@@ -1440,13 +1486,85 @@ private fun sourceGroupLabel(group: String): String = when (group) {
     else -> "HTTP API"
 }
 
-private fun mainSourceSummary(source: String, apis: List<HttpApiConfig>): String = when {
+private data class ModelSourceOption(
+    val value: String,
+    val label: String,
+    val summary: String? = null,
+    val enabled: Boolean = true,
+    val invalid: Boolean = false,
+)
+
+private fun invalidSourceSummary(src: String, apis: List<HttpApiConfig>): String = when {
+    BotStore.isHttpSource(src) && BotStore.findHttpApi(apis, src) == null ->
+        "原选 HTTP 配置已不存在，请重新选择"
+    else -> "原选来源当前未启用或不可用，请重新选择"
+}
+
+private fun buildMainSourceOptions(
+    enabledKeys: List<String>,
+    current: String,
+    apis: List<HttpApiConfig>,
+): List<ModelSourceOption> {
+    val out = enabledKeys.map { k ->
+        ModelSourceOption(
+            value = k,
+            label = BotStore.sourceDisplayName(k, apis),
+            enabled = true,
+        )
+    }.toMutableList()
+    if (current.isNotBlank() && out.none { it.value == current }) {
+        out.add(
+            ModelSourceOption(
+                value = current,
+                label = BotStore.sourceDisplayName(current, apis),
+                summary = invalidSourceSummary(current, apis),
+                enabled = false,
+                invalid = true,
+            )
+        )
+    }
+    return out
+}
+
+private fun buildSlotSourceOptions(
+    baseKeys: List<String>,
+    current: String,
+    apis: List<HttpApiConfig>,
+): List<ModelSourceOption> {
+    val out = baseKeys.map { k ->
+        ModelSourceOption(
+            value = k,
+            label = slotProviderLabel(k, apis),
+            enabled = true,
+        )
+    }.toMutableList()
+    if (current.isNotBlank() && out.none { it.value == current }) {
+        out.add(
+            ModelSourceOption(
+                value = current,
+                label = slotProviderLabel(current, apis),
+                summary = invalidSourceSummary(current, apis),
+                enabled = false,
+                invalid = true,
+            )
+        )
+    }
+    return out
+}
+
+private fun mainSourceSummary(
+    source: String,
+    apis: List<HttpApiConfig>,
+    enabledSet: Set<String>,
+): String = when {
+    source !in enabledSet ->
+        "失效引用（${BotStore.sourceDisplayName(source, apis)}），请手动重新选择修复"
     source == LocalCliRunner.PROVIDER_CODEX -> "使用手机内本地 Codex CLI"
     source == LocalCliRunner.PROVIDER_AGY -> "使用手机内本地 Antigravity CLI"
     BotStore.isHttpSource(source) -> {
         val hit = BotStore.findHttpApi(apis, source)
         if (hit != null) "${hit.model.ifBlank { "deepseek-chat" }} · ${hit.api.ifBlank { "未填地址" }}"
-        else "使用 OpenAI 兼容 HTTP 接口"
+        else "失效引用（${BotStore.sourceDisplayName(source, apis)}），请手动重新选择修复"
     }
     else -> "使用 OpenAI 兼容 HTTP 接口"
 }
@@ -1457,19 +1575,6 @@ private fun slotProviderLabel(v: String, apis: List<HttpApiConfig>): String = wh
     else -> BotStore.sourceDisplayName(v, apis)
 }
 
-private fun sanitizeSlotForEnabled(
-    slot: String,
-    enabled: Set<String>,
-    allowLocal: Boolean,
-    apis: List<HttpApiConfig>,
-): String {
-    val norm = BotStore.normalizeSlotProvider(slot, allowLocal, apis)
-    return when (norm) {
-        BotStore.SLOT_PROVIDER_INHERIT, BotStore.SLOT_PROVIDER_OFF -> norm
-        else -> if (norm in enabled) norm else BotStore.SLOT_PROVIDER_INHERIT
-    }
-}
-
 /** 主回复选本地 CLI 时，四个辅助槽位的默认非本地来源：优先第一个已启用且可用的 HTTP API，否则关闭。 */
 private fun defaultAuxSlotForLocalMain(
     enabledHttp: Boolean,
@@ -1478,8 +1583,7 @@ private fun defaultAuxSlotForLocalMain(
 ): String {
     if (!enabledHttp || apis.isEmpty()) return BotStore.SLOT_PROVIDER_OFF
     val usable = apis.firstOrNull { item ->
-        item.api.isNotBlank() &&
-            keyStates[item.id]?.let { it.plain.isNotBlank() || it.broken } == true
+        item.api.isNotBlank() && keyStates[item.id]?.plain?.isNotBlank() == true
     }
     val chosen = usable ?: apis.first()
     return BotStore.httpSourceValue(chosen.id)
@@ -1490,6 +1594,7 @@ private fun slotProviderSummary(
     main: String,
     allowLocal: Boolean,
     apis: List<HttpApiConfig>,
+    enabledSet: Set<String>,
 ): String = when (slot) {
     BotStore.SLOT_PROVIDER_INHERIT -> {
         if (BotStore.isLocalSource(main)) {
@@ -1503,7 +1608,13 @@ private fun slotProviderSummary(
         }
     }
     BotStore.SLOT_PROVIDER_OFF -> "已关闭该槽位"
-    else -> "独立使用 ${BotStore.sourceDisplayName(slot, apis)}"
+    else -> {
+        val valid = slot in enabledSet &&
+            (allowLocal || !BotStore.isLocalSource(slot)) &&
+            (!BotStore.isHttpSource(slot) || BotStore.findHttpApi(apis, slot) != null)
+        if (valid) "独立使用 ${BotStore.sourceDisplayName(slot, apis)}"
+        else "失效引用（${BotStore.sourceDisplayName(slot, apis)}），请手动重新选择修复"
+    }
 }
 
 /** IO 线程查询单个本地来源的安装与登录态，返回状态副标题。 */

@@ -678,11 +678,13 @@ object LocalAuthManager {
         LocalCliRunner.ensureProviderHomePrepared(rootfs, LocalCliRunner.PROVIDER_CODEX)
         val authFile = LocalCliRunner.codexAuthFile(rootfs)
         val hasAuthFile = authFile.isFile && authFile.length() > 0L
+        val hasLegacyResidual = LocalCliRunner.hasLegacyCodexAuthResidual(rootfs)
+        val legacyHint = if (hasLegacyResidual) "（检测到旧 /root/.codex/auth.json 残留，已忽略不会重新迁入）" else ""
 
         if (!LocalCliRunner.hasProotBinaries(ctx)) {
             val diag = if (hasAuthFile) "缺少 proot 原生库，无法校验登录状态（检测到 auth.json，仅诊断）"
             else "缺少 proot 原生库，无法校验登录状态"
-            return statusJson(installed = true, authState = AUTH_STATE_UNKNOWN, detail = diag)
+            return statusJson(installed = true, authState = AUTH_STATE_UNKNOWN, detail = diag + legacyHint)
         }
 
         val readRes = runCodexAccountRead(ctx)
@@ -696,7 +698,7 @@ object LocalAuthManager {
                 } else {
                     "未登录"
                 }
-                statusJson(installed = true, authState = AUTH_STATE_NOT_LOGGED_IN, detail = detail)
+                statusJson(installed = true, authState = AUTH_STATE_NOT_LOGGED_IN, detail = detail + legacyHint)
             }
             else -> {
                 val ownerHint = if (hasCredentialOwnershipConflict(ctx, LocalCliRunner.PROVIDER_CODEX)) {
@@ -708,7 +710,7 @@ object LocalAuthManager {
                 statusJson(
                     installed = true,
                     authState = AUTH_STATE_UNKNOWN,
-                    detail = "无法确认登录状态：${readRes.detail}$fileHint$ownerHint",
+                    detail = "无法确认登录状态：${readRes.detail}$fileHint$ownerHint$legacyHint",
                 )
             }
         }
@@ -1303,10 +1305,17 @@ object LocalAuthManager {
                 return errorJson(CODE_LOGOUT_FAILED, classifyRpcErrorReason(logoutResp))
             }
 
-            Log.i(TAG, "codex logout 完成")
+            // 登出后写入迁移完成标记并尝试清理旧 /root/.codex/auth.json 残留，阻止旧凭据复活
+            val hasLegacyResidual = LocalCliRunner.preventCodexLegacyResurrection(LocalCliRunner.rootfsDir(ctx))
+            val detail = if (hasLegacyResidual) {
+                "codex 已退出登录（检测到旧 /root/.codex/auth.json 残留，已禁止重新迁入）"
+            } else {
+                "codex 已退出登录"
+            }
+            Log.i(TAG, "codex logout 完成 (legacyResidual=$hasLegacyResidual)")
             return JSONObject()
                 .put("ok", true)
-                .put("detail", "codex 已退出登录")
+                .put("detail", detail)
                 .toString()
         } finally {
             LocalCliRunner.runUninterruptibly {

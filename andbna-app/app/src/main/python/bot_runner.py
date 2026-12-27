@@ -22,6 +22,8 @@ import threading
 import time
 import traceback
 
+from llm_config import config_bool
+
 _lock = threading.Lock()
 _bots = {}          # appid -> 运行时信息
 _state = {"log": [], "log_simple": [], "log_detail": []}
@@ -1237,6 +1239,10 @@ def _norm_chat_api(api):
     return s
 
 
+def _model_name(raw):
+    return raw.strip() if isinstance(raw, str) else ""
+
+
 def _parse_http_apis(raw):
     """解析多 HTTP API 列表（支持 JSON 字符串或 dict 列表），去重并规范化 id/api/model/key。"""
     if raw is None:
@@ -1264,7 +1270,7 @@ def _parse_http_apis(raw):
             "id": hid,
             "name": str(item.get("name") or "").strip() or hid,
             "api": _norm_chat_api(item.get("api")),
-            "model": str(item.get("model") or "").strip() or "deepseek-chat",
+            "model": _model_name(item.get("model")) or "deepseek-chat",
             "key": str(item.get("key") or "").strip(),
         })
     return out
@@ -1284,8 +1290,8 @@ def set_llm(key, api, model, vision_model="", judge_model="", summary_model="",
     parsed_apis = _parse_http_apis(http_apis) if http_apis is not None else None
     _llm.update(
         key=str(key or "").strip(), api=str(api or "").strip(), model=str(model or "").strip(),
-        vision_model=str(vision_model or "").strip(), judge_model=str(judge_model or "").strip(),
-        summary_model=str(summary_model or "").strip(), search_model=str(search_model or "").strip(),
+        vision_model=_model_name(vision_model), judge_model=_model_name(judge_model),
+        summary_model=_model_name(summary_model), search_model=_model_name(search_model),
         provider=provider, local_model=local_model, local_timeout_sec=local_timeout_sec,
         judge_provider=judge_provider, summary_provider=summary_provider,
         search_llm_provider=search_llm_provider, vision_provider=vision_provider,
@@ -1339,7 +1345,9 @@ _BOT_SLOT_FIELDS = {
 
 
 def _norm_bot_slot_source(raw, allow_local=True, is_main=False):
-    s = str(raw or "").strip().lower()
+    if raw is not None and not isinstance(raw, str):
+        return "off"
+    s = (raw or "").strip().lower()
     if not s or s == "inherit":
         return "inherit"
     if s == "off":
@@ -1365,28 +1373,26 @@ def _is_known_provider(provider):
     return p in _LOCAL_PROVIDERS or _is_http_provider(p)
 
 
-def _provider_enabled(conf, provider):
+def _provider_enabled(conf, provider, *, selected=False):
     p = str(provider or "").strip().lower()
     if _is_http_provider(p):
-        flag = "enabled_http"
-        default_on = True
-    elif p in _PROVIDER_FLAGS:
-        flag = _PROVIDER_FLAGS[p]
-        default_on = False
-    else:
+        p = "http"
+    if p not in _PROVIDER_FLAGS:
         return False
-    value = conf.get(flag)
-    if value is None:
-        return default_on
-    if isinstance(value, bool):
-        return value
-    return str(value).strip().lower() in ("1", "true")
+    flag = _PROVIDER_FLAGS[p]
+    if flag in conf:
+        return config_bool(conf[flag])
+    # 旧配置未写三路开关。主来源或任一合法辅助槽位在用的本地 CLI 继续启用。
+    return p == "http" or selected or any(
+        str(conf.get(field) or "").strip().lower() == p
+        for field in ("provider", "judge_provider", "summary_provider", "search_llm_provider")
+    )
 
 
 def _resolve_http_entry(conf, provider):
     """按统一来源语法解析 HTTP API 条目：
     - http:<id> → 在 http_apis 里按 id 精确查找，找不到返回 (None, None)；
-    - http（兼容旧值）→ 若 http_apis 非空取第一个，否则退回旧单条 api/key/model。
+    - http（兼容旧值）→ 取表中第一条；仅缺表时允许旧单条 api/key/model。
     """
     p = str(provider or "http").strip().lower()
     apis = conf.get("http_apis") or []
@@ -1400,6 +1406,8 @@ def _resolve_http_entry(conf, provider):
         if apis:
             first = apis[0]
             return first, "http:" + first["id"]
+        if "http_apis" in conf:
+            return None, None
         return ({
             "id": "",
             "name": "",
@@ -1414,9 +1422,8 @@ def _first_usable_http_provider(conf):
     """取第一个已启用且凭据齐全的 HTTP API 来源（http:<id> 或旧单条 http）；无可用则返回 off。"""
     if not _provider_enabled(conf, "http"):
         return "off"
-    apis = conf.get("http_apis") or []
-    if apis:
-        for item in apis:
+    if "http_apis" in conf:
+        for item in conf["http_apis"] or []:
             if item.get("id") and item.get("api") and item.get("key"):
                 return "http:" + item["id"]
         return "off"
@@ -1425,11 +1432,18 @@ def _first_usable_http_provider(conf):
     return "off"
 
 
+def _main_source(value):
+    # 旧版缺主来源时默认 HTTP，非法 JSON 类型不能被当成缺键。
+    if value is not None and not isinstance(value, str):
+        return "off"
+    return (value or "").strip().lower() or "http"
+
+
 def _provider_for(conf, kind):
     kind_norm = str(kind or "reply").strip().lower() or "reply"
-    main = str(conf.get("main_provider") or conf.get("provider") or "http").strip().lower() or "http"
+    main = _main_source(conf.get("main_provider", conf.get("provider")))
     field = _SLOT_PROVIDERS.get(kind_norm)
-    choice = str(conf.get(field) or "").strip().lower() if field else ""
+    choice = _norm_bot_slot_source(conf.get(field), allow_local=kind_norm != "vision") if field else "inherit"
     # 兼容直接传入未经过 _llm_settings 合并的原始 conf：若上下文存在 _usage_appid，则补充查 bot 级覆盖。
     if "_bot_sources_applied" not in conf:
         aid = str(_usage_appid.get() or "").strip()
@@ -1446,7 +1460,7 @@ def _provider_for(conf, kind):
     # 自动按第一个已启用且可用的 HTTP API 处理，没有可用 HTTP 就关闭；vision 留待下一轮本地识图不强制改写。
     if kind_norm in ("judge", "summary", "search") and main in _LOCAL_PROVIDERS and choice in _LOCAL_PROVIDERS:
         choice = _first_usable_http_provider(conf)
-    if not _is_known_provider(choice) or not _provider_enabled(conf, choice):
+    if not _is_known_provider(choice) or not _provider_enabled(conf, choice, selected=True):
         return "off"
     if _is_http_provider(choice):
         entry, resolved = _resolve_http_entry(conf, choice)
@@ -1456,27 +1470,21 @@ def _provider_for(conf, kind):
     return choice
 
 
-def _has_http_credentials(conf):
+def _search_http_entry(conf):
     if not conf or not _provider_enabled(conf, "http"):
-        return False
-    p = str(conf.get("provider") or "http").strip().lower()
-    if _is_http_provider(p):
-        entry, _ = _resolve_http_entry(conf, p)
-        return bool(entry and entry.get("api") and entry.get("key"))
-    apis = conf.get("http_apis") or []
-    if apis:
-        return bool(apis[0].get("api") and apis[0].get("key"))
-    return bool(str(conf.get("api") or "").strip() and str(conf.get("key") or "").strip())
+        return None
+    p = _main_source(conf.get("provider"))
+    entry, _ = _resolve_http_entry(conf, p if _is_http_provider(p) else "http")
+    return entry
+
+
+def _has_http_credentials(conf):
+    entry = _search_http_entry(conf)
+    return bool(entry and entry.get("api") and entry.get("key"))
 
 
 def _can_use_vision(conf):
-    if not conf:
-        return False
-    vp = _provider_for(conf, "vision")
-    if not _is_http_provider(vp):
-        return False
-    entry, _ = _resolve_http_entry(conf, vp)
-    return bool(entry and entry.get("api") and entry.get("key"))
+    return _slot_conf(conf, "vision") is not None
 
 
 def _bot_llm_sources(appid, base_dir=""):
@@ -1523,35 +1531,26 @@ def _llm_settings(base_dir, appid=""):
     local_models = ("local_model", "local_model_codex", "local_model_agy")
     c.update({k: v for k, v in runtime.items()
               if v is not None and (v != "" or k in local_models or k == "http_apis")})
-    http_apis = _parse_http_apis(c.get("http_apis")) or []
-    llm_provider = str(c.get("provider") or "http").strip().lower()
+    if "http_apis" in c:
+        c["http_apis"] = _parse_http_apis(c["http_apis"]) or []
+    llm_provider = _main_source(c.get("provider"))
     # 单 bot 模型来源分配覆盖：主回复与四个槽位各自优先级高于全局（inherit → 回落全局）
     aid = str(appid or _usage_appid.get() or "").strip()
     bot_srcs = _bot_llm_sources(aid, base_dir) if aid else None
     if bot_srcs and bot_srcs["reply"] != "inherit":
         llm_provider = bot_srcs["reply"]
-    key = str(c.get("key") or "").strip()
-    api = _norm_chat_api(c.get("api"))
-    model = str(c.get("model") or "").strip() or "deepseek-chat"
-    if _is_http_provider(llm_provider) and http_apis:
-        entry, resolved = _resolve_http_entry(
-            {"http_apis": http_apis, "api": api, "key": key, "model": model}, llm_provider
-        )
-        if entry is not None:
-            api = entry["api"]
-            key = entry["key"]
-            model = entry["model"]
-            llm_provider = resolved
-        else:
-            api = ""
-            key = ""
-    elif http_apis and _provider_enabled(c, "http") and not (api and key):
-        api = http_apis[0]["api"]
-        key = http_apis[0]["key"]
-    vision_model = str(c.get("vision_model") or "").strip()
-    judge_model = str(c.get("judge_model") or "").strip()
-    summary_model = str(c.get("summary_model") or "").strip()
-    search_model = str(c.get("search_model") or "").strip()
+    # 有表时，主回复和本地来源的联网后端都只取表内凭据，空表即已删除。
+    http_source = llm_provider if _is_http_provider(llm_provider) else "http"
+    entry, resolved = _resolve_http_entry(c, http_source)
+    if entry and _is_http_provider(llm_provider):
+        llm_provider = resolved
+    api = entry["api"] if entry else ""
+    key = entry["key"] if entry else ""
+    model = entry["model"] if entry else ""
+    vision_model = _model_name(c.get("vision_model"))
+    judge_model = _model_name(c.get("judge_model"))
+    summary_model = _model_name(c.get("summary_model"))
+    search_model = _model_name(c.get("search_model"))
     effort = str(c.get("reasoning_effort") or "").strip()
     try:
         window = int(c.get("context_window") or _DEFAULT_WINDOW)
@@ -1559,20 +1558,10 @@ def _llm_settings(base_dir, appid=""):
         window = _DEFAULT_WINDOW
     if window <= 0:
         window = _DEFAULT_WINDOW
-    web_on = c.get("web_search_enabled")
-    web_on = True if web_on is None else bool(web_on)
-    style_on = c.get("search_persona_style")
-    style_on = True if style_on is None else bool(style_on)
-    auto_decide = c.get("search_auto_decide")
-    auto_decide = True if auto_decide is None else bool(auto_decide)
     # 判定这边两个开关（1.0.6）：主动程度三档 + 名字命中就当被叫
     judge_level = str(c.get("judge_level") or "").strip().lower()
     if judge_level not in _JUDGE_LEVELS:
         judge_level = _JUDGE_LEVEL_DEFAULT
-    nh = c.get("name_hit_as_call")
-    if isinstance(nh, str):
-        nh = nh.strip().lower() not in ("", "0", "false", "no", "off")
-    name_hit_as_call = True if nh is None else bool(nh)
     provider = str(c.get("search_provider") or "").strip().lower()
     if provider not in ("deepseek", "searxng", "custom", "off"):
         provider = "deepseek"        # 旧配置没这个键 → 仍按 DeepSeek 官方
@@ -1583,26 +1572,19 @@ def _llm_settings(base_dir, appid=""):
     s_fields = str(c.get("search_fields") or "").strip() or "results[].title,url,summary"
     # 余额接口地址只在特殊场景手填（中转站 / 验收时造坏地址）；留空按 api 推导
     balance_api = str(c.get("balance_api") or "").strip()
-    mr = c.get("multi_reply_enabled")
-    if isinstance(mr, str):
-        mr = mr.strip().lower() not in ("", "0", "false", "no", "off")
-    multi_reply_enabled = True if mr is None else bool(mr)
-    ae = c.get("action_enabled")
-    if isinstance(ae, str):
-        ae = ae.strip().lower() in ("1", "true", "yes", "on")
-    action_enabled = bool(ae) if isinstance(ae, bool) else False
-    providers = {field: str(c.get(field) or "").strip().lower() or "inherit"
-                 for field in _SLOT_PROVIDERS.values()}
+    providers = {field: _norm_bot_slot_source(c.get(field), allow_local=kind != "vision")
+                 for kind, field in _SLOT_PROVIDERS.items()}
     if bot_srcs:
         for slot_kind, field in _SLOT_PROVIDERS.items():
             bs = bot_srcs.get(slot_kind, "inherit")
             if bs and bs != "inherit":
                 providers[field] = bs
+    effective = dict(c, provider=llm_provider, **providers)
     return {"provider": llm_provider, **providers,
             "_bot_sources_applied": aid,
-            "http_apis": http_apis,
+            **({"http_apis": c["http_apis"]} if "http_apis" in c else {}),
             "_runtime_version": runtime.get("_runtime_version", 0),
-            **{flag: _provider_enabled(c, name) for name, flag in _PROVIDER_FLAGS.items()},
+            **{flag: _provider_enabled(effective, name) for name, flag in _PROVIDER_FLAGS.items()},
             **{field: str(c.get(field) or "").strip() for field in local_models},
             "local_timeout_sec": c.get("local_timeout_sec") or 60,
             "local_quota_limit_percent": _int_or(c.get("local_quota_limit_percent"), 0, 0, 100),
@@ -1610,14 +1592,15 @@ def _llm_settings(base_dir, appid=""):
             "judge_model": judge_model, "summary_model": summary_model,
             "search_model": search_model,
             "reasoning_effort": effort, "context_window": window,
-            "judge_level": judge_level, "name_hit_as_call": name_hit_as_call,
-            "web_search_enabled": web_on, "search_persona_style": style_on,
-            "search_auto_decide": auto_decide,
+            "judge_level": judge_level, "name_hit_as_call": config_bool(c.get("name_hit_as_call"), True),
+            "web_search_enabled": config_bool(c.get("web_search_enabled"), True),
+            "search_persona_style": config_bool(c.get("search_persona_style"), True),
+            "search_auto_decide": config_bool(c.get("search_auto_decide"), True),
             "search_provider": provider, "search_base": s_base,
             "search_auth": s_auth, "search_fields": s_fields,
             "balance_api": balance_api,
-            "multi_reply_enabled": multi_reply_enabled,
-            "action_enabled": action_enabled}
+            "multi_reply_enabled": config_bool(c.get("multi_reply_enabled"), True),
+            "action_enabled": config_bool(c.get("action_enabled"), False)}
 
 
 # 槽位 → 取值字段：reply 就是主模型本身，其余四个留空即回落主模型。
@@ -1635,6 +1618,17 @@ def _conf_for(kind, base_dir="", appid=""):
     return _slot_conf(_llm_settings(base_dir or _base_dir, appid=appid), kind)
 
 
+def _is_legacy_http_entry(conf, entry):
+    """旧模型只绑定原 HTTP 来源，不能因切主来源、bot 覆盖或删除首项而串用。"""
+    if not entry.get("id"):
+        return True
+    apis = conf["http_apis"]
+    # BotStore 的编号表将旧单套迁到 http-1。自定义 id 表沿用旧 http 的首项映射。
+    if any(re.fullmatch(r"http-\d+", item["id"]) for item in apis):
+        return entry["id"] == "http-1"
+    return entry["id"] == apis[0]["id"]
+
+
 def _slot_conf(conf, kind):
     """从同一份配置解析槽位；关闭或不可用时不再回退到主来源。"""
     if not conf:
@@ -1648,7 +1642,7 @@ def _slot_conf(conf, kind):
         out = dict(conf, main_provider=main_p, provider=provider, slot=kind)
         field = _SLOTS.get(kind)
         if field:
-            out["model"] = (conf.get(field) or "").strip() or conf["model"]
+            out["model"] = _model_name(conf.get(field)) or conf.get("model", "")
         return out
     entry, resolved_provider = _resolve_http_entry(conf, provider)
     if entry is None or not _provider_enabled(conf, "http"):
@@ -1660,10 +1654,11 @@ def _slot_conf(conf, kind):
     if entry.get("id"):
         out["http_api_id"] = entry["id"]
         out["http_api_name"] = entry.get("name") or entry["id"]
-    else:
-        field = _SLOTS.get(kind)
-        if field:
-            out["model"] = (conf.get(field) or "").strip() or entry["model"]
+    field = _SLOTS.get(kind)
+    if field:
+        override = _model_name(conf.get(field))
+        if override and _is_legacy_http_entry(conf, entry):
+            out["model"] = override
     return out
 
 
@@ -2050,7 +2045,8 @@ def _call_llm_sync(conf, messages, max_tokens=400, temperature=0.9):
         sink["is_local"] = is_local
     if is_local:
         import llm_local
-        return llm_local.complete(conf, messages, max_tokens, temperature, appid=_usage_appid.get())
+        text = llm_local.complete(conf, messages, max_tokens, temperature, appid=_usage_appid.get())
+        return _strip_local_action_tags(text)
     return _call_http_sync(conf, messages, max_tokens, temperature)
 
 
@@ -2628,14 +2624,7 @@ _multi_sleep = None         # 可选测试钩子：async def(sec)
 def _multi_reply_on(base_dir=""):
     """llm.json 的 multi_reply_enabled：默认开（缺省 / 认不出都按开）。"""
     c = _load_json_cached(os.path.join(str(base_dir or _base_dir or ""), "llm.json"), {}) or {}
-    v = c.get("multi_reply_enabled")
-    if isinstance(v, bool):
-        return v
-    if isinstance(v, str):
-        return v.strip().lower() not in ("", "0", "false", "no", "off")
-    if isinstance(v, (int, float)):
-        return bool(v)
-    return True
+    return config_bool(c.get("multi_reply_enabled"), True)
 
 
 def _reply_parts_take():
@@ -2958,11 +2947,6 @@ def _vision_meta_get(url):
         return {}
     with _vision_meta_lock:
         return dict(_vision_url_meta.get(u) or {})
-
-
-def _vision_model(conf):
-    """识图用哪个模型：vision_model 非空用它，留空则沿用主模型。"""
-    return (conf.get("vision_model") or "").strip() or conf["model"]
 
 
 def _norm_att_url(raw_url):
@@ -3491,10 +3475,11 @@ def _describe_image(conf, data_url, appid="", name="图片", nbytes=0):
     import urllib.error
     import urllib.request
 
-    if not _can_use_vision(conf):
+    conf = _slot_conf(conf, "vision")
+    if not conf:
         return ""
     try:
-        model = _vision_model(conf)
+        model = conf["model"]
         log("识图：%s（%d KB）交给模型 %s" % (name, max(1, nbytes // 1024), model), appid, cat="系统", lv="detail")
         content = [
             {"type": "text", "text": _VISION_HINT},
@@ -3984,7 +3969,7 @@ def _greet_preset(botdir):
     """
     meta = _persona_meta(botdir)
     if meta:
-        if not bool(meta.get("builtin")):
+        if not config_bool(meta.get("builtin")):
             return None
         # 真机事故：meta 的 name 带档位后缀（「鲸鱼娘-完整」）→ 直接查表永远查不到 →
         # 掉到文件槽位，而内置人格的槽位 lines 是空的 → 一条问候都发不出去。
@@ -4248,7 +4233,7 @@ def _norm_slot(raw):
     except Exception:
         win = 30
     win = max(1, min(win, 24 * 60))
-    disabled = bool(raw.get("disabled"))
+    disabled = config_bool(raw.get("disabled"))
     lines = _str_list(raw.get("lines"))
     if not lines and not disabled:
         return None
@@ -4263,9 +4248,9 @@ def _greet_targets(d):
     t = d.get("targets") if isinstance(d, dict) else None
     if isinstance(t, dict):
         if "owner" in t:
-            out["owner"] = bool(t.get("owner"))
+            out["owner"] = config_bool(t.get("owner"))
         if "groups" in t:
-            out["groups"] = bool(t.get("groups"))
+            out["groups"] = config_bool(t.get("groups"))
     return out
 
 
@@ -4299,7 +4284,7 @@ def _greetings_conf(botdir):
                 except Exception:
                     win = 30
                 by_name[name] = {"at": at, "window_min": max(1, min(win, 24 * 60)),
-                                 "disabled": bool(x.get("disabled"))}
+                                 "disabled": config_bool(x.get("disabled"))}
         out = []
         if not by_name:
             # 文件里一个可用时段都没有（首次迁移 / 新建）：才用代码里的默认三条补齐。
@@ -4314,7 +4299,7 @@ def _greetings_conf(botdir):
                     continue
                 out.append({"name": s["name"], "at": o["at"], "window_min": o["window_min"],
                             "lines": list(s["lines"]), "disabled": o["disabled"]})
-        return {"preset": True, "enabled": bool(d.get("enabled", True)),
+        return {"preset": True, "enabled": config_bool(d.get("enabled", True)),
                 "targets": _greet_targets(d), "slots": out}
     slots = []
     raw = d.get("slots")
@@ -4323,7 +4308,7 @@ def _greetings_conf(botdir):
             s = _norm_slot(x)
             if s:
                 slots.append(s)
-    return {"preset": False, "enabled": bool(d.get("enabled", True)),
+    return {"preset": False, "enabled": config_bool(d.get("enabled", True)),
             "targets": _greet_targets(d), "slots": slots}
 
 
@@ -4752,6 +4737,14 @@ def _migrate_words(botdir, appid=""):
     raw = _load_json(gr_path, None)
     d = dict(raw) if isinstance(raw, dict) else {}
     changed = not isinstance(raw, dict)
+    # 缺 Gemini 预设的旧版没有记录关闭原因。只认当时自动写出的完整默认值，
+    # 在补键前判断；preset 翻为 true 后用户再关就不会被重新打开。
+    if (fixed and fixed is _PRESET_GREETINGS.get("Gemini")
+            and d.keys() == {"preset", "enabled", "targets", "slots"}
+            and d["preset"] is False and d["enabled"] is False and d["slots"] == []
+            and d["targets"] == {"owner": True, "groups": True}):
+        d["enabled"] = True
+        changed = True
     if "slots" not in d:
         legacy_lines = _str_list(_load_json(os.path.join(files_dir, "greetings.json"), []))
         if not legacy_lines:
@@ -4767,7 +4760,7 @@ def _migrate_words(botdir, appid=""):
         # 内置人格装好即按时段错开发；自定义人格先关着，等用户在页面上配好再开
         d["enabled"] = bool(fixed)
         changed = True
-    if fixed and not d.get("preset"):
+    if fixed and not config_bool(d.get("preset")):
         d["preset"] = True
         changed = True
     elif not fixed and "preset" not in d:
@@ -4777,7 +4770,7 @@ def _migrate_words(botdir, appid=""):
         _save_json(gr_path, d)
         log("问候配置归位：%s｜%s｜时段 %s｜%d 个" % (
             "内置（固定）" if fixed else "自定义",
-            "已开启" if d.get("enabled") else "未开启（默认）",
+            "已开启" if config_bool(d.get("enabled")) else "未开启（默认）",
             "、".join("%s %s+%dmin" % (s["name"], s["at"], s["window_min"])
                       for s in (fixed or _greetings_conf(abs_dir)["slots"])) or "未配置",
             len(fixed or d.get("slots") or [])), appid, cat="系统")
@@ -4843,14 +4836,7 @@ def _master_guard_on(base_dir=""):
     关掉只是不做发送前的文本替换；_words_rules 那条注入规则照样生效。
     """
     c = _load_json_cached(os.path.join(str(base_dir or _base_dir or ""), "llm.json"), {}) or {}
-    v = c.get("master_word_guard")
-    if isinstance(v, bool):
-        return v
-    if isinstance(v, str):
-        return v.strip().lower() not in ("", "0", "false", "no", "off")
-    if isinstance(v, (int, float)):
-        return bool(v)
-    return True
+    return config_bool(c.get("master_word_guard"), True)
 
 
 def _master_word_fix(botdir, key, text, member_oid=""):
@@ -6421,8 +6407,10 @@ def _search_headers(conf):
     h = {"Accept": "application/json", "User-Agent": "AndbnA-bot/1.0"}
     if low in ("", "none"):
         return h
-    if low == "bearer" and _provider_enabled(conf, "http"):
-        h["Authorization"] = "Bearer " + str(conf.get("key") or "")
+    if low == "bearer":
+        entry = _search_http_entry(conf)
+        if entry and entry.get("key"):
+            h["Authorization"] = "Bearer " + entry["key"]
         return h
     if low.startswith("header:") and "=" in auth:
         k, v = auth[len("header:"):].split("=", 1)
@@ -6790,7 +6778,6 @@ async def _search_answer_styled(appid, botdir, hits, query, conf, left=_SRCH_MAX
         _llm_source_sink.reset(stok)
     from_local = bool(source_sink.get("is_local")) or _is_local_conf(sconf)
     if from_local:
-        raw = _strip_local_action_tags(raw)
         want = None
     else:
         want = _WEB_MARK_RE.search(raw or "")
@@ -7008,7 +6995,7 @@ async def _local_web_cmd(appid, message, text, key="", group_openid="", botdir="
     if not (_slot_conf(conf, "reply") or _slot_conf(conf, "search")):
         log("联网指令跳过：回复和搜索槽位均不可用", appid, cat="系统")
         return False
-    if not conf.get("web_search_enabled", True):
+    if not config_bool(conf.get("web_search_enabled"), True):
         log("联网指令 %s 跳过：联网搜索已关闭（web_search_enabled=0），一个请求都不发" % kind, appid, cat="系统")
         await _send("联网搜索关着呢，去设置里打开再问我吧。")
         return True
@@ -7020,7 +7007,7 @@ async def _local_web_cmd(appid, message, text, key="", group_openid="", botdir="
         return True
     if _search_provider(conf) == "deepseek" and not _has_http_credentials(conf):
         return False  # 无法联网时直接交给正常回复，避免 #搜 反复让本地模型换关键词。
-    style_on = bool(conf.get("search_persona_style", True))
+    style_on = config_bool(conf.get("search_persona_style"), True)
     if kind == "search":
         if style_on:
             # 人设化：多轮搜索（≤5 轮）后合成一段自然回答
@@ -7133,7 +7120,7 @@ async def _auto_web_context(appid, conf, text):
     模型自判开着的时候它是兜底（模型没主动要资料才轮到它），关掉自判就是老逻辑。
     """
     q = str(text or "").strip()
-    if not q or not conf or not conf.get("web_search_enabled", True):
+    if not q or not conf or not config_bool(conf.get("web_search_enabled"), True):
         return ""
     if not _needs_web(q):
         return ""
@@ -7258,15 +7245,7 @@ _video_conf_cache = {}      # (llm.json, video_watch.json) → (两文件的 sta
 
 def _video_on_of(v):
     """开关值 → True / False / None（null / 缺键 / 认不出 = None，由调用方跟随上一层）。"""
-    if isinstance(v, bool):
-        return v
-    if isinstance(v, str):
-        s = v.strip().lower()
-        if s in ("1", "true", "yes", "on"):
-            return True
-        if s in ("0", "false", "no", "off"):
-            return False
-    return None
+    return config_bool(v, None)
 
 
 def _video_stamp(path):
@@ -8827,7 +8806,9 @@ def _group_conf(botdir, gid):
             if name not in raw:
                 continue
             v = raw.get(name)
-            if name in ("auto_reply", "web_search"):
+            if name == "web_search":
+                conf[name] = config_bool(v, None)
+            elif name == "auto_reply":
                 conf[name] = v if isinstance(v, bool) else None
             elif name == "enabled":
                 conf[name] = v if isinstance(v, bool) else True
@@ -10212,7 +10193,7 @@ def _roster(base=""):
             "appid": appid,
             "name": nm,
             "botdir": botdir,
-            "enabled": bool(e.get("enabled", True)),
+            "enabled": config_bool(e.get("enabled", True)),
             "llm_source": bot_src,
             "llm_judge_source": _norm_bot_slot_source(e.get("llm_judge_source"), allow_local=True, is_main=False),
             "llm_summary_source": _norm_bot_slot_source(e.get("llm_summary_source"), allow_local=True, is_main=False),
@@ -15719,7 +15700,7 @@ def _gm_persona_key(botdir):
     """
     meta = _persona_meta(botdir)
     if meta:
-        if not bool(meta.get("builtin")):
+        if not config_bool(meta.get("builtin")):
             return False, ""
         key = _strip_tier(str(meta.get("name") or "").strip())
         return True, (key or _persona_name(botdir))
@@ -18220,7 +18201,7 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
                 self_sticker_fact = await _sticker_self_identify(
                     appid, botdir, images, prefetched=prefetched
                 )
-            # 识图槽位（vision_model，留空 = 主模型）：实际用的就是 conf["model"]
+            # 识图槽位的来源、凭据和最终模型由 _slot_conf 一起解析。
             extra = await _vision_suffix(
                 appid, vconf, images, prefetched=prefetched
             )
@@ -18246,14 +18227,14 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
             except Exception as _ae:
                 log("群公告：同步异常（忽略，不影响回复）%r" % _ae, appid, cat="系统", lv="detail")
         group_web = _group_web_on(botdir, gid_key)
-        web_on = bool(conf.get("web_search_enabled", True)) and group_web
+        web_on = config_bool(conf.get("web_search_enabled"), True) and group_web
         if _search_provider(conf) == "deepseek" and not _has_http_credentials(conf):
             web_on = False
         if not group_web and _needs_web(incoming or ""):
             log("联网：该群已关闭联网（%s），本条跳过触发词搜索"
                 % _group_label(botdir, gid_key), appid, cat="系统")
         local_conf = _is_local_conf(conf)
-        auto_decide = (not local_conf) and web_on and bool(conf.get("search_auto_decide", True))
+        auto_decide = (not local_conf) and web_on and config_bool(conf.get("search_auto_decide"), True)
         msgs = _build_messages(botdir, key, who, incoming, first=first, search_hint=auto_decide,
                                member_oid=_member_openid_ctx.get(),
                                allow_actions=not local_conf)
@@ -18338,7 +18319,6 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
                     detail="本条不发：本地 CLI 返回空正文")
                 return ""
             raw_len = len(text)
-            text = _strip_local_action_tags(text)
             if not _action_enabled(botdir, _base_dir) and text:
                 before_act = text
                 text = _strip_actions_and_emoji(text)

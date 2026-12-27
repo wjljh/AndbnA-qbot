@@ -492,11 +492,20 @@ object BotHost {
             }
             val localCfg = BotStore.readEffectiveLocalConfig(c)
             val httpApisJson = BotStore.httpApisWithKeysJson(c)
-            val primaryHttp = BotStore.findHttpApi(localCfg.httpApis, localCfg.provider)
-                ?: localCfg.httpApis.firstOrNull()
-            val primaryKey = primaryHttp?.let { BotStore.readHttpApiKey(c, it.id) } ?: c.llmKey
-            val primaryApi = primaryHttp?.api ?: c.llmApi
-            val primaryModel = primaryHttp?.model ?: c.llmModel
+            val primaryKey: String
+            val primaryApi: String
+            val primaryModel: String
+            if (localCfg.hasExplicitHttpApis) {
+                val primaryHttp = BotStore.findHttpApi(localCfg.httpApis, localCfg.provider)
+                    ?: if (BotStore.httpIdOf(localCfg.provider) == null) localCfg.httpApis.firstOrNull() else null
+                primaryKey = primaryHttp?.let { BotStore.readHttpApiKey(c, it.id, it.api) }.orEmpty()
+                primaryApi = primaryHttp?.api.orEmpty()
+                primaryModel = primaryHttp?.model.orEmpty()
+            } else {
+                primaryKey = c.llmKey
+                primaryApi = c.llmApi
+                primaryModel = c.llmModel
+            }
             // Key / search_auth / B 站 Cookie 均不明文落盘，仅经内存接口推入 Python 进程
             // 四个槽位（识图/判定/摘要/搜索）留空 = 沿用主模型，由 Python 侧 _conf_for 回退
             // 若 Python 侧 set_llm 已扩展多 HTTP API / 槽位 / 额度参数则按签名传参，兼容旧 7/10/15 参调用

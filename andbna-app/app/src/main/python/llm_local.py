@@ -2,6 +2,8 @@
 import contextvars
 import json
 
+from llm_config import config_bool
+
 # 记录本轮本地 CLI 调用的 provider（供上层旁路核验来源）。
 last_provider_ctx = contextvars.ContextVar("andbna_local_last_provider", default="")
 
@@ -122,7 +124,7 @@ def complete(conf, messages, max_tokens=400, temperature=0.9, appid=None) -> str
     model_field = {"codex-local": "local_model_codex", "agy-local": "local_model_agy"}.get(provider)
     model = str(conf.get(model_field) or "").strip() or str(conf.get("local_model") or "").strip()
     slot = conf.get("slot")
-    web_search = bool(conf.get("web_search_enabled", True))
+    web_search = config_bool(conf.get("web_search_enabled"), True)
     req = {
         "provider": provider,
         "prompt": flatten_messages(messages, max_tokens, slot=slot, web_search=web_search),

@@ -1394,11 +1394,6 @@ private object OnboardModelPrefs {
         val cleanApi = api.trim()
         val cleanKey = key.trim()
         val cleanModel = model.trim()
-        sp(ctx).edit()
-            .putString("llm_api", cleanApi)
-            .putString("llm_model", cleanModel)
-            .apply()
-        SecureStore.writePref(sp(ctx), "llm_key", cleanKey)
         if (cleanApi.isNotBlank() || cleanKey.isNotBlank()) {
             val existing = BotStore.loadHttpApis(ctx).firstOrNull()
             val id = existing?.id ?: "http-1"
@@ -1414,6 +1409,9 @@ private object OnboardModelPrefs {
                 key = cleanKey,
             )
         } else {
+            sp(ctx).edit()
+                .putString("llm_model", cleanModel)
+                .apply()
             BotStore.writeLlmJson(ctx)
         }
     }

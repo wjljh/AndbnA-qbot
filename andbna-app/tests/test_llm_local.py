@@ -250,15 +250,22 @@ class SlotTests(unittest.TestCase):
         br.set_llm(*args)
         conf = br._llm_conf(str(self.base))
         self.assertEqual((conf["enabled_http"], conf["enabled_codex_local"],
-                          conf["enabled_agy_local"]), (True, False, False))
-        self.assertIsNone(br._conf_for("judge"))
-        self.assertIsNone(br._conf_for("summary"))
+                          conf["enabled_agy_local"]), (True, True, True))
+        self.assertEqual(br._conf_for("judge")["provider"], "codex-local")
+        self.assertEqual(br._conf_for("summary")["provider"], "agy-local")
+        self.configure(vision_provider="http")
+        conf = br._llm_conf(str(self.base))
+        self.assertFalse(conf["enabled_codex_local"] or conf["enabled_agy_local"])
         for provider in ("codex-local", "agy-local"):
             br.set_llm(*args, provider=provider)
-            self.assertIsNone(br._llm_conf(str(self.base)))
+            self.assertEqual(br._conf_for("reply")["provider"], provider)
+            flag = br._PROVIDER_FLAGS[provider]
+            br.set_llm(*args, provider=provider, **{flag: False})
             self.assertIsNone(br._conf_for("reply"))
             self.assertEqual(br._conf_for("vision")["provider"], "http")
 
+        self.configure(judge_provider="codex-local", summary_provider="agy-local",
+                       search_llm_provider="http", vision_provider="http")
         br.set_llm(*args, enabled_http="0", enabled_codex_local="1", enabled_agy_local=True)
         self.assertIsNone(br._llm_conf(str(self.base)))
         self.assertEqual(br._conf_for("judge")["provider"], "codex-local")
@@ -698,6 +705,118 @@ class MultiHttpAndPerBotTests(unittest.TestCase):
         tmp.write_text(json.dumps(bots), encoding="utf-8")
         tmp.replace(self.root / "localbots.json")
 
+    def test_migrated_slot_models_stay_on_original_http(self):
+        apis = [{"id": "http-1", "api": "https://a.example.org", "key": "k1", "model": "main"},
+                {"id": "http-2", "api": "https://b.example.org", "key": "k2", "model": "other"}]
+        br.set_llm("k1", "https://a.example.org", "main", http_apis=apis)
+        models = {"judge": "old-j", "summary": "old-s", "search": "old-q", "vision": "old-v"}
+        old = {kind + "_model": model for kind, model in models.items()}
+        for choice in ("inherit", "http", "http:http-1", "http:http-2"):
+            self.write_llm(dict(old, provider="http:http-1",
+                                **{field: choice for field in br._SLOT_PROVIDERS.values()}))
+            reply = br._conf_for("reply")
+            self.assertEqual(reply["model"], "main")
+            for kind, model in models.items():
+                slot = br._slot_conf(reply, kind)
+                expected = ("k2", "other") if choice == "http:http-2" else ("k1", model)
+                self.assertEqual((slot["key"], slot["model"]), expected, (choice, kind))
+            with patch.object(br, "_http_open") as http:
+                http.return_value.__enter__.return_value.read.return_value = b'{"choices":[{"message":{"content":"ok"}}]}'
+                vision = br._slot_conf(reply, "vision")
+                self.assertEqual(br._describe_image(vision, "data:image/png;base64,AAAA"), "ok")
+                req = http.call_args.args[0]
+                self.assertEqual((req.full_url, json.loads(req.data)["model"]), (vision["api"], vision["model"]))
+
+        self.write_llm(dict(old, provider="http:http-1"))
+        self.write_bots([{"appid": "bot2", "llm_source": "http:http-2"},
+                         {"appid": "bot3", "llm_vision_source": "http:http-2"}])
+        for kind in models:
+            self.assertEqual(br._conf_for(kind, appid="bot2")["model"], "other")
+        self.assertEqual(br._conf_for("vision", appid="bot3")["model"], "other")
+        br.set_llm("", "", "", http_apis=apis[1:])
+        self.write_llm(dict(old, provider="http"))
+        self.assertEqual(br._conf_for("vision")["model"], "other")
+
+    def test_custom_http_ids_and_invalid_model_overrides(self):
+        apis = [{"id": "a", "api": "https://a.example.org", "key": "a", "model": "main"},
+                {"id": "b", "api": "https://b.example.org", "key": "b", "model": "other"}]
+        self.write_llm({"provider": "http:a", "judge_model": "  old  ", "summary_model": ["bad"],
+                        "vision_provider": "http:b", "vision_model": "old-v", "search_model": "   "})
+        br.set_llm("", "", "", http_apis=apis)
+        self.assertEqual(br._conf_for("judge")["model"], "old")
+        self.assertEqual(br._conf_for("summary")["model"], "main")
+        self.assertEqual(br._conf_for("search")["model"], "main")
+        self.assertEqual(br._conf_for("vision")["model"], "other")
+
+    def test_empty_http_table_never_uses_legacy_credentials(self):
+        args = ("old-key", "https://old.example.org", "main")
+        br.set_llm(*args)
+        self.write_llm({"provider": "http"})
+        self.assertEqual(br._conf_for("reply")["key"], "old-key")
+        for table in ([], "[]", [False], None):
+            self.write_llm({"http_apis": table, "provider": "http"})
+            conf = br._llm_settings(str(self.base))
+            self.assertFalse(conf["api"] or conf["key"])
+            self.assertIsNone(br._conf_for("reply"))
+            local = dict(conf, provider="agy-local", enabled_agy_local=True)
+            self.assertIsNone(br._slot_conf(local, "judge"))
+            for provider in ("http", "http:http-1", "agy-local"):
+                raw = dict(provider=provider, http_apis=[], api=args[1], key=args[0])
+                self.assertFalse(br._has_http_credentials(raw))
+                self.assertNotIn("Authorization", br._search_headers(dict(raw, search_auth="bearer")))
+                self.assertEqual(br._first_usable_http_provider(raw), "off")
+                with patch.object(br, "_http_open") as http:
+                    self.assertEqual(br._describe_image(dict(raw, slot="vision"), "data:image/png;base64,AAAA"), "")
+                    self.assertEqual(br.web_fetch("https://example.org", raw), "")
+                    http.assert_not_called()
+        self.write_llm({})
+        br.set_llm(*args, http_apis="[]")
+        self.assertIsNone(br._conf_for("reply"))
+
+    def test_invalid_slot_types_never_inherit(self):
+        for value in (False, 0, [], {}, True, "unknown", "http:!"):
+            raw = dict(provider="http", api="https://a.example.org", key="k",
+                       **{field: value for field in br._SLOT_PROVIDERS.values()})
+            if not isinstance(value, str):
+                self.assertIsNone(br._slot_conf(dict(raw, provider=value), "reply"))
+            self.write_llm(raw)
+            self.write_bots([dict(appid="bot2", **{br._BOT_SLOT_FIELDS[k]: value for k in br._SLOT_PROVIDERS})])
+            for kind in br._SLOT_PROVIDERS:
+                self.assertEqual(br._provider_for(raw, kind), "off")
+                self.assertIsNone(br._conf_for(kind))
+            self.write_llm({"api": raw["api"], "key": "k"})
+            for kind in br._SLOT_PROVIDERS:
+                self.assertIsNone(br._conf_for(kind, appid="bot2"))
+
+    def test_per_bot_local_switch_migration(self):
+        self.write_bots([{"appid": "bot1", "llm_source": "codex-local"},
+                         {"appid": "bot2", "llm_search_source": "agy-local"}])
+        self.write_llm({"provider": "http"})
+        self.assertEqual(br._conf_for("reply", appid="bot1")["provider"], "codex-local")
+        self.assertEqual(br._conf_for("search", appid="bot2")["provider"], "agy-local")
+        self.write_llm({"enabled_codex_local": "false", "enabled_agy_local": "0"})
+        self.assertIsNone(br._conf_for("reply", appid="bot1"))
+        self.assertIsNone(br._conf_for("search", appid="bot2"))
+
+    def test_string_switches_and_local_bridge(self):
+        switches = ("web_search_enabled", "search_persona_style", "search_auto_decide",
+                    "name_hit_as_call", "multi_reply_enabled", "action_enabled")
+        for raw, expected in ((" FALSE ", False), ("0", False), ("true", True), ("1", True)):
+            config = dict(provider="agy-local", enabled_agy_local=True, **dict.fromkeys(switches, raw))
+            self.write_llm(config)
+            group_file = self.bot1 / "groups" / "g1.json"
+            group_file.parent.mkdir(exist_ok=True)
+            group_file.write_text(json.dumps({"web_search": raw}), encoding="utf-8")
+            self.assertIs(br._group_web_on(str(self.bot1), "g1"), expected)
+            conf = br._conf_for("reply")
+            for field in switches:
+                self.assertIs(conf[field], expected, field)
+            with patch.object(llm_local, "_bridge_call", return_value={"ok": True, "text": "ok"}) as bridge:
+                llm_local.complete(config, [QUESTION])
+                req = bridge.call_args.args[0]
+                self.assertIs(req["webSearch"], expected)
+                self.assertEqual("只读联网搜索" in req["prompt"], expected)
+
     def test_multi_http_apis_slot_dispatch_and_keys_in_memory(self):
         # llm.json 中不含 key，只存 id/name/api/model；key 仅经 set_llm(http_apis=...) 推入内存
         self.write_llm({
@@ -1037,6 +1156,19 @@ class LocalCliSecurityHardeningTests(unittest.TestCase):
                     self.assertEqual(bridge.call_count, 1)
                     web_search.assert_not_called()
                     self.assertEqual(out, "")
+
+    def test_local_fetch_and_no_result_strip_action_tags(self):
+        self.write_llm({"provider": "http", "api": "https://example.org", "key": "k",
+                        "search_llm_provider": "agy-local", **LOCAL_ENABLED})
+        conf = br._conf_for("reply")
+        tags = '<group_send group="群">隐藏</group_send><search>隐藏</search><sticker>cat</sticker>'
+        url = "https://example.org/page"
+        for text in ("正文", ""):
+            with patch.object(llm_local, "_bridge_call", return_value={"ok": True, "text": tags + text}):
+                fetch = asyncio.run(br._fetch_reply_styled("bot1", str(self.bot), "内容", url, conf))
+                empty = asyncio.run(br._no_result_reply("bot1", str(self.bot), "问题", conf))
+                self.assertEqual(fetch, text + "\n" + url if text else "")
+                self.assertEqual(empty, text)
 
     def test_local_search_slot_blocks_search_tag_loop(self):
         self.write_llm({

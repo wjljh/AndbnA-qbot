@@ -343,12 +343,13 @@ fun loadBotModelOptions(ctx: Context): BotModelOptionsState {
 
     val choices = ArrayList<BotModelChoice>()
     apis.forEach { item ->
-        val ks = BotStore.readHttpApiKeyState(ctx, item.id)
-        val hasKey = ks.plain.isNotBlank() || ks.broken
+        val ks = BotStore.readHttpApiKeyState(ctx, item.id, item.api)
+        val hasKey = ks.plain.isNotBlank()
         val hasApi = item.api.isNotBlank()
         val usable = cfg.enabledHttp && hasApi && hasKey
         val summary = when {
             !cfg.enabledHttp -> "HTTP API 未启用"
+            ks.broken -> "密钥损坏，需重填"
             !hasApi && !hasKey -> "未填接口地址和 API Key"
             !hasApi -> "未填接口地址"
             !hasKey -> "未填 API Key"

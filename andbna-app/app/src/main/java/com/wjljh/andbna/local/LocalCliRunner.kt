@@ -93,6 +93,55 @@ object LocalCliRunner {
     )
     private const val AGY_EMPTY_MCP_CONFIG_JSON = """{"mcpServers":{}}"""
 
+    private const val CODEX_LEGACY_MIGRATED_MARKER = ".legacy_migrated"
+
+    /** codex exec 默认禁用的 23 个本机/桌面/子代理/MCP 特性（0.179 实测均支持；不认识时预检过滤或降级）。 */
+    internal val CODEX_DISABLE_FEATURES = listOf(
+        "shell_tool",
+        "unified_exec",
+        "code_mode_host",
+        "apps",
+        "hooks",
+        "plugins",
+        "remote_plugin",
+        "view_image",
+        "image_generation",
+        "browser_use",
+        "in_app_browser",
+        "in_app_local_automation",
+        "computer_use",
+        "sleep_tool",
+        "shell_snapshot",
+        "multi_agent",
+        "goals",
+        "defer_goal_tools",
+        "defer_async_user_messaging",
+        "mcp_connection_sharing",
+        "skill_mcp_dependency_install",
+        "tool_call_mcp_elicitation",
+        "tool_suggest",
+    )
+
+    private val CODEX_FEATURE_NAME_RE = Regex("^[a-z0-9_]{2,64}$")
+
+    private data class CodexFeatureProbeCache(
+        val mtime: Long,
+        val size: Long,
+        val disableFeatures: List<String>,
+        val note: String,
+    )
+
+    private val codexFeatureLock = Any()
+
+    @Volatile
+    private var codexFeatureCache: CodexFeatureProbeCache? = null
+
+    internal fun invalidateCodexFeatureCache() {
+        synchronized(codexFeatureLock) {
+            codexFeatureCache = null
+        }
+    }
+
     internal fun agyDenyRules(webSearch: Boolean): List<String> =
         if (webSearch) AGY_BASE_DENY_RULES else AGY_BASE_DENY_RULES + AGY_WEB_DENY_RULES
 
@@ -468,6 +517,42 @@ object LocalCliRunner {
 
     internal fun codexAuthFile(rootfs: File): File = File(rootfs, "home/codex/.codex/auth.json")
 
+    internal fun codexLegacyAuthFile(rootfs: File): File = File(rootfs, "root/.codex/auth.json")
+
+    private fun codexLegacyMarkerFile(newCodexDir: File): File = File(newCodexDir, CODEX_LEGACY_MIGRATED_MARKER)
+
+    private fun writeCodexLegacyMarker(newCodexDir: File): Boolean {
+        ensureDir0700(newCodexDir)
+        val marker = codexLegacyMarkerFile(newCodexDir)
+        val ok = AtomicFile.write(marker, "1\n")
+        if (ok) runCatching { Os.chmod(marker.absolutePath, MODE_FILE_0600) }
+        return ok && isRegularFileNoFollow(marker)
+    }
+
+    /** 检测是否存在未清理掉的旧布局 `/root/.codex/auth.json` 残留。 */
+    internal fun hasLegacyCodexAuthResidual(rootfs: File): Boolean =
+        runCatching { Os.lstat(codexLegacyAuthFile(rootfs).absolutePath) }.isSuccess
+
+    /**
+     * 登出时阻止旧 `/root/.codex/auth.json` 复活：
+     * 写入迁移完成标记，并尝试清理旧路径残留；返回清理后是否仍有无法删除的残留文件。
+     */
+    internal fun preventCodexLegacyResurrection(rootfs: File): Boolean = synchronized(homePrepLock) {
+        ensureDir0700(File(rootfs, "home"))
+        val homeDir = ensureDir0700(File(rootfs, "home/codex"))
+        val newCodexDir = ensureDir0700(File(homeDir, ".codex"))
+        writeCodexLegacyMarker(newCodexDir)
+        val legacyAuth = codexLegacyAuthFile(rootfs)
+        if (runCatching { Os.lstat(legacyAuth.absolutePath) }.isSuccess) {
+            runCatching { Os.remove(legacyAuth.absolutePath) }
+        }
+        val stillExists = runCatching { Os.lstat(legacyAuth.absolutePath) }.isSuccess
+        if (stillExists) {
+            Log.w(TAG, "检测到旧 codex 凭据残留 root/.codex/auth.json 且无法删除，已打迁移完成标记阻止复活")
+        }
+        stillExists
+    }
+
     internal fun ensureProviderHomePrepared(rootfs: File, provider: String, webSearch: Boolean = false) {
         synchronized(homePrepLock) {
             ensureDir0700(File(rootfs, "home"))
@@ -508,15 +593,44 @@ object LocalCliRunner {
 
     /**
      * 把旧布局 `<rootfs>/root/.codex/auth.json` 迁移到 `<rootfs>/home/codex/.codex/auth.json`，
-     * 并在新位置落盘验证后清理旧位置，避免再与 agy 共用 `/root`。
+     * 写入迁移完成标记（.legacy_migrated）并清理旧位置，防止登出后旧残留凭据重新迁入复活。
      */
     private fun migrateLegacyCodexAuth(rootfs: File, newCodexDir: File) {
+        val marker = codexLegacyMarkerFile(newCodexDir)
         val targetAuth = File(newCodexDir, "auth.json")
-        val legacyAuth = File(rootfs, "root/.codex/auth.json")
+        val legacyAuth = codexLegacyAuthFile(rootfs)
+        val legacyExists = runCatching { Os.lstat(legacyAuth.absolutePath) }.isSuccess
+
+        // 已打过迁移完成标记：绝不再从旧路径迁入，顺手尝试清理残留并记录告警
+        if (isRegularFileNoFollow(marker)) {
+            if (legacyExists) {
+                runCatching { Os.remove(legacyAuth.absolutePath) }
+                if (runCatching { Os.lstat(legacyAuth.absolutePath) }.isSuccess) {
+                    Log.w(TAG, "检测到残留旧 codex 凭据 root/.codex/auth.json（已忽略，不会重新迁入）")
+                } else {
+                    Log.i(TAG, "已清理残留旧 codex 凭据 root/.codex/auth.json")
+                }
+            }
+            return
+        }
+
         if (isRegularFileNoFollow(targetAuth) && targetAuth.length() > 0L) {
+            if (legacyExists) {
+                runCatching { Os.remove(legacyAuth.absolutePath) }
+                if (runCatching { Os.lstat(legacyAuth.absolutePath) }.isSuccess) {
+                    Log.w(TAG, "新目录已有 codex auth.json，但旧 root/.codex/auth.json 无法删除，已打标记防复活")
+                }
+            }
+            writeCodexLegacyMarker(newCodexDir)
             return
         }
         if (!isRegularFileNoFollow(legacyAuth) || legacyAuth.length() <= 0L) {
+            if (isRegularFileNoFollow(legacyAuth)) {
+                runCatching { Os.remove(legacyAuth.absolutePath) }
+            }
+            if (!legacyExists || runCatching { Os.lstat(legacyAuth.absolutePath) }.isFailure) {
+                writeCodexLegacyMarker(newCodexDir)
+            }
             return
         }
         val readRes = readRegularFileBounded(legacyAuth, MAX_MIGRATE_FILE_BYTES)
@@ -528,47 +642,55 @@ object LocalCliRunner {
             runCatching { Os.chmod(targetAuth.absolutePath, MODE_FILE_0600) }
             if (isRegularFileNoFollow(targetAuth) && targetAuth.length() > 0L) {
                 runCatching { Os.remove(legacyAuth.absolutePath) }
-                Log.i(TAG, "已将 codex auth.json 迁移至隔离目录 home/codex/.codex")
+                val residual = runCatching { Os.lstat(legacyAuth.absolutePath) }.isSuccess
+                writeCodexLegacyMarker(newCodexDir)
+                if (residual) {
+                    Log.w(TAG, "已将 codex auth.json 迁移至隔离目录，但旧 root/.codex/auth.json 清理失败（已打标记防复活）")
+                } else {
+                    Log.i(TAG, "已将 codex auth.json 迁移至隔离目录 home/codex/.codex")
+                }
             }
         }
     }
 
     /**
      * 把旧布局 `<rootfs>/root/.gemini`（及 `.config/antigravity`、`.agy`）迁到 `<rootfs>/home/agy/`。
+     * 仅在所有子目录与文件复制成功且验证通过后才删除源目录，绝不误删。
      */
     private fun migrateLegacyAgyState(rootfs: File, newAgyHome: File) {
         val legacyGemini = File(rootfs, "root/.gemini")
         val targetGemini = File(newAgyHome, ".gemini")
         val targetHasState = isDirNoFollow(File(targetGemini, "antigravity-cli"))
         if (!targetHasState && isDirNoFollow(legacyGemini)) {
-            if (!targetGemini.exists() && legacyGemini.renameTo(targetGemini)) {
-                Log.i(TAG, "已将 .gemini 目录整体迁移至隔离目录 home/agy/.gemini")
-            } else {
-                val copied = copyDirectoryNoFollow(legacyGemini, targetGemini)
-                if (copied) {
-                    deleteRecursivelyNoFollow(legacyGemini)
-                    Log.i(TAG, "已将 .gemini 目录复制迁移至隔离目录 home/agy/.gemini")
-                }
-            }
+            migrateLegacyDirSafe(legacyGemini, targetGemini, ".gemini")
         }
         val legacyConfigAgy = File(rootfs, "root/.config/antigravity")
         val targetConfigAgy = File(newAgyHome, ".config/antigravity")
         if (!targetConfigAgy.exists() && isDirNoFollow(legacyConfigAgy)) {
-            ensureDir0700(File(newAgyHome, ".config"))
-            if (!legacyConfigAgy.renameTo(targetConfigAgy)) {
-                if (copyDirectoryNoFollow(legacyConfigAgy, targetConfigAgy)) {
-                    deleteRecursivelyNoFollow(legacyConfigAgy)
-                }
+            val newCfgDir = ensureDir0700(File(newAgyHome, ".config"))
+            if (isDirNoFollow(newCfgDir)) {
+                migrateLegacyDirSafe(legacyConfigAgy, targetConfigAgy, ".config/antigravity")
             }
         }
         val legacyDotAgy = File(rootfs, "root/.agy")
         val targetDotAgy = File(newAgyHome, ".agy")
         if (!targetDotAgy.exists() && isDirNoFollow(legacyDotAgy)) {
-            if (!legacyDotAgy.renameTo(targetDotAgy)) {
-                if (copyDirectoryNoFollow(legacyDotAgy, targetDotAgy)) {
-                    deleteRecursivelyNoFollow(legacyDotAgy)
-                }
-            }
+            migrateLegacyDirSafe(legacyDotAgy, targetDotAgy, ".agy")
+        }
+    }
+
+    private fun migrateLegacyDirSafe(srcDir: File, dstDir: File, label: String) {
+        if (!dstDir.exists() && srcDir.renameTo(dstDir)) {
+            Log.i(TAG, "已将 $label 目录整体迁移至隔离目录")
+            return
+        }
+        val copied = copyDirectoryNoFollow(srcDir, dstDir)
+        val verified = copied && verifyDirectoryMigrated(srcDir, dstDir)
+        if (verified) {
+            deleteRecursivelyNoFollow(srcDir)
+            Log.i(TAG, "已将 $label 目录复制并校验迁移至隔离目录")
+        } else {
+            Log.w(TAG, "迁移 $label 目录未全部成功或校验失败，保留原目录避免误删")
         }
     }
 
@@ -576,20 +698,32 @@ object LocalCliRunner {
         return try {
             val st = Os.lstat(srcDir.absolutePath)
             if (!OsConstants.S_ISDIR(st.st_mode)) return false
-            if (!dstDir.exists()) dstDir.mkdirs()
-            runCatching { Os.chmod(dstDir.absolutePath, st.st_mode and 0b111_111_111 or MODE_DIR_0700) }
-            val children = srcDir.listFiles().orEmpty()
+            if (!dstDir.exists()) {
+                if (!dstDir.mkdirs() && !dstDir.isDirectory) return false
+            }
+            if (!isDirNoFollow(dstDir)) return false
+            runCatching { Os.chmod(dstDir.absolutePath, (st.st_mode and 0b111_111_111) or MODE_DIR_0700) }
+            val children = srcDir.listFiles() ?: return false
             for (child in children) {
-                val cst = runCatching { Os.lstat(child.absolutePath) }.getOrNull() ?: continue
-                if (OsConstants.S_ISLNK(cst.st_mode)) continue
+                val cst = runCatching { Os.lstat(child.absolutePath) }.getOrNull() ?: return false
+                // 遇到符号链接或特殊节点拒绝静默删源，上报失败保留源目录
+                if (OsConstants.S_ISLNK(cst.st_mode)) {
+                    Log.w(TAG, "迁移目录遇到符号链接，中止并保留源目录: ${child.name}")
+                    return false
+                }
                 val dstChild = File(dstDir, child.name)
                 if (OsConstants.S_ISDIR(cst.st_mode)) {
-                    copyDirectoryNoFollow(child, dstChild)
+                    if (!copyDirectoryNoFollow(child, dstChild)) return false
                 } else if (OsConstants.S_ISREG(cst.st_mode)) {
-                    if (dstChild.exists()) continue
+                    if (dstChild.exists()) {
+                        val dstSt = runCatching { Os.lstat(dstChild.absolutePath) }.getOrNull()
+                        if (dstSt == null || !OsConstants.S_ISREG(dstSt.st_mode)) return false
+                        continue
+                    }
                     val tmp = File.createTempFile("mig.", ".tmp", dstDir)
                     var moved = false
                     try {
+                        var writtenBytes = 0L
                         FileInputStream(child).use { ins ->
                             java.io.FileOutputStream(tmp).use { out ->
                                 val buf = ByteArray(64 * 1024)
@@ -597,18 +731,33 @@ object LocalCliRunner {
                                     val n = ins.read(buf)
                                     if (n <= 0) break
                                     out.write(buf, 0, n)
+                                    writtenBytes += n
                                 }
                                 out.flush()
                                 out.fd.sync()
                             }
                         }
+                        if (writtenBytes != cst.st_size) {
+                            Log.w(TAG, "迁移文件字节数不一致: ${child.name} (copied=$writtenBytes, src=${cst.st_size})")
+                            return false
+                        }
                         moved = AtomicFile.replace(tmp, dstChild)
-                        if (moved) {
-                            runCatching { Os.chmod(dstChild.absolutePath, (cst.st_mode and 0b111_111_111) or MODE_FILE_0600) }
+                        if (!moved) {
+                            Log.w(TAG, "迁移文件原子替换失败: ${child.name}")
+                            return false
+                        }
+                        runCatching { Os.chmod(dstChild.absolutePath, (cst.st_mode and 0b111_111_111) or MODE_FILE_0600) }
+                        val dstSt = runCatching { Os.lstat(dstChild.absolutePath) }.getOrNull()
+                        if (dstSt == null || !OsConstants.S_ISREG(dstSt.st_mode) || dstSt.st_size != cst.st_size) {
+                            Log.w(TAG, "迁移文件落盘校验失败: ${child.name}")
+                            return false
                         }
                     } finally {
                         if (!moved) runCatching { tmp.delete() }
                     }
+                } else {
+                    Log.w(TAG, "迁移目录遇到非普通文件/目录节点，中止并保留源目录: ${child.name}")
+                    return false
                 }
             }
             true
@@ -616,6 +765,28 @@ object LocalCliRunner {
             Log.w(TAG, "迁移目录失败: ${t.javaClass.simpleName}")
             false
         }
+    }
+
+    /** 递归校验源目录中所有子目录与普通文件均已落到目标目录（防止部分失败后误删源）。 */
+    private fun verifyDirectoryMigrated(srcDir: File, dstDir: File): Boolean {
+        if (!isDirNoFollow(srcDir) || !isDirNoFollow(dstDir)) return false
+        val children = srcDir.listFiles() ?: return false
+        for (child in children) {
+            val cst = runCatching { Os.lstat(child.absolutePath) }.getOrNull() ?: return false
+            val dstChild = File(dstDir, child.name)
+            when {
+                OsConstants.S_ISDIR(cst.st_mode) -> {
+                    if (!verifyDirectoryMigrated(child, dstChild)) return false
+                }
+                OsConstants.S_ISREG(cst.st_mode) -> {
+                    val dstSt = runCatching { Os.lstat(dstChild.absolutePath) }.getOrNull() ?: return false
+                    if (!OsConstants.S_ISREG(dstSt.st_mode)) return false
+                    if (cst.st_size > 0L && dstSt.st_size <= 0L) return false
+                }
+                else -> return false
+            }
+        }
+        return true
     }
 
     /**
@@ -760,6 +931,7 @@ object LocalCliRunner {
         model: String,
         codexOutGuestPath: String,
         webSearch: Boolean = false,
+        codexDisableFeatures: List<String> = CODEX_DISABLE_FEATURES,
     ): List<String> {
         return when (provider) {
             PROVIDER_CODEX -> buildList {
@@ -777,29 +949,9 @@ object LocalCliRunner {
                 add("--skip-git-repo-check")
                 add("-c"); add("sandbox_mode=read-only")
                 add("-c"); add(if (webSearch) "web_search=live" else "web_search=disabled")
-                add("--disable"); add("shell_tool")
-                add("--disable"); add("unified_exec")
-                add("--disable"); add("code_mode_host")
-                add("--disable"); add("apps")
-                add("--disable"); add("hooks")
-                add("--disable"); add("plugins")
-                add("--disable"); add("remote_plugin")
-                add("--disable"); add("view_image")
-                add("--disable"); add("image_generation")
-                add("--disable"); add("browser_use")
-                add("--disable"); add("in_app_browser")
-                add("--disable"); add("in_app_local_automation")
-                add("--disable"); add("computer_use")
-                add("--disable"); add("sleep_tool")
-                add("--disable"); add("shell_snapshot")
-                add("--disable"); add("multi_agent")
-                add("--disable"); add("goals")
-                add("--disable"); add("defer_goal_tools")
-                add("--disable"); add("defer_async_user_messaging")
-                add("--disable"); add("mcp_connection_sharing")
-                add("--disable"); add("skill_mcp_dependency_install")
-                add("--disable"); add("tool_call_mcp_elicitation")
-                add("--disable"); add("tool_suggest")
+                for (feat in codexDisableFeatures) {
+                    add("--disable"); add(feat)
+                }
                 if (model.isNotEmpty()) {
                     add("-m")
                     add(model)
@@ -830,6 +982,128 @@ object LocalCliRunner {
         }
     }
 
+    internal fun isCodexUnknownFeatureError(errText: String): Boolean {
+        val lower = errText.lowercase(Locale.ROOT)
+        if (lower.contains("unknown feature flag") ||
+            lower.contains("unknown feature") ||
+            lower.contains("unrecognized feature") ||
+            lower.contains("invalid feature") ||
+            lower.contains("no such feature")
+        ) {
+            return true
+        }
+        return lower.contains("--disable") && (
+            lower.contains("unknown") ||
+                lower.contains("invalid") ||
+                lower.contains("unexpected") ||
+                lower.contains("not found")
+            )
+    }
+
+    /**
+     * 预检当前已安装的 `/opt/codex` 识别的 `--disable` 特性名（按二进制 mtime+size 缓存）：
+     * - 通过 `/opt/codex features list` 识别支持列表，过滤未知特性名并写可见日志；
+     * - 若预检本身不支持或超时，保留完整列表并在实际调用报未知特性时触发只读降级。
+     */
+    internal fun preflightCodexDisableFeatures(
+        ctx: Context,
+        maxBudgetMs: Long = 5_000L,
+    ): Pair<List<String>, String> {
+        val rootfs = rootfsDir(ctx)
+        val codexBin = File(rootfs, "opt/codex")
+        if (!isRegularFileNoFollow(codexBin)) return CODEX_DISABLE_FEATURES to ""
+        val mtime = codexBin.lastModified()
+        val size = codexBin.length()
+        synchronized(codexFeatureLock) {
+            val cached = codexFeatureCache
+            if (cached != null && cached.mtime == mtime && cached.size == size) {
+                return cached.disableFeatures to cached.note
+            }
+        }
+        if (maxBudgetMs < 1_000L || !hasProotBinaries(ctx)) {
+            return CODEX_DISABLE_FEATURES to ""
+        }
+        val pb = createProotProcessBuilder(ctx, PROVIDER_CODEX, listOf("/opt/codex", "features", "list"))
+            ?: return CODEX_DISABLE_FEATURES to ""
+        var proc: Process? = null
+        var verifiedPgrp = -1
+        var tOut: Thread? = null
+        var tErr: Thread? = null
+        var normalExit = false
+        try {
+            val p = pb.start()
+            proc = p
+            verifiedPgrp = probeIsolatedPgrp(p)
+            runCatching { p.outputStream.close() }
+
+            val stdoutBuf = ByteArrayOutputStream()
+            val stderrBuf = ByteArrayOutputStream()
+            val outState = StreamDrainState()
+            val errState = StreamDrainState()
+            tOut = Thread({ drainStream(p.inputStream, stdoutBuf, MAX_STDERR_BYTES, outState) }, "codex-feat-out").apply {
+                isDaemon = true
+                start()
+            }
+            tErr = Thread({ drainStream(p.errorStream, stderrBuf, MAX_STDERR_BYTES, errState) }, "codex-feat-err").apply {
+                isDaemon = true
+                start()
+            }
+
+            if (!p.waitFor(maxBudgetMs, TimeUnit.MILLISECONDS)) {
+                Log.w(TAG, "Codex features list 预检超时（${maxBudgetMs}ms），沿用默认 --disable 列表")
+                return CODEX_DISABLE_FEATURES to ""
+            }
+            normalExit = true
+            joinThreadQuietly(tOut, 500L)
+            joinThreadQuietly(tErr, 500L)
+            if (p.exitValue() != 0) {
+                Log.w(TAG, "Codex features list 预检退出码 ${p.exitValue()}，沿用默认 --disable 列表")
+                return CODEX_DISABLE_FEATURES to ""
+            }
+            val recognized = HashSet<String>()
+            val outText = ANSI_ESCAPE_REGEX.replace(stdoutBuf.toString(Charsets.UTF_8.name()), "")
+            for (line in outText.lineSequence()) {
+                val token = line.trim().split(Regex("\\s+")).firstOrNull()?.lowercase(Locale.ROOT).orEmpty()
+                if (CODEX_FEATURE_NAME_RE.matches(token)) {
+                    recognized.add(token)
+                }
+            }
+            if (recognized.isEmpty()) {
+                return CODEX_DISABLE_FEATURES to ""
+            }
+            val supported = CODEX_DISABLE_FEATURES.filter { it in recognized }
+            val skipped = CODEX_DISABLE_FEATURES.filter { it !in recognized }
+            val note = if (skipped.isNotEmpty()) {
+                "Codex --disable 预检跳过不识别的特性名：${skipped.joinToString(", ")}"
+            } else {
+                ""
+            }
+            if (note.isNotEmpty()) {
+                Log.w(TAG, note)
+                BotHost.logNote(note)
+            }
+            synchronized(codexFeatureLock) {
+                codexFeatureCache = CodexFeatureProbeCache(mtime, size, supported, note)
+            }
+            return supported to note
+        } catch (t: Throwable) {
+            Log.w(TAG, "Codex features list 预检异常: ${t.javaClass.simpleName}")
+            return CODEX_DISABLE_FEATURES to ""
+        } finally {
+            runUninterruptibly {
+                proc?.let { p ->
+                    if (!normalExit || p.isAlive) killProcessAndGroup(p, verifiedPgrp)
+                    closeProcessPipes(p)
+                    if (!normalExit) waitProcessQuietly(p, 500L)
+                }
+                if (!normalExit) {
+                    joinThreadQuietly(tOut, 200L)
+                    joinThreadQuietly(tErr, 200L)
+                }
+            }
+        }
+    }
+
     private fun runViaProot(
         ctx: Context,
         rootfs: File,
@@ -843,6 +1117,98 @@ object LocalCliRunner {
         deadlineNs: Long,
         startedAt: Long,
     ): Result {
+        var disableFeatures = CODEX_DISABLE_FEATURES
+        var preflightNote = ""
+        if (provider == PROVIDER_CODEX) {
+            val budget = minOf(5_000L, remainingMs(deadlineNs) / 4L)
+            val (probed, note) = preflightCodexDisableFeatures(ctx, maxBudgetMs = budget)
+            disableFeatures = probed
+            preflightNote = note
+        }
+
+        val first = runViaProotOnce(
+            ctx = ctx,
+            rootfs = rootfs,
+            prootTmp = prootTmp,
+            prootL2s = prootL2s,
+            provider = provider,
+            prompt = prompt,
+            model = model,
+            webSearch = webSearch,
+            codexDisableFeatures = disableFeatures,
+            timeoutSec = timeoutSec,
+            deadlineNs = deadlineNs,
+            startedAt = startedAt,
+            extraDiagNote = preflightNote,
+        )
+
+        if (!first.ok &&
+            provider == PROVIDER_CODEX &&
+            disableFeatures.isNotEmpty() &&
+            isCodexUnknownFeatureError(first.diag.stderr + "\n" + first.message)
+        ) {
+            val briefErr = first.message.take(200)
+            val warn = "Codex --disable 特性名不识别（$briefErr），已降级为只读沙箱（无 --disable 列表）重试"
+            Log.w(TAG, warn)
+            BotHost.logNote(warn)
+            val codexBin = File(rootfs, "opt/codex")
+            if (isRegularFileNoFollow(codexBin)) {
+                synchronized(codexFeatureLock) {
+                    codexFeatureCache = CodexFeatureProbeCache(
+                        mtime = codexBin.lastModified(),
+                        size = codexBin.length(),
+                        disableFeatures = emptyList(),
+                        note = warn,
+                    )
+                }
+            }
+            if (remainingMs(deadlineNs) >= 2_000L) {
+                val retry = runViaProotOnce(
+                    ctx = ctx,
+                    rootfs = rootfs,
+                    prootTmp = prootTmp,
+                    prootL2s = prootL2s,
+                    provider = provider,
+                    prompt = prompt,
+                    model = model,
+                    webSearch = webSearch,
+                    codexDisableFeatures = emptyList(),
+                    timeoutSec = timeoutSec,
+                    deadlineNs = deadlineNs,
+                    startedAt = startedAt,
+                    extraDiagNote = warn,
+                )
+                return if (retry.ok) {
+                    retry
+                } else {
+                    retry.copy(
+                        message = "${retry.message}（此前因 --disable 不兼容已降级只读重试：$briefErr）",
+                    )
+                }
+            }
+            return first.copy(
+                message = "$warn；剩余超时不足未能重试",
+                diag = first.diag.copy(prootDiag = warn),
+            )
+        }
+        return first
+    }
+
+    private fun runViaProotOnce(
+        ctx: Context,
+        rootfs: File,
+        prootTmp: File,
+        prootL2s: File,
+        provider: String,
+        prompt: String,
+        model: String,
+        webSearch: Boolean,
+        codexDisableFeatures: List<String>,
+        timeoutSec: Int,
+        deadlineNs: Long,
+        startedAt: Long,
+        extraDiagNote: String,
+    ): Result {
         val nativeLibDir = File(ctx.applicationInfo.nativeLibraryDir)
         val prootBin = File(nativeLibDir, "libproot.so")
         val loaderBin = File(nativeLibDir, "libproot-loader.so")
@@ -853,6 +1219,7 @@ object LocalCliRunner {
                 message = "缺少 proot 原生库（${nativeLibDir.absolutePath}）",
                 diag = Diagnostic(
                     backendUsed = "proot",
+                    prootDiag = extraDiagNote,
                     elapsedMs = System.currentTimeMillis() - startedAt,
                 ),
             )
@@ -867,6 +1234,7 @@ object LocalCliRunner {
                 diag = Diagnostic(
                     backendUsed = "proot",
                     exitCode = -1,
+                    prootDiag = extraDiagNote,
                     elapsedMs = System.currentTimeMillis() - startedAt,
                 ),
             )
@@ -889,7 +1257,14 @@ object LocalCliRunner {
             val outGuestPath = "/$GUEST_IO_DIR_NAME/${reqDir.name}/$outFileName"
             val outHostFile = File(reqDir, outFileName)
 
-            val guestArgs = buildGuestArgs(provider, prompt, model, outGuestPath, webSearch = webSearch)
+            val guestArgs = buildGuestArgs(
+                provider = provider,
+                prompt = prompt,
+                model = model,
+                codexOutGuestPath = outGuestPath,
+                webSearch = webSearch,
+                codexDisableFeatures = codexDisableFeatures,
+            )
             val pb = createProotProcessBuilder(ctx, provider, guestArgs, webSearch = webSearch)
                 ?: return Result(
                     ok = false,
@@ -897,6 +1272,7 @@ object LocalCliRunner {
                     message = "缺少 proot 原生库（${nativeLibDir.absolutePath}）",
                     diag = Diagnostic(
                         backendUsed = "proot",
+                        prootDiag = extraDiagNote,
                         elapsedMs = System.currentTimeMillis() - startedAt,
                     ),
                 )
@@ -912,6 +1288,7 @@ object LocalCliRunner {
                         backendUsed = "proot",
                         exitCode = -1,
                         stderr = t.toString(),
+                        prootDiag = extraDiagNote,
                         elapsedMs = System.currentTimeMillis() - startedAt,
                     ),
                 )
@@ -989,6 +1366,7 @@ object LocalCliRunner {
                         backendUsed = "proot",
                         exitCode = -1,
                         stderr = stderrStr,
+                        prootDiag = extraDiagNote,
                         elapsedMs = System.currentTimeMillis() - startedAt,
                     ),
                 )
@@ -1013,7 +1391,7 @@ object LocalCliRunner {
                 stderrState = stderrState,
                 stdinState = if (provider == PROVIDER_CODEX) stdinState else null,
                 codexOutFile = if (provider == PROVIDER_CODEX) outHostFile else null,
-                prootDiag = "",
+                prootDiag = extraDiagNote,
                 startedAt = startedAt,
             )
         } catch (t: Throwable) {
@@ -1025,6 +1403,7 @@ object LocalCliRunner {
                     backendUsed = "proot",
                     exitCode = -1,
                     stderr = t.toString(),
+                    prootDiag = extraDiagNote,
                     elapsedMs = System.currentTimeMillis() - startedAt,
                 ),
             )

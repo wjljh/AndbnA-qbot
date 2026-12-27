@@ -208,11 +208,52 @@ def test_timers_offline():
     shutil.rmtree(base, ignore_errors=True)
 
 
+def test_gemini_auto_disabled_migration():
+    print("[5] 旧版缺少 Gemini 预设时的默认关闭，只恢复一次")
+    with tempfile.TemporaryDirectory() as base:
+        bot = mkbot(base, "botG", "Gemini-完整")
+        meta = os.path.join(bot, "persona_meta.json")
+        write(meta, {"builtin": True, "name": "Gemini-完整"})
+        path = os.path.join(bot, "greetings.json")
+        # 用实际迁移代码重建缺表版本的文件。
+        preset = br._PRESET_GREETINGS.pop("Gemini")
+        try:
+            br._migrate_words(bot)
+        finally:
+            br._PRESET_GREETINGS["Gemini"] = preset
+        old = read(path)
+        check("缺表时默认关闭", old["enabled"] is False and old["preset"] is False)
+        br._migrate_words(bot)
+        restored = read(path)
+        check("补表后自动开启并使用预设", restored["enabled"] is True and restored["preset"] is True
+              and len(br._greetings_conf(bot)["slots"]) == len(preset), restored)
+        br._migrate_words(bot)
+        check("恢复幂等", read(path) == restored)
+        for label, data in [
+                ("恢复后主动关闭", dict(restored, enabled=False)),
+                ("只有显式关闭", {"enabled": False}),
+                ("改过目标", dict(old, targets={"owner": True, "groups": False})),
+                ("改过时段", dict(old, slots=PRESET_FILE["slots"])),
+                ("额外用户设置", dict(old, judge="llm")),
+                ("字符串关闭", dict(old, enabled="false"))]:
+            write(path, data)
+            br._migrate_words(bot)
+            check(label + "保留关闭", br._greetings_conf(bot)["enabled"] is False, read(path))
+        write(path, old)
+        write(meta, {"builtin": False, "name": "Gemini"})
+        br._migrate_words(bot)
+        check("同名自定义人格不恢复", read(path) == old)
+        write(meta, {"builtin": True, "name": "桑多涅-完整"})
+        br._migrate_words(bot)
+        check("不影响别的内置人格", read(path)["enabled"] is False)
+
+
 def main():
     test_preset_disabled()
     test_preset_no_backfill()
     test_custom_disabled()
     test_timers_offline()
+    test_gemini_auto_disabled_migration()
     print("\n%d ok / %d fail" % (len(OK), len(FAIL)))
     return 1 if FAIL else 0
 
