@@ -1,14 +1,1 @@
-{
-  "tag_name": "v3.0.0",
-  "name": "AndbnA 3.0.0",
-  "body": "# AndbnA 3.0.0\n\n- 新增「模型拓展」：在「设置 → 模型拓展」安装本地运行环境并登录后，可把 Codex 或 Antigravity 账号当作模型使用\n- 模型配置新增「模型来源」卡片：HTTP API、Codex 本地、Antigravity 本地可同时启用，各自独立开关并显示状态\n- 支持配置多个 HTTP API：可新建、命名、编辑、删除，每个配置单独保存接口地址、Key 与模型\n- 新增「来源分配」：主回复、判定、摘要、搜索、识图可分别选择模型来源；Bot 新建与编辑也可单独分配来源\n- 本地模型支持识图、联网搜索、生图（生成的表情会入库「表情包」并带描述）与读取可选模型\n- 本地模型以纯文本回复：不会执行群里的搜索、代发、群管等指令标签\n- 新增本地额度上限：本地模型 5 小时额度已用超过设定比例后自动停用（0 = 不限）\n- 新增人格「无人格」：不注入人格设定，让模型以自身口吻聊天；新增人格「Gemini（哈基米）」及定时问候\n- 升级后首次启动会把旧的模型配置迁移为「HTTP API-1」，并显示一次迁移动画\n",
-  "assets": [
-    {
-      "name": "AndbnA-3.0.0-release.apk",
-      "size": 17456083,
-      "browser_download_url": "https://github.com/wjljh/AndbnA-qbot/releases/download/v3.0.0/AndbnA-3.0.0-release.apk",
-      "sha256": "d6c388a1a7d6d3210741d96bda2675f03590a0bc128d0df98e8b783ee8cb3da4"
-    }
-  ],
-  "published_at": "2026-12-27T13:44:39Z"
-}
+{"assets":[{"browser_download_url":"https://github.com/wjljh/AndbnA-qbot/releases/download/v3.0.0/AndbnA-3.0.0-release.apk","name":"AndbnA-3.0.0-release.apk","size":17456083,"sha256":"d6c388a1a7d6d3210741d96bda2675f03590a0bc128d0df98e8b783ee8cb3da4"}],"body":"# AndbnA 3.0.0\n\n- 新增「模型拓展」：在「设置 → 模型拓展」安装本地运行环境并登录后，可把 Codex 或 Antigravity 账号当作模型使用\n- 模型配置新增「模型来源」卡片：HTTP API、Codex 本地、Antigravity 本地可同时启用，各自独立开关并显示状态\n- 支持配置多个 HTTP API：可新建、命名、编辑、删除，每个配置单独保存接口地址、Key 与模型\n- 新增「来源分配」：主回复、判定、摘要、搜索、识图可分别选择模型来源；Bot 新建与编辑也可单独分配来源\n- 本地模型支持识图、联网搜索、生图（生成的表情会入库「表情包」并带描述）与读取可选模型\n- 本地模型以纯文本回复：不会执行群里的搜索、代发、群管等指令标签\n- 新增本地额度上限：本地模型 5 小时额度已用超过设定比例后自动停用（0 = 不限）\n- 新增人格「无人格」：不注入人格设定，让模型以自身口吻聊天；新增人格「Gemini（哈基米）」及定时问候\n- 升级后首次启动会把旧的模型配置迁移为「HTTP API-1」，并显示一次迁移动画\n","name":"AndbnA 3.0.0","published_at":"2026-12-27T13:44:39Z","tag_name":"v3.0.0"}
