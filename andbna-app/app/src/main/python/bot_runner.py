@@ -18241,8 +18241,8 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
     conf = _llm_conf(_base_dir) if _base_dir else None
     # 在识图、历史和网页注入前，仅由本轮原文开启生图；模型文本不承担任何控制功能。
     original_text = incoming or ""
-    generate = bool(_is_local_conf(conf) and str(key or "")[:1] in ("g", "p")
-                    and _wants_drawing(original_text))
+    # 生图意愿交给模型自己判断：本地 CLI 回复都带上生图能力，模型想画就调内置生图工具，不想画就正常回文本
+    generate = bool(_is_local_conf(conf) and str(key or "")[:1] in ("g", "p"))
     self_sticker_fact = ""
     if images:
         vconf = _slot_conf(conf, "vision")
@@ -18409,8 +18409,7 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
             await asyncio.to_thread(_arc_reply_by_key, botdir, key, text)
             if str(key or "")[:1] in ("g", "p"):
                 _sticker_bump(key)
-                sid = (source_sink.get("sticker_id") if generate else
-                       _local_sticker_match(botdir, original_text))
+                sid = (source_sink.get("sticker_id") or _local_sticker_match(botdir, original_text))
                 if sid and re.fullmatch(r"s[0-9]+_[0-9]+", sid):
                     direct = generate and (bool(_sticker_direct.get()) or str(key).startswith("p"))
                     pick, _ = _sticker_pick(appid, botdir, key, sid, direct=direct)

@@ -240,12 +240,19 @@ internal object LocalCliMedia {
     fun generatedTurn(provider: String, stdout: String): Turn? {
         // 只信任协议帧，不从自然语言、Markdown 链接或工具参数提取文件位置。
         var id = ""
+        var text = ""
         for (line in stdout.lineSequence()) {
             if (!line.startsWith("{")) continue
             val frame = runCatching { JSONObject(line) }.getOrNull() ?: continue
             if (provider == LocalCliRunner.PROVIDER_CODEX) {
-                if (frame.optString("type") == "thread.started") {
-                    return Turn(frame.optString("thread_id")).takeIf { sessionId.matches(it.id) }
+                when (frame.optString("type")) {
+                    "thread.started" -> id = frame.optString("thread_id")
+                    "item.completed" -> {
+                        val item = frame.optJSONObject("item")
+                        if (item != null && item.optString("type") == "agent_message") {
+                            text = item.optString("text")
+                        }
+                    }
                 }
             } else when (frame.optString("event")) {
                 "init" -> id = frame.optString("conversation_id")
@@ -256,7 +263,7 @@ internal object LocalCliMedia {
                 }
             }
         }
-        return Turn(id).takeIf { sessionId.matches(id) }
+        return Turn(id, text).takeIf { sessionId.matches(id) }
     }
 
     fun collect(ctx: Context, root: File, provider: String, bot: String, id: String,

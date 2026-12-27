@@ -233,15 +233,17 @@ class LocalToolsTests(unittest.TestCase):
             self.assertEqual(req["stickerBot"], "bot")
             self.assertIn("内置生图工具", req["prompt"])
             self.assertFalse(req["webSearch"])
+            # 模型自己判断不生图（没返回 stickerId）→ 普通文本回复，但请求仍带生图能力
+            bridge.return_value = {"ok": True, "text": "你好呀"}
             self.assertIsNone(asyncio.run(turn(bot, "你好"))[1])
-            self.assertNotIn("stickerBot", bridge.call_args.args[0])
+            self.assertEqual(bridge.call_args.args[0]["stickerBot"], "bot")
             # 普通聊天可根据原文复用生成图，但私聊也不能绕过自主发送的窗口与冷却。
             self.assertIsNone(asyncio.run(turn(bot, "可爱的小鲸鱼"))[1])
             Path(base, "llm.json").write_text(json.dumps({"provider": "codex-local",
                 "sticker_every_n": 0, "sticker_cooldown_min": 0}))
             bridge.return_value = {"ok": True, "text": "是呀<sticker>fake</sticker>"}
             self.assertEqual(asyncio.run(turn(bot, "可爱的小鲸鱼"))[1]["id"], "s100_1")
-            self.assertNotIn("stickerBot", bridge.call_args.args[0])
+            self.assertEqual(bridge.call_args.args[0]["stickerBot"], "bot")
 
     def test_local_reply_with_explicit_http_vision(self):
         config = {"provider": "agy-local", "vision_provider": "http", "vision_model": "eyes",

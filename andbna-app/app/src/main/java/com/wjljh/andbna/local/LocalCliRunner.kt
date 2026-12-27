@@ -1456,9 +1456,13 @@ object LocalCliRunner {
             )
             if (!generate || !outcome.ok) return outcome
             val item = turn?.let {
-                mediaHandled = true
                 LocalCliMedia.collect(ctx, rootfs, provider, stickerBot, it.id, outcome.text, startedAt)
-            } ?: return outcome.copy(ok = false, text = "", code = CODE_BAD_OUTPUT, message = "未收到可入库的生成图片")
+            }
+            if (item == null) {
+                // 生图意愿由模型自己判断：这次没生成图片 → 按普通文本回复返回
+                return outcome
+            }
+            mediaHandled = true
             return outcome.copy(text = item.desc, stickerId = item.id)
         } catch (t: Throwable) {
             return Result(
