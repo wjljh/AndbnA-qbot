@@ -295,17 +295,39 @@ fun BotFormPersonaSection(
     }
 }
 
-/** Bot 模型来源选择卡中的一条候选。 */
+/** Bot 独立来源分配（主回复 + 四个槽位），缺省均为 inherit（跟随全局）。 */
+data class BotModelAllocation(
+    val main: String = BotStore.SLOT_PROVIDER_INHERIT,
+    val judge: String = BotStore.SLOT_PROVIDER_INHERIT,
+    val summary: String = BotStore.SLOT_PROVIDER_INHERIT,
+    val search: String = BotStore.SLOT_PROVIDER_INHERIT,
+    val vision: String = BotStore.SLOT_PROVIDER_INHERIT,
+) {
+    val hasAnyCustom: Boolean
+        get() = main != BotStore.SLOT_PROVIDER_INHERIT ||
+            judge != BotStore.SLOT_PROVIDER_INHERIT ||
+            summary != BotStore.SLOT_PROVIDER_INHERIT ||
+            search != BotStore.SLOT_PROVIDER_INHERIT ||
+            vision != BotStore.SLOT_PROVIDER_INHERIT
+}
+
+/** Bot 模型来源下拉中的一条候选。 */
 data class BotModelChoice(
     val value: String,
     val title: String,
     val summary: String,
     val enabled: Boolean,
+    val isLocal: Boolean = false,
 )
 
 /** Bot 表单模型区块所需的可选来源快照（在 IO 线程组装）。 */
 data class BotModelOptionsState(
     val globalLabel: String = "全局默认",
+    val globalMain: String = BotStore.DEFAULT_LLM_PROVIDER,
+    val globalJudge: String = BotStore.SLOT_PROVIDER_INHERIT,
+    val globalSummary: String = BotStore.SLOT_PROVIDER_INHERIT,
+    val globalSearch: String = BotStore.SLOT_PROVIDER_INHERIT,
+    val globalVision: String = BotStore.SLOT_PROVIDER_INHERIT,
     val choices: List<BotModelChoice> = emptyList(),
     val httpApis: List<HttpApiConfig> = emptyList(),
 )
@@ -320,25 +342,17 @@ fun loadBotModelOptions(ctx: Context): BotModelOptionsState {
     val agyInstalled = rtObj?.optBoolean("agyInstalled", false) ?: false
 
     val choices = ArrayList<BotModelChoice>()
-    choices.add(
-        BotModelChoice(
-            value = BotStore.SLOT_PROVIDER_INHERIT,
-            title = "跟随全局",
-            summary = "使用模型配置的主回复来源（当前：$globalLabel）",
-            enabled = true,
-        )
-    )
     apis.forEach { item ->
         val ks = BotStore.readHttpApiKeyState(ctx, item.id)
         val hasKey = ks.plain.isNotBlank() || ks.broken
         val hasApi = item.api.isNotBlank()
         val usable = cfg.enabledHttp && hasApi && hasKey
         val summary = when {
-            !cfg.enabledHttp -> "HTTP API 未在模型配置中启用"
+            !cfg.enabledHttp -> "HTTP API 未启用"
             !hasApi && !hasKey -> "未填接口地址和 API Key"
             !hasApi -> "未填接口地址"
             !hasKey -> "未填 API Key"
-            else -> "${item.model.ifBlank { "deepseek-chat" }} · ${item.api}"
+            else -> item.model.ifBlank { "deepseek-chat" }
         }
         choices.add(
             BotModelChoice(
@@ -346,6 +360,7 @@ fun loadBotModelOptions(ctx: Context): BotModelOptionsState {
                 title = item.name,
                 summary = summary,
                 enabled = usable,
+                isLocal = false,
             )
         )
     }
@@ -356,12 +371,13 @@ fun loadBotModelOptions(ctx: Context): BotModelOptionsState {
             value = LocalCliRunner.PROVIDER_CODEX,
             title = "Codex 本地",
             summary = when {
-                !cfg.enabledCodexLocal -> "未在模型配置中启用"
-                !codexInstalled -> "未安装（前往模型拓展安装）"
-                codexModel.isNotBlank() -> "本地 CLI · $codexModel"
-                else -> "使用手机内本地 Codex CLI"
+                !cfg.enabledCodexLocal -> "未启用"
+                !codexInstalled -> "未安装"
+                codexModel.isNotBlank() -> codexModel
+                else -> "本地 Codex CLI"
             },
             enabled = codexUsable,
+            isLocal = true,
         )
     )
     val agyUsable = cfg.enabledAgyLocal && agyInstalled
@@ -371,77 +387,314 @@ fun loadBotModelOptions(ctx: Context): BotModelOptionsState {
             value = LocalCliRunner.PROVIDER_AGY,
             title = "Antigravity 本地",
             summary = when {
-                !cfg.enabledAgyLocal -> "未在模型配置中启用"
-                !agyInstalled -> "未安装（前往模型拓展安装）"
-                agyModel.isNotBlank() -> "本地 CLI · $agyModel"
-                else -> "使用手机内本地 Antigravity CLI"
+                !cfg.enabledAgyLocal -> "未启用"
+                !agyInstalled -> "未安装"
+                agyModel.isNotBlank() -> agyModel
+                else -> "本地 Antigravity CLI"
             },
             enabled = agyUsable,
+            isLocal = true,
         )
     )
     return BotModelOptionsState(
         globalLabel = globalLabel,
+        globalMain = cfg.provider,
+        globalJudge = cfg.judgeProvider,
+        globalSummary = cfg.summaryProvider,
+        globalSearch = cfg.searchLlmProvider,
+        globalVision = cfg.visionProvider,
         choices = choices,
         httpApis = apis,
     )
 }
 
+private data class BotSlotDropdownOption(
+    val value: String,
+    val label: String,
+    val summary: String?,
+    val enabled: Boolean,
+)
+
+private fun buildBotSlotOptions(
+    options: BotModelOptionsState,
+    currentValue: String,
+    allowLocal: Boolean,
+    allowOff: Boolean,
+    inheritSummary: String,
+): List<BotSlotDropdownOption> {
+    val out = ArrayList<BotSlotDropdownOption>()
+    out.add(
+        BotSlotDropdownOption(
+            value = BotStore.SLOT_PROVIDER_INHERIT,
+            label = "跟随全局",
+            summary = inheritSummary,
+            enabled = true,
+        )
+    )
+    options.choices.forEach { c ->
+        if (!allowLocal && c.isLocal) return@forEach
+        out.add(
+            BotSlotDropdownOption(
+                value = c.value,
+                label = c.title,
+                summary = if (c.enabled) c.summary else "${c.summary}（不可用）",
+                enabled = c.enabled,
+            )
+        )
+    }
+    if (allowOff) {
+        out.add(
+            BotSlotDropdownOption(
+                value = BotStore.SLOT_PROVIDER_OFF,
+                label = "关闭",
+                summary = "停用此槽位",
+                enabled = true,
+            )
+        )
+    }
+    if (currentValue != BotStore.SLOT_PROVIDER_INHERIT && out.none { it.value == currentValue }) {
+        out.add(
+            BotSlotDropdownOption(
+                value = currentValue,
+                label = BotStore.sourceDisplayName(currentValue, options.httpApis),
+                summary = "原选来源已不可用，请重新选择",
+                enabled = false,
+            )
+        )
+    }
+    return out
+}
+
+private fun botSlotSummary(
+    value: String,
+    globalSlot: String,
+    botMain: String,
+    globalMain: String,
+    allowLocal: Boolean,
+    apis: List<HttpApiConfig>,
+): String = when (value) {
+    BotStore.SLOT_PROVIDER_INHERIT -> {
+        val effGlobal = if (globalSlot == BotStore.SLOT_PROVIDER_INHERIT) {
+            val effMain = if (botMain != BotStore.SLOT_PROVIDER_INHERIT) botMain else globalMain
+            if (!allowLocal && !BotStore.isHttpSource(effMain)) {
+                "本地不支持识图，将视为关闭"
+            } else {
+                BotStore.sourceDisplayName(effMain, apis)
+            }
+        } else if (globalSlot == BotStore.SLOT_PROVIDER_OFF) {
+            "关闭"
+        } else {
+            BotStore.sourceDisplayName(globalSlot, apis)
+        }
+        "跟随全局（当前：$effGlobal）"
+    }
+    BotStore.SLOT_PROVIDER_OFF -> "已关闭该槽位"
+    else -> "独立使用 ${BotStore.sourceDisplayName(value, apis)}"
+}
+
 /**
  * 模型区块：
- *  · 继承 ON = 跟随全局（模型配置的主回复来源）；
- *  · 继承 OFF = 显示「选择卡片」：跟随全局 + 各 HTTP API 配置（按名字）+ Codex 本地 + Antigravity 本地
- *    （未启用 / 未安装 / 缺凭据的来源灰掉不可选）。
- *  · 仅写入本 bot 的 localbots.json（llm_source），不再修改全局模型配置。
+ *  · 继承 ON = 跟随全局（模型配置的来源分配）；
+ *  · 继承 OFF = 显示一张本 bot 自己的「来源分配」卡片，结构与全局一致：
+ *    主回复来源 / 判定来源 / 摘要来源 / 搜索-LLM 来源 / 识图来源；
+ *    每个下拉提供：跟随全局 / 各 HTTP API（按名字）/ Codex 本地 / Antigravity 本地 / 关闭（识图无本地；不可用灰显）。
+ *  · 仅写入本 bot 的 localbots.json（llm_source 及四个 llm_*_source），不修改全局 llm.json。
  */
 @Composable
 fun BotFormModelSection(
     inherit: Boolean,
     onInheritChange: (Boolean) -> Unit,
-    selectedSource: String,
-    onSelectSource: (String) -> Unit,
+    allocation: BotModelAllocation,
+    onAllocationChange: (BotModelAllocation) -> Unit,
     options: BotModelOptionsState,
     bottomGap: Dp = PanelTokens.CardSpacing,
 ) {
-    val activeLabel = BotStore.sourceDisplayName(selectedSource, options.httpApis)
-    val missingSelected = !inherit &&
-        selectedSource != BotStore.SLOT_PROVIDER_INHERIT &&
-        options.choices.none { it.value == selectedSource }
+    val mainLabel = BotStore.sourceDisplayName(allocation.main, options.httpApis)
+    val customCount = listOf(
+        allocation.main,
+        allocation.judge,
+        allocation.summary,
+        allocation.search,
+        allocation.vision,
+    ).count { it != BotStore.SLOT_PROVIDER_INHERIT }
+
+    val inheritRowSummary = when {
+        inherit -> "跟随全局（主回复：${options.globalLabel}）"
+        customCount == 0 -> "已关闭继承（当前各项仍跟随全局，可在下方单独指定）"
+        allocation.main != BotStore.SLOT_PROVIDER_INHERIT && customCount == 1 ->
+            "独立分配：主回复 $mainLabel（仅影响本 bot）"
+        else -> "独立分配：已自定义 $customCount 项（仅影响本 bot）"
+    }
 
     PrefSection(
         title = "模型",
-        modifier = if (bottomGap > 0.dp) Modifier.padding(bottom = bottomGap) else Modifier,
+        modifier = if (inherit && bottomGap > 0.dp) Modifier.padding(bottom = bottomGap) else Modifier,
     ) {
         PrefSwitchRow(
             title = "继承模型配置",
-            summary = if (inherit) {
-                "跟随全局（${options.globalLabel}）"
-            } else {
-                "独立选择：$activeLabel（仅影响本 bot）"
-            },
+            summary = inheritRowSummary,
             checked = inherit,
             onCheckedChange = { on ->
                 onInheritChange(on)
-                if (on) onSelectSource(BotStore.SLOT_PROVIDER_INHERIT)
+                if (on) onAllocationChange(BotModelAllocation())
             },
         )
-        if (!inherit) {
-            options.choices.forEach { choice ->
-                PrefDivider()
-                PrefChoiceRow(
-                    title = choice.title,
-                    summary = choice.summary,
-                    selected = selectedSource == choice.value,
-                    enabled = choice.enabled,
-                    onClick = { onSelectSource(choice.value) },
-                )
-            }
-            if (missingSelected) {
+    }
+
+    if (!inherit) {
+        val mainOpts = buildBotSlotOptions(
+            options = options,
+            currentValue = allocation.main,
+            allowLocal = true,
+            allowOff = false,
+            inheritSummary = "当前全局：${options.globalLabel}",
+        )
+        val judgeOpts = buildBotSlotOptions(
+            options = options,
+            currentValue = allocation.judge,
+            allowLocal = true,
+            allowOff = true,
+            inheritSummary = "回落全局判定来源",
+        )
+        val summaryOpts = buildBotSlotOptions(
+            options = options,
+            currentValue = allocation.summary,
+            allowLocal = true,
+            allowOff = true,
+            inheritSummary = "回落全局摘要来源",
+        )
+        val searchOpts = buildBotSlotOptions(
+            options = options,
+            currentValue = allocation.search,
+            allowLocal = true,
+            allowOff = true,
+            inheritSummary = "回落全局搜索-LLM 来源",
+        )
+        val visionOpts = buildBotSlotOptions(
+            options = options,
+            currentValue = allocation.vision,
+            allowLocal = false,
+            allowOff = true,
+            inheritSummary = "回落全局识图来源",
+        )
+
+        val anyMissing = listOf(
+            allocation.main to mainOpts,
+            allocation.judge to judgeOpts,
+            allocation.summary to summaryOpts,
+            allocation.search to searchOpts,
+            allocation.vision to visionOpts,
+        ).any { (v, list) ->
+            v != BotStore.SLOT_PROVIDER_INHERIT &&
+                v != BotStore.SLOT_PROVIDER_OFF &&
+                options.choices.none { it.value == v } &&
+                list.any { it.value == v && !it.enabled }
+        }
+
+        PrefSection(
+            title = "来源分配",
+            modifier = if (bottomGap > 0.dp) Modifier.padding(bottom = bottomGap) else Modifier,
+        ) {
+            PrefDropdownRow(
+                title = "主回复来源",
+                summary = if (allocation.main == BotStore.SLOT_PROVIDER_INHERIT) {
+                    "跟随全局（当前：${options.globalLabel}）"
+                } else {
+                    "独立使用 ${BotStore.sourceDisplayName(allocation.main, options.httpApis)}"
+                },
+                items = mainOpts.map { it.label },
+                itemEnabled = mainOpts.map { it.enabled },
+                itemSummaries = mainOpts.map { it.summary },
+                selectedIndex = mainOpts.indexOfFirst { it.value == allocation.main }.coerceAtLeast(0),
+                onSelectedIndexChange = { i ->
+                    val picked = mainOpts.getOrNull(i) ?: return@PrefDropdownRow
+                    onAllocationChange(allocation.copy(main = picked.value))
+                },
+            )
+            PrefDivider()
+            PrefDropdownRow(
+                title = "判定来源",
+                summary = botSlotSummary(
+                    allocation.judge,
+                    options.globalJudge,
+                    allocation.main,
+                    options.globalMain,
+                    allowLocal = true,
+                    options.httpApis,
+                ),
+                items = judgeOpts.map { it.label },
+                itemEnabled = judgeOpts.map { it.enabled },
+                itemSummaries = judgeOpts.map { it.summary },
+                selectedIndex = judgeOpts.indexOfFirst { it.value == allocation.judge }.coerceAtLeast(0),
+                onSelectedIndexChange = { i ->
+                    val picked = judgeOpts.getOrNull(i) ?: return@PrefDropdownRow
+                    onAllocationChange(allocation.copy(judge = picked.value))
+                },
+            )
+            PrefDropdownRow(
+                title = "摘要来源",
+                summary = botSlotSummary(
+                    allocation.summary,
+                    options.globalSummary,
+                    allocation.main,
+                    options.globalMain,
+                    allowLocal = true,
+                    options.httpApis,
+                ),
+                items = summaryOpts.map { it.label },
+                itemEnabled = summaryOpts.map { it.enabled },
+                itemSummaries = summaryOpts.map { it.summary },
+                selectedIndex = summaryOpts.indexOfFirst { it.value == allocation.summary }.coerceAtLeast(0),
+                onSelectedIndexChange = { i ->
+                    val picked = summaryOpts.getOrNull(i) ?: return@PrefDropdownRow
+                    onAllocationChange(allocation.copy(summary = picked.value))
+                },
+            )
+            PrefDropdownRow(
+                title = "搜索-LLM 来源",
+                summary = botSlotSummary(
+                    allocation.search,
+                    options.globalSearch,
+                    allocation.main,
+                    options.globalMain,
+                    allowLocal = true,
+                    options.httpApis,
+                ),
+                items = searchOpts.map { it.label },
+                itemEnabled = searchOpts.map { it.enabled },
+                itemSummaries = searchOpts.map { it.summary },
+                selectedIndex = searchOpts.indexOfFirst { it.value == allocation.search }.coerceAtLeast(0),
+                onSelectedIndexChange = { i ->
+                    val picked = searchOpts.getOrNull(i) ?: return@PrefDropdownRow
+                    onAllocationChange(allocation.copy(search = picked.value))
+                },
+            )
+            PrefDropdownRow(
+                title = "识图来源",
+                summary = botSlotSummary(
+                    allocation.vision,
+                    options.globalVision,
+                    allocation.main,
+                    options.globalMain,
+                    allowLocal = false,
+                    options.httpApis,
+                ),
+                items = visionOpts.map { it.label },
+                itemEnabled = visionOpts.map { it.enabled },
+                itemSummaries = visionOpts.map { it.summary },
+                selectedIndex = visionOpts.indexOfFirst { it.value == allocation.vision }.coerceAtLeast(0),
+                onSelectedIndexChange = { i ->
+                    val picked = visionOpts.getOrNull(i) ?: return@PrefDropdownRow
+                    onAllocationChange(allocation.copy(vision = picked.value))
+                },
+            )
+            if (anyMissing) {
                 PrefNote(
-                    text = "原选来源（$activeLabel）已不存在，请重新选择",
+                    text = "部分已选来源已不存在，请重新选择",
                     color = PanelTokens.ErrorColor,
                 )
             } else {
-                PrefNote(text = "不可用的来源已灰显，可前往「设置 → 模型配置」启用或新建 HTTP API。")
+                PrefNote(text = "仅影响本 bot，不会改动全局配置；不可用的来源已灰显，可前往「设置 → 模型配置」启用或新建 HTTP API。")
             }
         }
     }

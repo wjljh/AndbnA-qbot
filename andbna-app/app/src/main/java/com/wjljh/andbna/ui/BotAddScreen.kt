@@ -19,6 +19,7 @@ import com.wjljh.andbna.ui.component.BotFormField
 import com.wjljh.andbna.ui.component.BotFormModelSection
 import com.wjljh.andbna.ui.component.BotFormPersonaSection
 import com.wjljh.andbna.ui.component.BotFormSecretSection
+import com.wjljh.andbna.ui.component.BotModelAllocation
 import com.wjljh.andbna.ui.component.BotModelOptionsState
 import com.wjljh.andbna.ui.component.loadBotModelOptions
 import com.wjljh.andbna.ui.component.PanelPillRow
@@ -55,7 +56,7 @@ fun BotAddScreen(metrics: Metrics, onBack: () -> Unit, onCreated: (String) -> Un
     var enabled by remember { mutableStateOf(true) }
     var persona by remember { mutableStateOf("") }
     var inherit by remember { mutableStateOf(true) }
-    var llmSource by remember { mutableStateOf(BotStore.SLOT_PROVIDER_INHERIT) }
+    var modelAllocation by remember { mutableStateOf(BotModelAllocation()) }
     var modelOptions by remember { mutableStateOf(BotModelOptionsState()) }
 
     var personas by remember { mutableStateOf<List<String>>(emptyList()) }
@@ -95,8 +96,13 @@ fun BotAddScreen(metrics: Metrics, onBack: () -> Unit, onCreated: (String) -> Un
             withContext(Dispatchers.IO) {
                 val old = BotStore.load(ctx).firstOrNull { it.appid == id }
                 val newSecret = secret.trim()
-                val resolvedSource = if (inherit) BotStore.SLOT_PROVIDER_INHERIT
-                else BotStore.normalizeBotLlmSource(llmSource, modelOptions.httpApis)
+                val resolvedAlloc = if (inherit) BotModelAllocation() else BotModelAllocation(
+                    main = BotStore.normalizeBotLlmSource(modelAllocation.main, modelOptions.httpApis),
+                    judge = BotStore.normalizeSlotProvider(modelAllocation.judge, allowLocal = true, modelOptions.httpApis),
+                    summary = BotStore.normalizeSlotProvider(modelAllocation.summary, allowLocal = true, modelOptions.httpApis),
+                    search = BotStore.normalizeSlotProvider(modelAllocation.search, allowLocal = true, modelOptions.httpApis),
+                    vision = BotStore.normalizeSlotProvider(modelAllocation.vision, allowLocal = false, modelOptions.httpApis),
+                )
                 val nextBot = if (old != null) {
                     // 覆盖已有 bot 时用 old.copy 保留延迟/判定覆盖与损坏密文兜底，避免静默抹掉高级配置
                     old.copy(
@@ -106,8 +112,12 @@ fun BotAddScreen(metrics: Metrics, onBack: () -> Unit, onCreated: (String) -> Un
                         persona = persona,
                         enabled = enabled,
                         name = name.trim().ifBlank { old.name },
-                        useGlobalLlm = resolvedSource == BotStore.SLOT_PROVIDER_INHERIT,
-                        llmSource = resolvedSource,
+                        useGlobalLlm = !resolvedAlloc.hasAnyCustom,
+                        llmSource = resolvedAlloc.main,
+                        llmJudgeSource = resolvedAlloc.judge,
+                        llmSummarySource = resolvedAlloc.summary,
+                        llmSearchSource = resolvedAlloc.search,
+                        llmVisionSource = resolvedAlloc.vision,
                     )
                 } else {
                     LocalBot(
@@ -116,8 +126,12 @@ fun BotAddScreen(metrics: Metrics, onBack: () -> Unit, onCreated: (String) -> Un
                         persona = persona,
                         enabled = enabled,
                         name = name.trim(),
-                        useGlobalLlm = resolvedSource == BotStore.SLOT_PROVIDER_INHERIT,
-                        llmSource = resolvedSource,
+                        useGlobalLlm = !resolvedAlloc.hasAnyCustom,
+                        llmSource = resolvedAlloc.main,
+                        llmJudgeSource = resolvedAlloc.judge,
+                        llmSummarySource = resolvedAlloc.summary,
+                        llmSearchSource = resolvedAlloc.search,
+                        llmVisionSource = resolvedAlloc.vision,
                     )
                 }
                 BotStore.upsert(ctx, nextBot)
@@ -193,12 +207,12 @@ fun BotAddScreen(metrics: Metrics, onBack: () -> Unit, onCreated: (String) -> Un
             bottomGap = 0.dp,
         )
 
-        // ④ 模型：继承开关 / 按 bot 独立选择模型来源卡片
+        // ④ 模型：继承开关 / 按 bot 独立来源分配卡片
         BotFormModelSection(
             inherit = inherit,
             onInheritChange = { inherit = it },
-            selectedSource = llmSource,
-            onSelectSource = { llmSource = it },
+            allocation = modelAllocation,
+            onAllocationChange = { modelAllocation = it },
             options = modelOptions,
             bottomGap = 0.dp,
         )

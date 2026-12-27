@@ -45,6 +45,7 @@ import com.wjljh.andbna.ui.component.BotFormField
 import com.wjljh.andbna.ui.component.BotFormModelSection
 import com.wjljh.andbna.ui.component.BotFormPersonaSection
 import com.wjljh.andbna.ui.component.BotFormSecretSection
+import com.wjljh.andbna.ui.component.BotModelAllocation
 import com.wjljh.andbna.ui.component.BotModelOptionsState
 import com.wjljh.andbna.ui.component.loadBotModelOptions
 import com.wjljh.andbna.ui.component.AppToast
@@ -148,7 +149,7 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
     var persona by remember(appid) { mutableStateOf("") }
     var enabled by remember(appid) { mutableStateOf(false) }
     var inherit by remember(appid) { mutableStateOf(true) }
-    var llmSource by remember(appid) { mutableStateOf(BotStore.SLOT_PROVIDER_INHERIT) }
+    var modelAllocation by remember(appid) { mutableStateOf(BotModelAllocation()) }
     var modelOptions by remember(appid) { mutableStateOf(BotModelOptionsState()) }
     // 人格下拉的数据源：assets/personas 的内置档 + files/personas 的自定义档（导入 / 删除后重算）
     var personas by remember { mutableStateOf<List<String>>(emptyList()) }
@@ -275,9 +276,15 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
         name = loaded?.name.orEmpty()
         persona = loaded?.persona.orEmpty()
         enabled = loaded?.enabled ?: false
-        val normSource = BotStore.normalizeBotLlmSource(loaded?.llmSource, opts.httpApis)
-        llmSource = normSource
-        inherit = normSource == BotStore.SLOT_PROVIDER_INHERIT
+        val loadedAlloc = BotModelAllocation(
+            main = BotStore.normalizeBotLlmSource(loaded?.llmSource, opts.httpApis),
+            judge = BotStore.normalizeSlotProvider(loaded?.llmJudgeSource, allowLocal = true, opts.httpApis),
+            summary = BotStore.normalizeSlotProvider(loaded?.llmSummarySource, allowLocal = true, opts.httpApis),
+            search = BotStore.normalizeSlotProvider(loaded?.llmSearchSource, allowLocal = true, opts.httpApis),
+            vision = BotStore.normalizeSlotProvider(loaded?.llmVisionSource, allowLocal = false, opts.httpApis),
+        )
+        modelAllocation = loadedAlloc
+        inherit = !loadedAlloc.hasAnyCustom
         modelOptions = opts
         personas = plist
         // 迁移：老 bot 没有 persona_meta.json 的，打开时就地按「当前人格来源」补一份
@@ -359,8 +366,13 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                 val old = BotStore.load(ctx).firstOrNull { it.appid == appid }
                 val prevWords = WordsStore.loadBot(ctx, appid)
                 val newSecret = secret.trim()
-                val resolvedSource = if (inherit) BotStore.SLOT_PROVIDER_INHERIT
-                else BotStore.normalizeBotLlmSource(llmSource, modelOptions.httpApis)
+                val resolvedAlloc = if (inherit) BotModelAllocation() else BotModelAllocation(
+                    main = BotStore.normalizeBotLlmSource(modelAllocation.main, modelOptions.httpApis),
+                    judge = BotStore.normalizeSlotProvider(modelAllocation.judge, allowLocal = true, modelOptions.httpApis),
+                    summary = BotStore.normalizeSlotProvider(modelAllocation.summary, allowLocal = true, modelOptions.httpApis),
+                    search = BotStore.normalizeSlotProvider(modelAllocation.search, allowLocal = true, modelOptions.httpApis),
+                    vision = BotStore.normalizeSlotProvider(modelAllocation.vision, allowLocal = false, modelOptions.httpApis),
+                )
                 if (old != null) {
                     BotStore.upsert(
                         ctx,
@@ -372,8 +384,12 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                             persona = persona,
                             enabled = enabled,
                             name = name.trim(),
-                            useGlobalLlm = resolvedSource == BotStore.SLOT_PROVIDER_INHERIT,
-                            llmSource = resolvedSource,
+                            useGlobalLlm = !resolvedAlloc.hasAnyCustom,
+                            llmSource = resolvedAlloc.main,
+                            llmJudgeSource = resolvedAlloc.judge,
+                            llmSummarySource = resolvedAlloc.summary,
+                            llmSearchSource = resolvedAlloc.search,
+                            llmVisionSource = resolvedAlloc.vision,
                             // Bot 互聊：判定三档 + 延迟区间（"" / 0,0 = 跟随全局）
                             judgeLevelOverride = judgeOverride,
                             replyDelayMinMs = delayMinMs,
@@ -439,7 +455,11 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                 val changed = slotChanged || old != null && old.let { o ->
                     o.persona != persona ||
                         o.name.trim() != name.trim() ||
-                        o.llmSource != resolvedSource ||
+                        o.llmSource != resolvedAlloc.main ||
+                        o.llmJudgeSource != resolvedAlloc.judge ||
+                        o.llmSummarySource != resolvedAlloc.summary ||
+                        o.llmSearchSource != resolvedAlloc.search ||
+                        o.llmVisionSource != resolvedAlloc.vision ||
                         o.secret != secret.trim().ifBlank { o.secret } ||
                         o.judgeLevelOverride != judgeOverride ||
                         o.replyDelayMinMs != delayMinMs ||
@@ -874,12 +894,12 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                     )
                 }
 
-                // ⑨ 模型：继承开关 / 按 bot 独立选择模型来源卡片（与「添加 bot」页同一份共享组件）
+                // ⑨ 模型：继承开关 / 按 bot 独立来源分配卡片（与「添加 bot」页同一份共享组件）
                 BotFormModelSection(
                     inherit = inherit,
                     onInheritChange = { inherit = it },
-                    selectedSource = llmSource,
-                    onSelectSource = { llmSource = it },
+                    allocation = modelAllocation,
+                    onAllocationChange = { modelAllocation = it },
                     options = modelOptions,
                     bottomGap = 0.dp,
                 )

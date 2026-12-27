@@ -324,6 +324,8 @@ fun PrefDropdownRow(
     icon: ImageVector? = null,
     enabled: Boolean = true,
     collapsedText: String? = null,
+    itemEnabled: List<Boolean>? = null,
+    itemSummaries: List<String?>? = null,
 ) {
     PanelDropdown(
         title = title,
@@ -336,6 +338,8 @@ fun PrefDropdownRow(
         insideMargin = PrefTokens.RowInside,
         startAction = icon?.let { { PrefRowIcon(it) } },
         collapsedText = collapsedText,
+        itemEnabled = itemEnabled,
+        itemSummaries = itemSummaries,
     )
 }
 

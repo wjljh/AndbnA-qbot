@@ -20,6 +20,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -140,6 +141,19 @@ fun ModelConfigScreen(
 
     var codexStatusSubtitle by remember { mutableStateOf("检测中…") }
     var agyStatusSubtitle by remember { mutableStateOf("检测中…") }
+
+    // 思考强度（全局 llm.json 的 reasoning_effort）：仅 HTTP API 生效，本地 CLI 不适用
+    var effort by remember {
+        mutableStateOf(
+            ModelPrefs.read(ctx, "llm_reasoning_effort").trim().let {
+                if (effortPresetIndex(it) >= 0) it.lowercase() else it
+            },
+        )
+    }
+    var effortCustomOpen by remember { mutableStateOf(false) }
+    var verifyBusy by remember { mutableStateOf(false) }
+    var verifyDetail by remember { mutableStateOf("") }
+    var verifyOpen by remember { mutableStateOf(false) }
 
     // 上下文窗口（token）：压缩阈值 = 它的 75%，默认 131072（128K）
     var contextWindow by remember {
@@ -275,6 +289,42 @@ fun ModelConfigScreen(
     val enabledSourceKeys = buildEnabledSourceKeys(enabledHttp, enabledCodexLocal, enabledAgyLocal, httpApis)
     val anyLocalEnabled = enabledCodexLocal || enabledAgyLocal
 
+    /** 验证思考强度：用当前主回复（或首个）HTTP API 发一次最小请求验证平台是否接受 reasoning_effort。 */
+    fun runVerifyEffort() {
+        if (!enabledHttp) {
+            AppToast.show("未启用 HTTP API，不支持验证 HTTP 思考强度")
+            return
+        }
+        val target = BotStore.findHttpApi(httpApis, llmProvider) ?: httpApis.firstOrNull()
+        val targetKey = target?.let { httpKeyStates[it.id]?.plain }.orEmpty().trim()
+        if (target == null || target.api.isBlank() || targetKey.isBlank()) {
+            AppToast.show("请先在「HTTP API 配置」填写接口地址和 API Key，再验证思考强度")
+            return
+        }
+        if (effort.isBlank()) AppToast.show("未设思考强度，本次按平台默认验（${target.name}）")
+        verifyBusy = true
+        verifyDetail = ""
+        verifyOpen = false
+        scope.launch {
+            val raw = withContext(Dispatchers.IO) {
+                BotHost.verifyReasoning(
+                    ctx,
+                    target.api.trim(),
+                    targetKey,
+                    target.model.trim().ifBlank { "deepseek-chat" },
+                    effort.trim(),
+                )
+            }
+            val o = runCatching { JSONObject(raw) }.getOrNull()
+            verifyBusy = false
+            if (!enabledHttp) return@launch
+            AppToast.show(
+                o?.optString("line").orEmpty().ifBlank { "未验出结果：接口一个结论都没回" }
+            )
+            verifyDetail = o?.optString("detail").orEmpty()
+        }
+    }
+
     fun toggleSource(sourceGroup: String, checked: Boolean) {
         if (checked) {
             when (sourceGroup) {
@@ -381,6 +431,7 @@ fun ModelConfigScreen(
         val snapLocalModel = localModel
         val snapLocalModelCodex = localModelCodex
         val snapLocalModelAgy = localModelAgy
+        val snapEffort = effort
         val snapWindow = contextWindow
         val snapWeb = webOn
         val snapPersonaStyle = personaStyle
@@ -412,6 +463,7 @@ fun ModelConfigScreen(
                         localModelCodex = snapLocalModelCodex,
                         localModelAgy = snapLocalModelAgy,
                         localTimeoutSec = resolvedTimeout,
+                        effort = snapEffort,
                         window = snapWindow,
                         web = snapWeb,
                         personaStyle = snapPersonaStyle,
@@ -636,6 +688,103 @@ fun ModelConfigScreen(
                             AppToast.show("识图来源已选「${visionSlotLabels[i]}」，点保存才落盘")
                         },
                     )
+                }
+
+                // ③′ 思考强度（全局 llm.json 的 reasoning_effort）：仅 HTTP API 生效，本地 CLI 不适用
+                val effortTrim = effort.trim()
+                val effortPresetAt = effortPresetIndex(effortTrim)
+                val effortCustomShown = effortCustomOpen || (effortTrim.isNotEmpty() && effortPresetAt < 0)
+                val effortIndex = when {
+                    effortCustomShown -> EFFORT_ITEMS.lastIndex
+                    effortTrim.isEmpty() -> 0
+                    else -> effortPresetAt + 1
+                }
+                PrefSection(title = "思考强度") {
+                    if (!enabledHttp) {
+                        PrefBasicRow(
+                            title = "思考强度（reasoning_effort）",
+                            summary = "仅 HTTP API 来源生效，本地 CLI 不适用",
+                            enabled = false,
+                        )
+                    } else {
+                        PrefDropdownRow(
+                            title = "取值",
+                            summary = if (effortTrim.isEmpty()) "不带这个字段（平台默认）"
+                            else "发出去的是 $effortTrim（仅 HTTP 来源生效）",
+                            items = EFFORT_ITEMS,
+                            selectedIndex = effortIndex,
+                            onSelectedIndexChange = { i ->
+                                verifyDetail = ""
+                                verifyOpen = false
+                                when {
+                                    i == EFFORT_ITEMS.lastIndex -> {
+                                        effortCustomOpen = true
+                                        AppToast.show("各家取值不同，比如 default，填完点确定")
+                                    }
+                                    i == 0 -> {
+                                        effortCustomOpen = false
+                                        effort = ""
+                                        AppToast.show("选了不指定，请求里不带 reasoning_effort")
+                                    }
+                                    else -> {
+                                        effortCustomOpen = false
+                                        effort = effortWire(EFFORT_DISPLAYS[i - 1])
+                                        AppToast.show(
+                                            "已选「${EFFORT_DISPLAYS[i - 1]}」，发送值 $effort，点保存才落盘"
+                                        )
+                                    }
+                                }
+                            },
+                        )
+                        PrefNote(
+                            text = if (effortTrim.isEmpty())
+                                "这次不带 reasoning_effort，按平台默认（仅 HTTP 来源生效，本地 CLI 不适用）"
+                            else "这次发出去的是 $effortTrim，大写只是显示（仅 HTTP 来源生效，本地 CLI 不适用）",
+                            color = PanelColors.primary,
+                        )
+                        if (effortCustomShown) {
+                            PrefCardContent {
+                                PanelEllipsisField(
+                                    value = effort,
+                                    onValueChange = { effort = it },
+                                    hint = "填任意值，例如 default",
+                                    label = "自定义思考强度",
+                                    mono = false,
+                                )
+                                PanelChip(
+                                    text = "确定",
+                                    onClick = { effortCustomOpen = false },
+                                )
+                            }
+                        }
+                        PrefNote(
+                            text = "官方 DeepSeek 可选 None / Minimal / Low / Medium / High / Xhigh / Ultra / Max",
+                        )
+                        PrefCardContent {
+                            PanelPillRow {
+                                PanelPrimaryButton(
+                                    text = if (verifyBusy) "验证中…" else "验证思考强度",
+                                    modifier = Modifier.fillMaxWidth(),
+                                    enabled = configLoaded && !verifyBusy && !saving,
+                                    onClick = { runVerifyEffort() },
+                                )
+                            }
+                            if (verifyDetail.isNotBlank()) {
+                                PanelChip(
+                                    text = if (verifyOpen) "收起详情" else "展开详情",
+                                    onClick = { verifyOpen = !verifyOpen },
+                                )
+                                if (verifyOpen) {
+                                    Text(
+                                        text = verifyDetail,
+                                        fontSize = 12.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = PanelColors.onSurfaceVariantSummary,
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
 
                 // ④ 本地模型设置：Codex / Antigravity 专用模型、超时、5 小时额度上限
@@ -1216,6 +1365,14 @@ private fun ModelPickSheet(
     }
 }
 
+private val EFFORT_DISPLAYS = listOf("None", "Minimal", "Low", "Medium", "High", "Xhigh", "Ultra", "Max")
+private val EFFORT_ITEMS = listOf("不指定，用平台默认") + EFFORT_DISPLAYS + listOf("自定义…")
+
+private fun effortWire(display: String): String = display.lowercase()
+
+private fun effortPresetIndex(wire: String): Int =
+    if (wire.isEmpty()) -1 else EFFORT_DISPLAYS.indexOfFirst { it.equals(wire, ignoreCase = true) }
+
 private val WINDOW_PRESETS = listOf(
     "64K" to "65536",
     "128K" to "131072",
@@ -1367,6 +1524,7 @@ private object ModelPrefs {
         "enabled_http", "enabled_codex_local", "enabled_agy_local",
         "judge_provider", "summary_provider", "search_llm_provider", "vision_provider",
         "local_quota_limit_percent",
+        "llm_reasoning_effort",
         "llm_context_window", "web_search_enabled", "search_persona_style",
         "search_auto_decide", "search_provider", "search_base", "search_auth",
         "search_fields",
@@ -1415,6 +1573,7 @@ private object ModelPrefs {
         localModelCodex: String,
         localModelAgy: String,
         localTimeoutSec: Int,
+        effort: String,
         window: String,
         web: Boolean,
         personaStyle: Boolean,
@@ -1449,6 +1608,7 @@ private object ModelPrefs {
             .putString("local_model_agy", localModelAgy.trim())
             .putString("local_timeout_sec", normTimeout.toString())
             .putString(KEY_PENDING_RUNTIME_SYNC, "1")
+            .putString("llm_reasoning_effort", effort.trim())
             .putString("llm_context_window", window.trim().ifBlank { BotStore.DEFAULT_CONTEXT_WINDOW })
             .putString("web_search_enabled", if (web) "1" else "0")
             .putString("search_persona_style", if (personaStyle) "1" else "0")

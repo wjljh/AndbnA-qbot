@@ -1328,6 +1328,27 @@ _PROVIDER_FLAGS = {"http": "enabled_http", "codex-local": "enabled_codex_local",
 # search_provider 是联网后端，搜索转述用独立的 search_llm_provider。
 _SLOT_PROVIDERS = {"judge": "judge_provider", "summary": "summary_provider",
                    "search": "search_llm_provider", "vision": "vision_provider"}
+# 每 bot 独立来源分配字段（localbots.json），缺项或 inherit 回落全局对应槽位。
+_BOT_SLOT_FIELDS = {
+    "reply": "llm_source",
+    "judge": "llm_judge_source",
+    "summary": "llm_summary_source",
+    "search": "llm_search_source",
+    "vision": "llm_vision_source",
+}
+
+
+def _norm_bot_slot_source(raw, allow_local=True, is_main=False):
+    s = str(raw or "").strip().lower()
+    if not s or s == "inherit":
+        return "inherit"
+    if s == "off":
+        return "off"
+    if _is_known_provider(s):
+        if not allow_local and s in _LOCAL_PROVIDERS:
+            return "off"
+        return s
+    return "inherit" if is_main else "off"
 
 
 def _is_http_provider(provider):
@@ -1390,9 +1411,19 @@ def _resolve_http_entry(conf, provider):
 
 
 def _provider_for(conf, kind):
-    main = str(conf.get("provider") or "http").strip().lower() or "http"
-    field = _SLOT_PROVIDERS.get(kind)
+    kind_norm = str(kind or "reply").strip().lower() or "reply"
+    main = str(conf.get("main_provider") or conf.get("provider") or "http").strip().lower() or "http"
+    field = _SLOT_PROVIDERS.get(kind_norm)
     choice = str(conf.get(field) or "").strip().lower() if field else ""
+    # 兼容直接传入未经过 _llm_settings 合并的原始 conf：若上下文存在 _usage_appid，则补充查 bot 级覆盖。
+    if "_bot_sources_applied" not in conf:
+        aid = str(_usage_appid.get() or "").strip()
+        if aid:
+            bot_srcs = _bot_llm_sources(aid, _base_dir)
+            if bot_srcs["reply"] != "inherit":
+                main = bot_srcs["reply"]
+            if field and bot_srcs.get(kind_norm, "inherit") != "inherit":
+                choice = bot_srcs[kind_norm]
     if not choice or choice == "inherit":
         # 旧配置的未知主来源沿用 HTTP；显式指定的未知槽位不回退。
         choice = main if (_is_known_provider(main) or main == "off") else "http"
@@ -1429,23 +1460,30 @@ def _can_use_vision(conf):
     return bool(entry and entry.get("api") and entry.get("key"))
 
 
-def _bot_llm_source(appid, base_dir=""):
-    """读取单只 bot 的模型来源覆盖（localbots.json 的 llm_source），缺项或 inherit 表示跟随全局。"""
+def _bot_llm_sources(appid, base_dir=""):
+    """读取单只 bot 的全部来源覆盖（主回复 + 四个槽位），缺项或 inherit 表示跟随全局。"""
+    default = {k: "inherit" for k in _BOT_SLOT_FIELDS}
     aid = str(appid or "").strip()
     if not aid:
-        return "inherit"
+        return default
     try:
         entry = _my_entry(aid, _roster(base_dir or _base_dir))
     except Exception:
         entry = None
     if not entry:
-        return "inherit"
-    raw = str(entry.get("llm_source") or "").strip().lower()
-    if not raw or raw == "inherit":
-        return "inherit"
-    if _is_known_provider(raw) or raw == "off":
-        return raw
-    return "inherit"
+        return default
+    return {
+        "reply": _norm_bot_slot_source(entry.get("llm_source"), allow_local=True, is_main=True),
+        "judge": _norm_bot_slot_source(entry.get("llm_judge_source"), allow_local=True, is_main=False),
+        "summary": _norm_bot_slot_source(entry.get("llm_summary_source"), allow_local=True, is_main=False),
+        "search": _norm_bot_slot_source(entry.get("llm_search_source"), allow_local=True, is_main=False),
+        "vision": _norm_bot_slot_source(entry.get("llm_vision_source"), allow_local=False, is_main=False),
+    }
+
+
+def _bot_llm_source(appid, base_dir=""):
+    """读取单只 bot 的主模型来源覆盖（localbots.json 的 llm_source），缺项或 inherit 表示跟随全局。"""
+    return _bot_llm_sources(appid, base_dir)["reply"]
 
 
 def _llm_conf(base_dir, appid=""):
@@ -1468,12 +1506,11 @@ def _llm_settings(base_dir, appid=""):
               if v is not None and (v != "" or k in local_models or k == "http_apis")})
     http_apis = _parse_http_apis(c.get("http_apis")) or []
     llm_provider = str(c.get("provider") or "http").strip().lower()
-    # 单 bot 模型来源覆盖：优先级高于全局 provider
+    # 单 bot 模型来源分配覆盖：主回复与四个槽位各自优先级高于全局（inherit → 回落全局）
     aid = str(appid or _usage_appid.get() or "").strip()
-    if aid:
-        bot_src = _bot_llm_source(aid, base_dir)
-        if bot_src and bot_src != "inherit":
-            llm_provider = bot_src
+    bot_srcs = _bot_llm_sources(aid, base_dir) if aid else None
+    if bot_srcs and bot_srcs["reply"] != "inherit":
+        llm_provider = bot_srcs["reply"]
     key = str(c.get("key") or "").strip()
     api = _norm_chat_api(c.get("api"))
     model = str(c.get("model") or "").strip() or "deepseek-chat"
@@ -1537,7 +1574,13 @@ def _llm_settings(base_dir, appid=""):
     action_enabled = bool(ae) if isinstance(ae, bool) else False
     providers = {field: str(c.get(field) or "").strip().lower() or "inherit"
                  for field in _SLOT_PROVIDERS.values()}
+    if bot_srcs:
+        for slot_kind, field in _SLOT_PROVIDERS.items():
+            bs = bot_srcs.get(slot_kind, "inherit")
+            if bs and bs != "inherit":
+                providers[field] = bs
     return {"provider": llm_provider, **providers,
+            "_bot_sources_applied": aid,
             "http_apis": http_apis,
             "_runtime_version": runtime.get("_runtime_version", 0),
             **{flag: _provider_enabled(c, name) for name, flag in _PROVIDER_FLAGS.items()},
@@ -10086,19 +10129,17 @@ def _roster(base=""):
         nm = str(e.get("name") or "").strip()
         if not nm or nm == appid:
             nm = (_persona_name(botdir) if botdir else "") or (appid[:8] or "未命名")
-        raw_src = str(e.get("llm_source") or "").strip().lower()
-        if not raw_src or raw_src == "inherit":
-            bot_src = "inherit"
-        elif _is_known_provider(raw_src) or raw_src == "off":
-            bot_src = raw_src
-        else:
-            bot_src = "inherit"
+        bot_src = _norm_bot_slot_source(e.get("llm_source"), allow_local=True, is_main=True)
         out.append({
             "appid": appid,
             "name": nm,
             "botdir": botdir,
             "enabled": bool(e.get("enabled", True)),
             "llm_source": bot_src,
+            "llm_judge_source": _norm_bot_slot_source(e.get("llm_judge_source"), allow_local=True, is_main=False),
+            "llm_summary_source": _norm_bot_slot_source(e.get("llm_summary_source"), allow_local=True, is_main=False),
+            "llm_search_source": _norm_bot_slot_source(e.get("llm_search_source"), allow_local=True, is_main=False),
+            "llm_vision_source": _norm_bot_slot_source(e.get("llm_vision_source"), allow_local=False, is_main=False),
             "judge_level_override": str(e.get("judge_level_override") or "").strip().lower(),
             "dmin": _int_or(e.get("reply_delay_min_ms"), 0, 0, 600000),
             "dmax": _int_or(e.get("reply_delay_max_ms"), 0, 0, 600000),

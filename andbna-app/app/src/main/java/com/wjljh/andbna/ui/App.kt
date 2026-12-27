@@ -41,6 +41,7 @@ import com.wjljh.andbna.local.PullBack
 import com.wjljh.andbna.local.RunMode
 import com.wjljh.andbna.ui.component.AppToastHost
 import com.wjljh.andbna.ui.component.LocalPageBackdrop
+import com.wjljh.andbna.ui.component.ModelMigrationOverlayHost
 import com.wjljh.andbna.ui.component.PanelTokens
 import com.wjljh.andbna.ui.component.SecondaryTopBar
 import com.wjljh.andbna.ui.component.bottombar.BottomBarMiuix
@@ -168,6 +169,8 @@ fun PanelApp() {
             )
             // 「发现新版本」弹窗的唯一宿主：放最外层，主页 / 二级页（关于）查到新版弹的都是这一个窗
             UpdateFoundDialogHost()
+            // 升级一次性模型配置迁移遮罩动画（仅检测到旧版单套配置且未迁移过时展示一次）
+            ModelMigrationOverlayHost()
         }
     }
 }

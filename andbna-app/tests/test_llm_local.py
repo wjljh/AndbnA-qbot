@@ -714,6 +714,130 @@ class MultiHttpAndPerBotTests(unittest.TestCase):
             self.assertEqual(req.full_url, "https://b.example.org/user/balance")
             self.assertEqual(req.get_header("Authorization"), "Bearer key-b")
 
+    def test_per_bot_slot_overrides_and_inherit_fallback(self):
+        self.write_llm({
+            "provider": "http:http-1",
+            "judge_provider": "http:http-2",
+            "summary_provider": "codex-local",
+            "search_llm_provider": "inherit",
+            "vision_provider": "http:http-1",
+            "enabled_http": True,
+            "enabled_codex_local": True,
+            "enabled_agy_local": True,
+        })
+        mem_apis = [
+            {"id": "http-1", "name": "A", "api": "https://a.example.org", "model": "m-a", "key": "key-a"},
+            {"id": "http-2", "name": "B", "api": "https://b.example.org", "model": "m-b", "key": "key-b"},
+        ]
+        br.set_llm("key-a", "https://a.example.org", "m-a", http_apis=mem_apis)
+        self.write_bots([
+            {
+                "appid": "bot1", "name": "一号", "enabled": True,
+                "llm_source": "inherit",
+                "llm_judge_source": "inherit",
+                "llm_summary_source": "inherit",
+                "llm_search_source": "inherit",
+                "llm_vision_source": "inherit",
+            },
+            {
+                "appid": "bot2", "name": "二号", "enabled": True,
+                "llm_source": "codex-local",
+                "llm_judge_source": "agy-local",
+                "llm_summary_source": "off",
+                "llm_search_source": "http:http-2",
+                "llm_vision_source": "http:http-2",
+            },
+            {
+                "appid": "bot3", "name": "三号", "enabled": True,
+                "llm_source": "inherit",
+                "llm_judge_source": "inherit",
+                "llm_summary_source": "http:http-1",
+                "llm_search_source": "off",
+                "llm_vision_source": "codex-local",
+            },
+        ])
+
+        # bot1：全 inherit → 全部回落全局槽位
+        self.assertEqual(br._conf_for("reply", appid="bot1")["provider"], "http:http-1")
+        self.assertEqual(br._conf_for("judge", appid="bot1")["provider"], "http:http-2")
+        self.assertEqual(br._conf_for("summary", appid="bot1")["provider"], "codex-local")
+        self.assertEqual(br._conf_for("search", appid="bot1")["provider"], "http:http-1")
+        self.assertEqual(br._conf_for("vision", appid="bot1")["provider"], "http:http-1")
+
+        # bot2：每个槽位各自独立覆盖
+        self.assertEqual(br._conf_for("reply", appid="bot2")["provider"], "codex-local")
+        self.assertEqual(br._conf_for("judge", appid="bot2")["provider"], "agy-local")
+        self.assertIsNone(br._conf_for("summary", appid="bot2"))
+        s2 = br._conf_for("search", appid="bot2")
+        v2 = br._conf_for("vision", appid="bot2")
+        self.assertEqual((s2["provider"], s2["model"], s2["key"]), ("http:http-2", "m-b", "key-b"))
+        self.assertEqual((v2["provider"], v2["model"], v2["key"]), ("http:http-2", "m-b", "key-b"))
+
+        # bot3：judge inherit 回落全局 http:http-2；summary 覆盖为 http:http-1；search=off；vision 脏本地值被拒
+        self.assertEqual(br._conf_for("reply", appid="bot3")["provider"], "http:http-1")
+        self.assertEqual(br._conf_for("judge", appid="bot3")["provider"], "http:http-2")
+        self.assertEqual(br._conf_for("summary", appid="bot3")["provider"], "http:http-1")
+        self.assertIsNone(br._conf_for("search", appid="bot3"))
+        self.assertIsNone(br._conf_for("vision", appid="bot3"))
+
+    def test_per_bot_slot_override_via_usage_appid_and_dispatch(self):
+        self.write_llm({
+            "provider": "http:http-1",
+            "judge_provider": "http:http-1",
+            "vision_provider": "off",
+            "enabled_http": True,
+            "enabled_codex_local": True,
+            "enabled_agy_local": True,
+        })
+        mem_apis = [
+            {"id": "http-1", "name": "A", "api": "https://a.example.org", "model": "m-a", "key": "key-a"},
+            {"id": "http-2", "name": "B", "api": "https://b.example.org", "model": "m-b", "key": "key-b"},
+        ]
+        br.set_llm("key-a", "https://a.example.org", "m-a", http_apis=mem_apis)
+        self.write_bots([
+            {
+                "appid": "bot2", "name": "二号", "enabled": True,
+                "llm_source": "codex-local",
+                "llm_judge_source": "off",
+                "llm_vision_source": "http:http-2",
+            },
+        ])
+
+        tok = br._usage_appid.set("bot2")
+        try:
+            # 通过 _usage_appid 隐式生效（不显式传 appid）
+            self.assertEqual(br._conf_for("reply")["provider"], "codex-local")
+            self.assertIsNone(br._conf_for("judge"))
+            self.assertEqual(br._conf_for("vision")["provider"], "http:http-2")
+
+            # 未经 _llm_settings 合并的原始 conf 在 _provider_for / _slot_conf 下也能识别 bot 级覆盖
+            raw_conf = {
+                "provider": "http:http-1",
+                "judge_provider": "http:http-1",
+                "vision_provider": "off",
+                "enabled_http": True,
+                "enabled_codex_local": True,
+                "http_apis": br._parse_http_apis(mem_apis),
+            }
+            self.assertEqual(br._provider_for(raw_conf, "reply"), "codex-local")
+            self.assertEqual(br._provider_for(raw_conf, "judge"), "off")
+            self.assertEqual(br._provider_for(raw_conf, "vision"), "http:http-2")
+            slot_v = br._slot_conf(raw_conf, "vision")
+            self.assertEqual((slot_v["provider"], slot_v["key"]), ("http:http-2", "key-b"))
+        finally:
+            br._usage_appid.reset(tok)
+
+        # 真实 _reply 派发：bot2 主回复走 codex-local，但识图槽位覆盖了全局 off → 走 http-2
+        images = [{"url": "https://example.org/cat.png"}]
+        with patch.object(br, "_sticker_self_identify", return_value=""), \
+                patch.object(br, "_vision_suffix", return_value="一只橘猫") as vision, \
+                patch.object(llm_local, "_bridge_call", return_value={"ok": True, "text": "可爱猫猫"}) as bridge:
+            out = asyncio.run(br._reply("bot2", str(self.bot2), "p1", "", "看看", images))
+        self.assertEqual(out, "可爱猫猫")
+        vconf = vision.call_args.args[1]
+        self.assertEqual((vconf["slot"], vconf["provider"], vconf["key"]), ("vision", "http:http-2", "key-b"))
+        self.assertEqual(bridge.call_args.args[0]["provider"], "codex-local")
+
 
 if __name__ == "__main__":
     unittest.main()

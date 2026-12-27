@@ -40,10 +40,15 @@ data class LocalBot(
     val enabled: Boolean = false,
     /** 显示名：给这个 bot 起个好记的名字，空则回落到 AppID */
     val name: String = "",
-    /** 是否沿用全局的模型配置（与 [llmSource] 同步：llmSource=="inherit" 时为 true） */
+    /** 是否沿用全局的模型配置（与五个 per-bot 来源字段同步：全为 "inherit" 时为 true） */
     val useGlobalLlm: Boolean = true,
-    /** 本 bot 独立选择的模型来源：inherit | http:<id> | codex-local | agy-local */
+    /** 本 bot 独立选择的主回复来源：inherit | http:<id> | codex-local | agy-local */
     val llmSource: String = BotStore.SLOT_PROVIDER_INHERIT,
+    /** 本 bot 四个槽位独立来源：inherit | http:<id> | codex-local | agy-local | off（识图不含本地） */
+    val llmJudgeSource: String = BotStore.SLOT_PROVIDER_INHERIT,
+    val llmSummarySource: String = BotStore.SLOT_PROVIDER_INHERIT,
+    val llmSearchSource: String = BotStore.SLOT_PROVIDER_INHERIT,
+    val llmVisionSource: String = BotStore.SLOT_PROVIDER_INHERIT,
     /** 回复判定三档覆盖："" = 跟随全局 / conservative / normal / eager（键名 judge_level_override） */
     val judgeLevelOverride: String = "",
     /** 本 bot 的回复延迟（毫秒）：0 = 用全局（键名 reply_delay_min_ms / reply_delay_max_ms） */
@@ -55,6 +60,14 @@ data class LocalBot(
     val secretRaw: String = "",
 ) {
     val title: String get() = name.ifBlank { appid }
+
+    /** 只要主回复或任一槽位不是 inherit，即视为本 bot 有独立来源分配。 */
+    val hasCustomLlmConfig: Boolean
+        get() = llmSource != BotStore.SLOT_PROVIDER_INHERIT ||
+            llmJudgeSource != BotStore.SLOT_PROVIDER_INHERIT ||
+            llmSummarySource != BotStore.SLOT_PROVIDER_INHERIT ||
+            llmSearchSource != BotStore.SLOT_PROVIDER_INHERIT ||
+            llmVisionSource != BotStore.SLOT_PROVIDER_INHERIT
 
     /** 落盘一律加密：业务代码用的 [secret] 始终是明文，加密只发生在这里 */
     fun toJson(fallbackRaw: String = ""): JSONObject {
@@ -80,8 +93,12 @@ data class LocalBot(
             .put("persona", persona)
             .put("enabled", enabled)
             .put("name", name)
-            .put("use_global_llm", llmSource == BotStore.SLOT_PROVIDER_INHERIT)
+            .put("use_global_llm", !hasCustomLlmConfig)
             .put("llm_source", llmSource)
+            .put("llm_judge_source", llmJudgeSource)
+            .put("llm_summary_source", llmSummarySource)
+            .put("llm_search_source", llmSearchSource)
+            .put("llm_vision_source", llmVisionSource)
             // Bot 互聊：每 bot 的判定覆盖 + 延迟覆盖（0 = 用全局）
             .put("judge_level_override", judgeLevelOverride)
             .put("reply_delay_min_ms", replyDelayMinMs)
@@ -95,6 +112,15 @@ data class LocalBot(
             val decrypted = if (encrypted) SecureStore.decryptOrNull(raw) else raw
             val broken = encrypted && decrypted == null
             val normSource = BotStore.normalizeBotLlmSource(j.optString("llm_source", ""))
+            val normJudge = BotStore.normalizeSlotProvider(j.optString("llm_judge_source", ""), allowLocal = true)
+            val normSummary = BotStore.normalizeSlotProvider(j.optString("llm_summary_source", ""), allowLocal = true)
+            val normSearch = BotStore.normalizeSlotProvider(j.optString("llm_search_source", ""), allowLocal = true)
+            val normVision = BotStore.normalizeSlotProvider(j.optString("llm_vision_source", ""), allowLocal = false)
+            val hasCustom = normSource != BotStore.SLOT_PROVIDER_INHERIT ||
+                normJudge != BotStore.SLOT_PROVIDER_INHERIT ||
+                normSummary != BotStore.SLOT_PROVIDER_INHERIT ||
+                normSearch != BotStore.SLOT_PROVIDER_INHERIT ||
+                normVision != BotStore.SLOT_PROVIDER_INHERIT
             return LocalBot(
                 appid = j.optString("appid"),
                 // 旧明文没有前缀，原样读出；BotStore.load 负责在密钥库可用时加密写回
@@ -102,8 +128,12 @@ data class LocalBot(
                 persona = j.optString("persona"),
                 enabled = j.optBoolean("enabled"),
                 name = j.optString("name"),
-                useGlobalLlm = normSource == BotStore.SLOT_PROVIDER_INHERIT,
+                useGlobalLlm = !hasCustom,
                 llmSource = normSource,
+                llmJudgeSource = normJudge,
+                llmSummarySource = normSummary,
+                llmSearchSource = normSearch,
+                llmVisionSource = normVision,
                 judgeLevelOverride = normJudge(j.optString("judge_level_override")),
                 replyDelayMinMs = j.optInt("reply_delay_min_ms", 0).coerceAtLeast(0),
                 replyDelayMaxMs = j.optInt("reply_delay_max_ms", 0).coerceAtLeast(0),
@@ -432,8 +462,12 @@ object BotStore {
                     .put("persona", b.persona)
                     .put("enabled", b.enabled)
                     .put("name", b.name)
-                    .put("use_global_llm", b.llmSource == SLOT_PROVIDER_INHERIT)
+                    .put("use_global_llm", !b.hasCustomLlmConfig)
                     .put("llm_source", b.llmSource)
+                    .put("llm_judge_source", b.llmJudgeSource)
+                    .put("llm_summary_source", b.llmSummarySource)
+                    .put("llm_search_source", b.llmSearchSource)
+                    .put("llm_vision_source", b.llmVisionSource)
                     // 每 bot 的判定 / 延迟覆盖（"" 与 0 = 用全局），Python 侧按 bot 现读
                     .put("judge_level_override", b.judgeLevelOverride)
                     .put("reply_delay_min_ms", b.replyDelayMinMs)
@@ -480,6 +514,12 @@ object BotStore {
 
     /** prefs 里保存 HTTP API 配置数组的键名（不含 key）。 */
     const val KEY_HTTP_APIS = "http_apis"
+
+    /** 一次性旧配置（单套 api/key/model → http_apis）迁移及遮罩动画完成标记。 */
+    const val KEY_HTTP_APIS_MIGRATED = "http_apis_migration_v1_done"
+
+    /** 若后台服务先于 UI 完成了旧配置数据迁移，记录此标记让 UI 补播一次迁移遮罩动画。 */
+    private const val KEY_HTTP_APIS_MIGRATION_PENDING_UI = "http_apis_migration_pending_ui"
 
     /** HTTP API id 合法格式（如 http-1、http-2）。 */
     private val VALID_HTTP_ID_RE = Regex("^[a-z0-9][a-z0-9_-]{0,63}$")
@@ -738,8 +778,49 @@ object BotStore {
                 edit.putString(slotKey, httpSourceValue("http-1"))
             }
         }
+        if (prefs.getString(KEY_HTTP_APIS_MIGRATED, "") != "1") {
+            edit.putString(KEY_HTTP_APIS_MIGRATION_PENDING_UI, "1")
+        }
         edit.commit()
         return migrated
+    }
+
+    /**
+     * 是否需要展示一次性升级迁移遮罩动画：
+     * - 已打过 [KEY_HTTP_APIS_MIGRATED] 标记 → false（绝不重复弹）；
+     * - 后台已先迁移并留下 pending_ui 标记 → true；
+     * - prefs 与 llm.json 均无 http_apis 且存在旧版 api/key → true；
+     * - 其余（全新安装或已是新版）→ false。
+     */
+    fun needsHttpApisMigration(ctx: Context): Boolean = synchronized(llmJsonLock) {
+        val prefs = sp(ctx)
+        if (prefs.getString(KEY_HTTP_APIS_MIGRATED, "") == "1") return@synchronized false
+        if (prefs.getString(KEY_HTTP_APIS_MIGRATION_PENDING_UI, "") == "1") return@synchronized true
+        if (prefs.contains(KEY_HTTP_APIS)) return@synchronized false
+        val existing = readLlmJsonFile(ctx)
+        if (existing != null && existing.has(KEY_HTTP_APIS) && !existing.isNull(KEY_HTTP_APIS)) {
+            return@synchronized false
+        }
+        val legacyApi = prefs.getString("llm_api", "").orEmpty().trim()
+            .ifBlank { (existing?.opt("api") as? String)?.trim().orEmpty() }
+        val legacyKeyRaw = prefs.getString("llm_key", "").orEmpty().trim()
+        legacyApi.isNotBlank() || legacyKeyRaw.isNotBlank()
+    }
+
+    /**
+     * 执行旧版单套模型配置向多 HTTP API 配置（http-1「HTTP API-1」）的一次性迁移，
+     * 写回 localbot/llm.json 并打上永久完成标记（幂等、仅在 app 私有目录内操作）。
+     */
+    fun runHttpApisMigration(ctx: Context): Boolean = synchronized(llmJsonLock) {
+        val prefs = sp(ctx)
+        val existing = readLlmJsonFile(ctx)
+        resolveHttpApisFrom(prefs, existing)
+        val writeOk = writeLlmJson(ctx)
+        prefs.edit()
+            .putString(KEY_HTTP_APIS_MIGRATED, "1")
+            .remove(KEY_HTTP_APIS_MIGRATION_PENDING_UI)
+            .commit()
+        writeOk
     }
 
     /** 线程安全读取全局 HTTP API 列表（含自动旧配置迁移）。 */
@@ -836,9 +917,11 @@ object BotStore {
         if (matches(cfg.searchLlmProvider)) refs.add("搜索-LLM 来源")
         if (matches(cfg.visionProvider)) refs.add("识图来源")
         load(ctx).forEach { b ->
-            if (matches(b.llmSource)) {
-                refs.add("Bot「${b.title}」")
-            }
+            if (matches(b.llmSource)) refs.add("Bot「${b.title}」主回复")
+            if (matches(b.llmJudgeSource)) refs.add("Bot「${b.title}」判定")
+            if (matches(b.llmSummarySource)) refs.add("Bot「${b.title}」摘要")
+            if (matches(b.llmSearchSource)) refs.add("Bot「${b.title}」搜索-LLM")
+            if (matches(b.llmVisionSource)) refs.add("Bot「${b.title}」识图")
         }
         return refs
     }

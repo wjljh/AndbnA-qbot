@@ -206,8 +206,12 @@ object BackupIO {
                 .put("name", b.name)
                 .put("enabled", b.enabled)
                 .put("persona", b.persona)
-                .put("use_global_llm", b.llmSource == BotStore.SLOT_PROVIDER_INHERIT)
+                .put("use_global_llm", !b.hasCustomLlmConfig)
                 .put("llm_source", b.llmSource)
+                .put("llm_judge_source", b.llmJudgeSource)
+                .put("llm_summary_source", b.llmSummarySource)
+                .put("llm_search_source", b.llmSearchSource)
+                .put("llm_vision_source", b.llmVisionSource)
                 .put("judge_level_override", b.judgeLevelOverride)
                 .put("reply_delay_min_ms", b.replyDelayMinMs)
                 .put("reply_delay_max_ms", b.replyDelayMaxMs)
@@ -561,6 +565,31 @@ object BackupIO {
         } else {
             old?.llmSource ?: BotStore.SLOT_PROVIDER_INHERIT
         }
+        val llmJudgeSource = if (p.has("llm_judge_source")) {
+            BotStore.normalizeSlotProvider(p.optString("llm_judge_source", ""), allowLocal = true)
+        } else {
+            old?.llmJudgeSource ?: BotStore.SLOT_PROVIDER_INHERIT
+        }
+        val llmSummarySource = if (p.has("llm_summary_source")) {
+            BotStore.normalizeSlotProvider(p.optString("llm_summary_source", ""), allowLocal = true)
+        } else {
+            old?.llmSummarySource ?: BotStore.SLOT_PROVIDER_INHERIT
+        }
+        val llmSearchSource = if (p.has("llm_search_source")) {
+            BotStore.normalizeSlotProvider(p.optString("llm_search_source", ""), allowLocal = true)
+        } else {
+            old?.llmSearchSource ?: BotStore.SLOT_PROVIDER_INHERIT
+        }
+        val llmVisionSource = if (p.has("llm_vision_source")) {
+            BotStore.normalizeSlotProvider(p.optString("llm_vision_source", ""), allowLocal = false)
+        } else {
+            old?.llmVisionSource ?: BotStore.SLOT_PROVIDER_INHERIT
+        }
+        val hasCustom = llmSource != BotStore.SLOT_PROVIDER_INHERIT ||
+            llmJudgeSource != BotStore.SLOT_PROVIDER_INHERIT ||
+            llmSummarySource != BotStore.SLOT_PROVIDER_INHERIT ||
+            llmSearchSource != BotStore.SLOT_PROVIDER_INHERIT ||
+            llmVisionSource != BotStore.SLOT_PROVIDER_INHERIT
         return LocalBot(
             appid = p.optString("appid").trim(),
             // 密钥不在备份里：同一个 AppID 沿用本机已有的（含原密文损坏状态）；新 bot 只能是空（用户自己填）
@@ -568,8 +597,12 @@ object BackupIO {
             persona = p.optString("persona", ""),
             enabled = p.optBoolean("enabled", false),
             name = p.optString("name", ""),
-            useGlobalLlm = llmSource == BotStore.SLOT_PROVIDER_INHERIT,
+            useGlobalLlm = !hasCustom,
             llmSource = llmSource,
+            llmJudgeSource = llmJudgeSource,
+            llmSummarySource = llmSummarySource,
+            llmSearchSource = llmSearchSource,
+            llmVisionSource = llmVisionSource,
             judgeLevelOverride = if (p.has("judge_level_override")) {
                 LocalBot.normJudge(p.optString("judge_level_override", ""))
             } else {

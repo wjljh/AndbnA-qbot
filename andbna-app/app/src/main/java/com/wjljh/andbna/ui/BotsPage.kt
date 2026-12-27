@@ -200,10 +200,20 @@ fun BotsPage(
 
                     // Expansion 的源锚点：卡片自己报 bounds，点击后二级页从这张卡展开
                     val source = Modifier.navTransitionSource(route = Route.BotEdit(b.appid))
+                    val hasSlotOverride = b.llmJudgeSource != BotStore.SLOT_PROVIDER_INHERIT ||
+                        b.llmSummarySource != BotStore.SLOT_PROVIDER_INHERIT ||
+                        b.llmSearchSource != BotStore.SLOT_PROVIDER_INHERIT ||
+                        b.llmVisionSource != BotStore.SLOT_PROVIDER_INHERIT
+                    val botModelLabel = when {
+                        !b.hasCustomLlmConfig -> "跟随全局"
+                        b.llmSource == BotStore.SLOT_PROVIDER_INHERIT -> "跟随全局（独立槽位）"
+                        hasSlotOverride -> "${BotStore.sourceDisplayName(b.llmSource, httpApis)}（独立槽位）"
+                        else -> BotStore.sourceDisplayName(b.llmSource, httpApis)
+                    }
                     BotCard(
                         modifier = source,
                         bot = b,
-                        modelLabel = BotStore.sourceDisplayName(b.llmSource, httpApis),
+                        modelLabel = botModelLabel,
                         status = runtime[b.appid].orEmpty(),
                         onToggle = onToggle,
                         onEdit = onEdit,

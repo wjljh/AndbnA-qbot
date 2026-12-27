@@ -78,6 +78,8 @@ fun PanelDropdown(
     insideMargin: PaddingValues = BasicComponentDefaults.InsideMargin,
     startAction: (@Composable () -> Unit)? = null,
     collapsedText: String? = null,
+    itemEnabled: List<Boolean>? = null,
+    itemSummaries: List<String?>? = null,
 ) {
     val isEnabled = enabled && items.isNotEmpty()
     var isExpanded by remember { mutableStateOf(false) }
@@ -175,10 +177,15 @@ fun PanelDropdown(
                 anchor = anchor,
             ) {
                 items.forEachIndexed { index, text ->
+                    val enabledItem = itemEnabled?.getOrNull(index) ?: true
+                    val summaryItem = itemSummaries?.getOrNull(index)
                     GlassPopupItem(
                         text = text,
+                        summary = summaryItem,
+                        enabled = enabledItem,
                         selected = index == selectedIndex,
                         onClick = {
+                            if (!enabledItem) return@GlassPopupItem
                             haptic.performHapticFeedback(HapticFeedbackType.Confirm)
                             isExpanded = false
                             onSelectedIndexChange(index)
