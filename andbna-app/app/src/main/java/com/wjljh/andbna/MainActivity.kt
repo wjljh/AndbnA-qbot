@@ -2,11 +2,14 @@ package com.wjljh.andbna
 
 import android.content.Intent
 import android.os.Bundle
+import android.system.Os
+import android.system.OsConstants
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import com.wjljh.andbna.data.initAppContext
 import com.wjljh.andbna.local.BotHost
+import com.wjljh.andbna.local.LocalAuthManager
 import com.wjljh.andbna.local.LocalCliBridge
 import com.wjljh.andbna.local.LocalCliRunner
 import com.wjljh.andbna.local.PullBack
@@ -15,6 +18,7 @@ import com.wjljh.andbna.ui.AndbnATheme
 import com.wjljh.andbna.ui.PanelApp
 import org.json.JSONObject
 import java.io.File
+import java.util.UUID
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -51,23 +55,35 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
-     * 临时自检入口：通过 adb am start 传入 local_cli_selftest_provider 触发本地模型调用，
-     * 将结果与诊断信息落盘到 files/model-runtime/selftest.json。
+     * 临时自检入口：通过 adb am start 传入 local_cli_selftest_provider 触发本地模型调用或登录自检，
+     * 将结果与诊断信息落盘到 files/model-runtime/<outName>（默认 selftest.json）。
+     *
+     * 可选 extra `local_cli_selftest_action`：
+     * - 缺省：走原模型补全自检
+     * - auth_status / auth_start / auth_poll / auth_submit / auth_cancel / auth_logout / auth_start_cancel：
+     *   调用 LocalAuthManager 对应方法并落盘 JSON 结果
      */
     private fun handleLocalCliSelftestIntent(intent: Intent?) {
         if (intent == null || !intent.hasExtra(EXTRA_SELFTEST_PROVIDER)) return
-        // exported Activity 防外部拉起：需要私有目录里的开关文件才响应自检
-        if (!File(applicationContext.filesDir, "model-runtime/selftest.enabled").isFile) return
+        // exported Activity 防外部拉起：一次性开关文件，命中即原子删除（非普通文件或删不掉则拒绝执行）
+        val switchFile = File(LocalCliRunner.runtimeDir(applicationContext), "selftest.enabled")
+        val isSwitchReg = runCatching {
+            OsConstants.S_ISREG(Os.lstat(switchFile.absolutePath).st_mode)
+        }.getOrDefault(false)
+        if (!isSwitchReg || !switchFile.delete()) return
+
         val provider = intent.getStringExtra(EXTRA_SELFTEST_PROVIDER).orEmpty().trim()
+        val action = intent.getStringExtra(EXTRA_SELFTEST_ACTION).orEmpty().trim().lowercase()
+        val code = intent.getStringExtra(EXTRA_SELFTEST_CODE).orEmpty()
         val prompt = intent.getStringExtra(EXTRA_SELFTEST_PROMPT).orEmpty().ifBlank { "只回复两个字：收到" }
         val timeoutSec = intent.getIntExtra(EXTRA_SELFTEST_TIMEOUT, 60)
         val model = intent.getStringExtra(EXTRA_SELFTEST_MODEL).orEmpty().trim()
-        val backend = intent.getStringExtra(EXTRA_SELFTEST_BACKEND).orEmpty().trim().lowercase()
-        val outName = intent.getStringExtra(EXTRA_SELFTEST_OUT).orEmpty().trim()
-            .substringAfterLast('/')
-            .ifBlank { "selftest.json" }
+        // 忽略外部传入的 backend（不允许通过自检入口选 su）
+        val outName = sanitizeSelftestOutName(intent.getStringExtra(EXTRA_SELFTEST_OUT))
 
         intent.removeExtra(EXTRA_SELFTEST_PROVIDER)
+        intent.removeExtra(EXTRA_SELFTEST_ACTION)
+        intent.removeExtra(EXTRA_SELFTEST_CODE)
         intent.removeExtra(EXTRA_SELFTEST_PROMPT)
         intent.removeExtra(EXTRA_SELFTEST_TIMEOUT)
         intent.removeExtra(EXTRA_SELFTEST_MODEL)
@@ -79,60 +95,106 @@ class MainActivity : ComponentActivity() {
         Thread({
             val rtDir = LocalCliRunner.runtimeDir(app).apply { mkdirs() }
             val outFile = File(rtDir, outName)
+            val startedAt = System.currentTimeMillis()
+
+            if (action.startsWith("auth_")) {
+                val report = JSONObject()
+                    .put("action", action)
+                    .put("provider", provider)
+                    .put("uid", android.os.Process.myUid())
+                    .put("pid", android.os.Process.myPid())
+                    .put("targetSdk", app.applicationInfo.targetSdkVersion)
+                    .put("timestampMs", startedAt)
+
+                try {
+                    when (action) {
+                        "auth_status" -> {
+                            val raw = LocalAuthManager.status(provider)
+                            report.put("rawJson", raw)
+                            runCatching { JSONObject(raw) }.getOrNull()?.let { report.put("result", it) }
+                        }
+                        "auth_start" -> {
+                            val raw = LocalAuthManager.startLogin(provider)
+                            report.put("rawJson", raw)
+                            runCatching { JSONObject(raw) }.getOrNull()?.let { report.put("result", it) }
+                        }
+                        "auth_poll" -> {
+                            val raw = LocalAuthManager.pollLogin(provider)
+                            report.put("rawJson", raw)
+                            runCatching { JSONObject(raw) }.getOrNull()?.let { report.put("result", it) }
+                        }
+                        "auth_submit" -> {
+                            val raw = LocalAuthManager.submitCode(provider, code)
+                            report.put("rawJson", raw)
+                            runCatching { JSONObject(raw) }.getOrNull()?.let { report.put("result", it) }
+                        }
+                        "auth_cancel" -> {
+                            val raw = LocalAuthManager.cancelLogin(provider)
+                            report.put("rawJson", raw)
+                            runCatching { JSONObject(raw) }.getOrNull()?.let { report.put("result", it) }
+                        }
+                        "auth_logout" -> {
+                            val raw = LocalAuthManager.logout(provider)
+                            report.put("rawJson", raw)
+                            runCatching { JSONObject(raw) }.getOrNull()?.let { report.put("result", it) }
+                        }
+                        "auth_start_cancel" -> {
+                            val startRaw = LocalAuthManager.startLogin(provider)
+                            val pollPendingRaw = LocalAuthManager.pollLogin(provider)
+                            val cancelRaw = LocalAuthManager.cancelLogin(provider)
+                            val pollAfterRaw = LocalAuthManager.pollLogin(provider)
+                            report.put("startLogin", runCatching { JSONObject(startRaw) }.getOrDefault(startRaw))
+                            report.put("pollPending", runCatching { JSONObject(pollPendingRaw) }.getOrDefault(pollPendingRaw))
+                            report.put("cancelLogin", runCatching { JSONObject(cancelRaw) }.getOrDefault(cancelRaw))
+                            report.put("pollAfterCancel", runCatching { JSONObject(pollAfterRaw) }.getOrDefault(pollAfterRaw))
+                        }
+                        else -> {
+                            report.put("ok", false).put("error", "unknown action: $action")
+                        }
+                    }
+                } catch (t: Throwable) {
+                    report.put("ok", false).put("error", t.toString())
+                }
+
+                report.put("elapsedMs", System.currentTimeMillis() - startedAt)
+                runCatching { outFile.writeText(report.toString(2), Charsets.UTF_8) }
+                android.util.Log.i("LocalCliSelftest", "auth action=$action provider=$provider -> ${outFile.absolutePath}")
+                return@Thread
+            }
+
+            val requestId = UUID.randomUUID().toString()
             val reqJson = JSONObject()
                 .put("provider", provider)
                 .put("prompt", prompt)
                 .put("timeoutSec", timeoutSec)
                 .put("model", model)
+                .put("requestId", requestId)
                 .toString()
 
             val report = JSONObject()
+                .put("requestId", requestId)
                 .put("provider", provider)
-                .put("backendRequested", backend.ifBlank { "auto" })
+                .put("backendRequested", "auto")
                 .put("uid", android.os.Process.myUid())
                 .put("pid", android.os.Process.myPid())
                 .put("targetSdk", app.applicationInfo.targetSdkVersion)
                 .put("nativeLibraryDir", app.applicationInfo.nativeLibraryDir)
-                .put("timestampMs", System.currentTimeMillis())
+                .put("timestampMs", startedAt)
 
             try {
-                when (backend) {
-                    "proot", "su" -> {
-                        val mode = if (backend == "proot") {
-                            LocalCliRunner.BackendMode.PROOT_ONLY
-                        } else {
-                            LocalCliRunner.BackendMode.SU_ONLY
-                        }
-                        val res = LocalCliRunner.complete(
-                            LocalCliRunner.Request(provider, prompt, timeoutSec, model),
-                            mode,
-                        )
-                        report.put("ok", res.ok)
-                            .put("text", res.text)
-                            .put("code", res.code)
-                            .put("message", res.message)
-                            .put("backendUsed", res.diag.backendUsed)
-                            .put("exitCode", res.diag.exitCode)
-                            .put("elapsedMs", res.diag.elapsedMs)
-                            .put("stderr", res.diag.stderr)
-                            .put("prootDiag", res.diag.prootDiag)
-                    }
-                    else -> {
-                        val bridgeJson = LocalCliBridge.complete(reqJson)
-                        val parsed = runCatching { JSONObject(bridgeJson) }.getOrNull()
-                        val diag = LocalCliRunner.lastDiagnostic
-                        report.put("bridgeJson", bridgeJson)
-                            .put("ok", parsed?.optBoolean("ok", false) ?: false)
-                            .put("text", parsed?.optString("text", "") ?: "")
-                            .put("code", parsed?.optString("code", "") ?: "")
-                            .put("message", parsed?.optString("message", "") ?: "")
-                            .put("backendUsed", diag.backendUsed)
-                            .put("exitCode", diag.exitCode)
-                            .put("elapsedMs", diag.elapsedMs)
-                            .put("stderr", diag.stderr)
-                            .put("prootDiag", diag.prootDiag)
-                    }
-                }
+                val bridgeJson = LocalCliBridge.complete(reqJson)
+                val parsed = runCatching { JSONObject(bridgeJson) }.getOrNull()
+                val diag = LocalCliRunner.takeDiagnostic(requestId) ?: LocalCliRunner.Diagnostic()
+                report.put("bridgeJson", bridgeJson)
+                    .put("ok", parsed?.optBoolean("ok", false) ?: false)
+                    .put("text", parsed?.optString("text", "") ?: "")
+                    .put("code", parsed?.optString("code", "") ?: "")
+                    .put("message", parsed?.optString("message", "") ?: "")
+                    .put("backendUsed", diag.backendUsed)
+                    .put("exitCode", diag.exitCode)
+                    .put("elapsedMs", diag.elapsedMs)
+                    .put("stderr", diag.stderr)
+                    .put("prootDiag", diag.prootDiag)
             } catch (t: Throwable) {
                 report.put("ok", false)
                     .put("code", "EXCEPTION")
@@ -144,8 +206,25 @@ class MainActivity : ComponentActivity() {
         }, "local-cli-selftest").start()
     }
 
+    private fun sanitizeSelftestOutName(raw: String?): String {
+        val trimmed = raw.orEmpty().trim()
+        if (trimmed.isEmpty() ||
+            trimmed.length > 128 ||
+            trimmed == "." ||
+            trimmed == ".." ||
+            trimmed == "selftest.enabled" ||
+            !SAFE_SELFTEST_OUT_REGEX.matches(trimmed)
+        ) {
+            return "selftest.json"
+        }
+        return trimmed
+    }
+
     companion object {
+        private val SAFE_SELFTEST_OUT_REGEX = Regex("^[A-Za-z0-9._-]+$")
         private const val EXTRA_SELFTEST_PROVIDER = "local_cli_selftest_provider"
+        private const val EXTRA_SELFTEST_ACTION = "local_cli_selftest_action"
+        private const val EXTRA_SELFTEST_CODE = "local_cli_selftest_code"
         private const val EXTRA_SELFTEST_PROMPT = "local_cli_selftest_prompt"
         private const val EXTRA_SELFTEST_TIMEOUT = "local_cli_selftest_timeout"
         private const val EXTRA_SELFTEST_MODEL = "local_cli_selftest_model"

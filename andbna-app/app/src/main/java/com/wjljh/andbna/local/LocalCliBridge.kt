@@ -11,7 +11,7 @@ import org.json.JSONObject
  *   res = jclass("com.wjljh.andbna.local.LocalCliBridge").complete(json.dumps(req))
  *
  * request:
- *   {"provider":"codex-local"|"agy-local","prompt":"...","timeoutSec":60,"model":""}
+ *   {"provider":"codex-local"|"agy-local","prompt":"...","timeoutSec":60,"model":"","allowSu":false,"requestId":""}
  * response:
  *   {"ok":true,"text":"..."}
  *   | {"ok":false,"code":"NOT_INSTALLED|ROOT_DENIED|AUTH_REQUIRED|QUOTA_EXCEEDED|TIMEOUT|EMPTY|BAD_OUTPUT|BUSY|CANCELLED|UNKNOWN","message":"..."}
@@ -32,6 +32,8 @@ object LocalCliBridge {
         val prompt = reqObj.optString("prompt", "")
         val timeoutSec = reqObj.optInt("timeoutSec", 60)
         val model = reqObj.optString("model", "").trim()
+        val allowSu = reqObj.opt("allowSu") == true
+        val requestId = reqObj.optString("requestId", "").trim()
 
         val result = LocalCliRunner.complete(
             LocalCliRunner.Request(
@@ -39,6 +41,8 @@ object LocalCliBridge {
                 prompt = prompt,
                 timeoutSec = timeoutSec,
                 model = model,
+                allowSu = allowSu,
+                requestId = requestId,
             )
         )
 

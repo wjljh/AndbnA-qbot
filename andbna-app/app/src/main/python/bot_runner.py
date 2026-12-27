@@ -1265,6 +1265,15 @@ def set_reply_judge(judge, prob):
 _LOCAL_PROVIDERS = ("codex-local", "agy-local")
 
 
+def _has_http_credentials(conf):
+    return bool(conf and str(conf.get("api") or "").strip() and str(conf.get("key") or "").strip())
+
+
+def _can_use_vision(conf):
+    # 视觉槽位与主模型共用地址和密钥，切到本地后不能把图发给旧 HTTP 服务。
+    return _has_http_credentials(conf) and conf.get("provider") not in _LOCAL_PROVIDERS
+
+
 def _llm_conf(base_dir):
     """{key, api, model, vision_model, judge_model, summary_model, reasoning_effort, ...}。
 
@@ -3123,6 +3132,8 @@ def _describe_image(conf, data_url, appid="", name="图片", nbytes=0):
     import urllib.error
     import urllib.request
 
+    if not _can_use_vision(conf):
+        return ""
     try:
         model = _vision_model(conf)
         log("识图：%s（%d KB）交给模型 %s" % (name, max(1, nbytes // 1024), model), appid, cat="系统", lv="detail")
@@ -3266,6 +3277,8 @@ async def _vision_suffix(appid, conf, images, prefetched=None):
     """
     if not images:
         return ""
+    if not _can_use_vision(conf):
+        return chr(10) + _VISION_FAIL_FACT
     if len(images) > 1:
         log("识图：这一条有 %d 张图，只识第一张，其余忽略：%s" % (
             len(images),
@@ -5959,15 +5972,14 @@ def _web_post(conf, path, body, appid="", tag="", provider="deepseek"):
     import urllib.error
     import urllib.request
 
-    url = _web_url(conf, path)
     t0 = time.time()
-    req = urllib.request.Request(
-        url, data=json.dumps(body).encode("utf-8"), method="POST",
-        headers={"Content-Type": "application/json",
-                 "Authorization": "Bearer " + str(conf.get("key") or "")},
-    )
     code = 0
     try:
+        req = urllib.request.Request(
+            _web_url(conf, path), data=json.dumps(body).encode("utf-8"), method="POST",
+            headers={"Content-Type": "application/json",
+                     "Authorization": "Bearer " + str(conf.get("key") or "")},
+        )
         with _http_open(req, _WEB_TIMEOUT) as r:
             code = int(getattr(r, "status", 200) or 200)
             raw = r.read(_HTTP_WEB_MAX).decode("utf-8", "replace")
@@ -6040,8 +6052,8 @@ def _http_get_json(url, headers, appid="", tag="", provider="deepseek"):
     import urllib.request
 
     t0 = time.time()
-    req = urllib.request.Request(url, method="GET", headers=headers)
     try:
+        req = urllib.request.Request(url, method="GET", headers=headers)
         with _http_open(req, _WEB_TIMEOUT) as r:
             code = int(getattr(r, "status", 200) or 200)
             raw = r.read(_HTTP_WEB_MAX).decode("utf-8", "replace")
@@ -6157,6 +6169,8 @@ def web_search(query, conf, appid="", count=_WEB_COUNT, meta=None, source="", ro
                                "search「%s」" % q[:24], provider)
         rows = _norm_hits(_parse_fields(conf.get("search_fields"), d)) if ok else []
     else:
+        if not _has_http_credentials(conf):
+            return []
         _usage_search(_usage_dir(appid))
         ok, d = _web_post(conf, "/tools/search",
                           {"query": q, "count": count, "need_content": True},
@@ -6186,6 +6200,8 @@ def web_fetch(url, conf, appid=""):
     if provider != "deepseek":
         log("联网(%s)：这个后端不支持抓正文（#读 需要 DeepSeek 官方 Search/Fetch）"
             % provider, appid, cat="系统")
+        return ""
+    if not _has_http_credentials(conf):
         return ""
     _usage_search(_usage_dir(appid))
     ok, d = _web_post(conf, "/tools/fetch", {"url": u}, appid, "fetch %s" % u[:24], provider)
@@ -6599,6 +6615,8 @@ async def _local_web_cmd(appid, message, text, key="", group_openid="", botdir="
             % ("搜" if kind == "search" else "读", _group_label(botdir, group_openid)), appid, cat="系统")
         await _send("这个群关掉了联网，去「bot 详情 → 群配置」里打开再问我吧。")
         return True
+    if _search_provider(conf) == "deepseek" and not _has_http_credentials(conf):
+        return False  # 无法联网时直接交给正常回复，避免 #搜 反复让本地模型换关键词。
     style_on = bool(conf.get("search_persona_style", True))
     if kind == "search":
         if style_on:
@@ -6716,7 +6734,7 @@ async def _auto_web_context(appid, conf, text):
         return ""
     if not _needs_web(q):
         return ""
-    hits = await asyncio.to_thread(web_search, q, conf, appid, _WEB_COUNT, None, "hint")
+    hits = await _self_web_context(appid, conf, q, round_no=0, source="hint")
     if not hits:
         return ""
     return _web_context_block(hits)
@@ -6724,11 +6742,15 @@ async def _auto_web_context(appid, conf, text):
 
 async def _self_web_context(appid, conf, query, round_no=1, source="decide"):
     """搜一次（第 round_no 轮），返回命中列表（失败/没结果 = []）。"""
-    q = str(query or "").strip()[:120]
+    q = str(query or "").strip()[:200 if source == "hint" else 120]
     if not q or not conf:
         return []
-    return await asyncio.to_thread(web_search, q, conf, appid, _WEB_COUNT, None, source,
-                                  round_no)
+    try:
+        return await asyncio.to_thread(web_search, q, conf, appid, _WEB_COUNT, None, source,
+                                      round_no)
+    except Exception as e:
+        log("联网：搜索异常 %r，按没结果处理" % e, appid, cat="错误")
+        return []
 
 
 def _dedup_hits(hits):
@@ -17724,8 +17746,8 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
     conf = _llm_conf(_base_dir) if _base_dir else None
     self_sticker_fact = ""
     if images:
-        if conf is None:
-            log("识图跳过：模型配置没填（llm.json 缺 key / 地址），这条按纯文本处理", appid, cat="系统")
+        if not _can_use_vision(conf):
+            log("识图跳过：没有可用的 HTTP 视觉配置，这条按纯文本处理", appid, cat="系统")
         else:
             prefetched = {}
             if str(key or "")[:1] in ("g", "p"):
@@ -17759,6 +17781,8 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
                 log("群公告：同步异常（忽略，不影响回复）%r" % _ae, appid, cat="系统", lv="detail")
         group_web = _group_web_on(botdir, gid_key)
         web_on = bool(conf.get("web_search_enabled", True)) and group_web
+        if _search_provider(conf) == "deepseek" and not _has_http_credentials(conf):
+            web_on = False
         if not group_web and _needs_web(incoming or ""):
             log("联网：该群已关闭联网（%s），本条跳过触发词搜索"
                 % _group_label(botdir, gid_key), appid, cat="系统")

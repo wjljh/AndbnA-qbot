@@ -1,4 +1,5 @@
 """本地 CLI 的宿主机测试，不访问网络或真机。"""
+import asyncio
 import json
 from pathlib import Path
 import sys
@@ -55,6 +56,87 @@ class FlattenTests(unittest.TestCase):
         self.assertEqual(rows(llm_local.flatten_messages(messages)), [RULE, QUESTION])
         messages[1]["content"] = "旧" * 17000
         self.assertEqual(rows(llm_local.flatten_messages(messages)), messages)
+
+    def test_second_round_keeps_question_and_results(self):
+        old = [{"role": "user", "content": "旧问题" * 6000},
+               {"role": "assistant", "content": "旧回答"}]
+        for tag in ("search", "recall"):
+            with self.subTest(tag=tag):
+                turn = [QUESTION, {"role": "assistant", "content": f"<{tag}>天气</{tag}>"},
+                        {"role": "system", "content": "检索结果"}]
+                messages = [RULE] + old + turn
+                self.assertEqual(rows(llm_local.flatten_messages(messages, budget=1)), [RULE] + turn)
+
+
+class LocalToolsTests(unittest.TestCase):
+    def reply(self, config, text, images=None, answers=("收到啦",)):
+        with tempfile.TemporaryDirectory() as base, patch.object(br, "_base_dir", base), \
+                patch.dict(br._llm, clear=True), patch.object(llm_local, "_bridge_call") as bridge:
+            Path(base, "llm.json").write_text(json.dumps(config), encoding="utf-8")
+            botdir = Path(base, "bot")
+            botdir.mkdir()
+            bridge.side_effect = [{"ok": True, "text": answer} for answer in answers]
+            reply = asyncio.run(br._reply("bot", str(botdir), "p1", "", text, images))
+            self.assertEqual(reply, answers[-1])
+            return [rows(call.args[0]["prompt"]) for call in bridge.call_args_list]
+
+    def test_default_search_without_credentials(self):
+        with patch("urllib.request.Request") as request, patch.object(br, "_usage_search") as usage:
+            prompts = self.reply({"provider": "codex-local"}, "今天怎么样？")
+            self.assertNotIn(br._WEB_HINT_RULE.strip(), [m["content"] for m in prompts[0]])
+            for creds in ({}, {"api": "https://example.org"}, {"key": "k"}):
+                conf = dict(creds, provider="agy-local")
+                meta = {}
+                self.assertEqual(br.web_search("新闻", conf, meta=meta), [])
+                self.assertFalse(meta["ok"])
+                self.assertEqual(br.web_fetch("https://example.org", conf), "")
+            request.assert_not_called()
+            usage.assert_not_called()
+
+    def test_invalid_request_urls(self):
+        conf = {"provider": "codex-local", "api": "/bad", "key": "k"}
+        with patch.object(br, "_http_open") as http:
+            self.assertEqual(br.web_search("新闻", conf), [])
+            self.assertEqual(br.web_fetch("https://example.org", conf), "")
+            for backend in ("searxng", "custom"):
+                self.assertEqual(br.web_search("新闻", dict(conf, search_provider=backend,
+                                                          search_base="/bad")), [])
+            http.assert_not_called()
+
+    def test_independent_search_backends(self):
+        hit = {"title": "新闻", "url": "https://example.org", "summary": "摘要"}
+        for backend in ("searxng", "custom"):
+            conf = {"provider": "agy-local", "search_provider": backend,
+                    "search_base": "https://search.example.org"}
+            with self.subTest(backend=backend), patch.object(br, "_http_open") as http:
+                http.return_value.__enter__.return_value.read.return_value = json.dumps(
+                    {"results": [hit]}).encode()
+                self.assertEqual(br.web_search("新闻", conf), [hit])
+                self.assertEqual(http.call_args.args[0].get_method(), "GET")
+
+    def test_search_exception_does_not_abort_reply(self):
+        conf = {"provider": "agy-local", "search_provider": "custom",
+                "search_base": "https://search.example.org"}
+        with patch.object(br, "web_search", side_effect=ValueError("bad results")) as search:
+            self.reply(conf, "今天怎么样？")
+            self.reply(conf, "天气如何？", answers=("<search>天气</search>", "不太清楚"))
+            self.assertEqual(search.call_count, 2)
+
+    def test_local_skips_vision_before_prefetch(self):
+        images = [{"url": "https://example.org/a.png", "filename": "a.png"}]
+        for config in ({"provider": "codex-local"},
+                       {"provider": "agy-local", "api": "https://old.example.org", "key": "old"}):
+            with self.subTest(provider=config["provider"]), \
+                    patch.object(br, "_sticker_self_identify", return_value="") as identify, \
+                    patch.object(br, "_image_data_url", return_value=None) as download, \
+                    patch.object(br, "_http_open") as http:
+                prompts = self.reply(config, "看看", images)
+                self.assertEqual(prompts[0][-1]["content"], "看看")
+                identify.assert_not_called()
+                asyncio.run(br._vision_suffix("bot", config, images))
+                br._describe_image(dict(config, model="m"), "data:image/png;base64,AAAA")
+                download.assert_not_called()
+                http.assert_not_called()
 
 
 class DispatchTests(unittest.TestCase):
