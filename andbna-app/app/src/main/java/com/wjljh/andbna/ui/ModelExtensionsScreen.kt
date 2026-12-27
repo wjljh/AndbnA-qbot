@@ -39,6 +39,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.wjljh.andbna.local.BotStore
 import com.wjljh.andbna.local.LocalAuthManager
 import com.wjljh.andbna.local.LocalCliBridge
 import com.wjljh.andbna.local.LocalCliRunner
@@ -452,11 +453,15 @@ fun ModelExtensionsScreen(
         state.testResultOk = null
         state.testResultText = ""
         scope.launch {
+            val quotaLimit = withContext(Dispatchers.IO) {
+                BotStore.readEffectiveLocalConfig(ctx).localQuotaLimitPercent
+            }
             val reqJson = JSONObject()
                 .put("provider", state.provider)
                 .put("prompt", TEST_PROMPT)
                 .put("timeoutSec", TEST_TIMEOUT_SEC)
                 .put("model", "")
+                .put("quotaLimitPercent", quotaLimit)
                 .toString()
             val raw = withContext(Dispatchers.IO) { LocalCliBridge.complete(reqJson) }
             val obj = runCatching { JSONObject(raw) }.getOrNull()

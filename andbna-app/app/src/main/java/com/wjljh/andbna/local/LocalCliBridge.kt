@@ -34,6 +34,7 @@ object LocalCliBridge {
         val model = reqObj.optString("model", "").trim()
         val allowSu = reqObj.opt("allowSu") == true
         val requestId = reqObj.optString("requestId", "").trim()
+        val quotaLimitPercent = reqObj.optInt("quotaLimitPercent", 0).coerceIn(0, 100)
 
         val result = LocalCliRunner.complete(
             LocalCliRunner.Request(
@@ -43,6 +44,7 @@ object LocalCliBridge {
                 model = model,
                 allowSu = allowSu,
                 requestId = requestId,
+                quotaLimitPercent = quotaLimitPercent,
             )
         )
 

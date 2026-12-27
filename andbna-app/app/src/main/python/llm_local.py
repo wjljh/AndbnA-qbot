@@ -70,6 +70,7 @@ def complete(conf, messages, max_tokens=400, temperature=0.9, appid=None) -> str
         "provider": conf.get("provider"),
         "prompt": flatten_messages(messages, max_tokens),
         "timeoutSec": int(conf.get("local_timeout_sec") or 60),
+        "quotaLimitPercent": int(conf.get("local_quota_limit_percent") or 0),
         "model": str(conf.get("local_model") or ""),
     }
     res = _bridge_call(req)

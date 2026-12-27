@@ -445,10 +445,19 @@ object BotStore {
     /** 模型来源默认值：HTTP OpenAI 兼容接口。 */
     const val DEFAULT_LLM_PROVIDER = "http"
 
+    /** 槽位来源特殊值：跟随主来源 / 关闭。 */
+    const val SLOT_PROVIDER_INHERIT = "inherit"
+    const val SLOT_PROVIDER_OFF = "off"
+
     /** 本地 CLI 默认超时与合法区间（秒），与 LocalCliRunner 同一口径。 */
     const val DEFAULT_LOCAL_TIMEOUT_SEC = 60
     const val MIN_LOCAL_TIMEOUT_SEC = 5
     const val MAX_LOCAL_TIMEOUT_SEC = 600
+
+    /** 本地 CLI 5 小时窗口额度上限默认值与合法区间（0 = 不限，0~100）。 */
+    const val DEFAULT_LOCAL_QUOTA_LIMIT_PERCENT = 0
+    const val MIN_LOCAL_QUOTA_LIMIT_PERCENT = 0
+    const val MAX_LOCAL_QUOTA_LIMIT_PERCENT = 100
 
     /** 归一化模型来源值：仅认 http / codex-local / agy-local，其余回落 http。 */
     fun normalizeLlmProvider(raw: String?): String = when (raw?.trim()?.lowercase()) {
@@ -456,6 +465,22 @@ object BotStore {
         LocalCliRunner.PROVIDER_AGY -> LocalCliRunner.PROVIDER_AGY
         else -> DEFAULT_LLM_PROVIDER
     }
+
+    /**
+     * 归一化槽位来源值：支持 inherit / http / codex-local / agy-local / off。
+     * [allowLocal] 为 false（识图槽位）时，本地来源统一视为 off；空白或未知值回落 inherit。
+     */
+    fun normalizeSlotProvider(raw: String?, allowLocal: Boolean = true): String =
+        when (raw?.trim()?.lowercase()) {
+            "", SLOT_PROVIDER_INHERIT -> SLOT_PROVIDER_INHERIT
+            DEFAULT_LLM_PROVIDER -> DEFAULT_LLM_PROVIDER
+            SLOT_PROVIDER_OFF -> SLOT_PROVIDER_OFF
+            LocalCliRunner.PROVIDER_CODEX ->
+                if (allowLocal) LocalCliRunner.PROVIDER_CODEX else SLOT_PROVIDER_OFF
+            LocalCliRunner.PROVIDER_AGY ->
+                if (allowLocal) LocalCliRunner.PROVIDER_AGY else SLOT_PROVIDER_OFF
+            else -> SLOT_PROVIDER_INHERIT
+        }
 
     /** 严格解析本地超时秒数（仅接受 5..600 的整数，非法返回 null）。 */
     internal fun parseStrictLocalTimeout(raw: Any?): Int? {
@@ -482,6 +507,42 @@ object BotStore {
         }
     }
 
+    /** 严格解析本地额度上限百分比（仅接受 0..100 的整数，非法返回 null）。 */
+    internal fun parseStrictQuotaLimitPercent(raw: Any?): Int? {
+        val v: Long = when (raw) {
+            is Int -> raw.toLong()
+            is Long -> raw
+            is Short -> raw.toLong()
+            is Byte -> raw.toLong()
+            is Double -> {
+                if (!raw.isFinite() || raw % 1.0 != 0.0) return null
+                if (raw < Int.MIN_VALUE || raw > Int.MAX_VALUE) return null
+                raw.toLong()
+            }
+            is Float -> {
+                if (!raw.isFinite() || raw % 1.0f != 0.0f) return null
+                raw.toLong()
+            }
+            else -> return null
+        }
+        return if (v in MIN_LOCAL_QUOTA_LIMIT_PERCENT.toLong()..MAX_LOCAL_QUOTA_LIMIT_PERCENT.toLong()) {
+            v.toInt()
+        } else {
+            null
+        }
+    }
+
+    /** 严格解析布尔值（JSON Boolean 或 "1"/"0"/"true"/"false" 字符串，其余返回 null）。 */
+    internal fun parseStrictBool(raw: Any?): Boolean? = when (raw) {
+        is Boolean -> raw
+        is String -> when (raw.trim().lowercase(java.util.Locale.US)) {
+            "1", "true" -> true
+            "0", "false" -> false
+            else -> null
+        }
+        else -> null
+    }
+
     /** 提取 http/https URL 的规范 origin（scheme://host:port），非法或带 userInfo 返回 null。 */
     internal fun extractOrigin(raw: String?): String? {
         val text = raw?.trim().orEmpty()
@@ -502,17 +563,51 @@ object BotStore {
         return a == b
     }
 
-    /** 有效本地模型配置（prefs 缺键时回退读 localbot/llm.json，避免仅文件配置被 UI 误判成 HTTP）。 */
+    /** 有效本地与多来源模型配置（prefs 缺键时回退读 localbot/llm.json，避免仅文件配置被 UI 误判成默认值）。 */
     data class EffectiveLocalConfig(
         val provider: String,
         val localModel: String,
         val localTimeoutSec: Int,
+        val enabledHttp: Boolean = true,
+        val enabledCodexLocal: Boolean = false,
+        val enabledAgyLocal: Boolean = false,
+        val judgeProvider: String = SLOT_PROVIDER_INHERIT,
+        val summaryProvider: String = SLOT_PROVIDER_INHERIT,
+        val searchLlmProvider: String = SLOT_PROVIDER_INHERIT,
+        val visionProvider: String = SLOT_PROVIDER_INHERIT,
+        val localQuotaLimitPercent: Int = DEFAULT_LOCAL_QUOTA_LIMIT_PERCENT,
     )
 
     private fun readLlmJsonFile(ctx: Context): JSONObject? {
         val file = File(ctx.filesDir, "localbot/llm.json")
         if (!file.isFile) return null
         return runCatching { JSONObject(file.readText(Charsets.UTF_8)) }.getOrNull()
+    }
+
+    private fun resolveSlotFrom(
+        prefs: android.content.SharedPreferences,
+        existing: JSONObject?,
+        key: String,
+        allowLocal: Boolean = true,
+    ): String = if (prefs.contains(key)) {
+        normalizeSlotProvider(prefs.getString(key, SLOT_PROVIDER_INHERIT), allowLocal)
+    } else {
+        val raw = existing?.opt(key)
+        if (raw is String) normalizeSlotProvider(raw, allowLocal) else SLOT_PROVIDER_INHERIT
+    }
+
+    private fun resolveEnabledFrom(
+        prefs: android.content.SharedPreferences,
+        existing: JSONObject?,
+        key: String,
+        defaultVal: Boolean,
+    ): Boolean = if (prefs.contains(key)) {
+        val raw = prefs.getString(key, if (defaultVal) "1" else "0")
+        parseStrictBool(raw) ?: defaultVal
+    } else if (existing != null && existing.has(key) && !existing.isNull(key)) {
+        parseStrictBool(existing.opt(key)) ?: defaultVal
+    } else {
+        defaultVal
     }
 
     private fun resolveLocalConfigFrom(prefs: android.content.SharedPreferences, existing: JSONObject?): EffectiveLocalConfig {
@@ -538,15 +633,64 @@ object BotStore {
                     ?.takeIf { it in MIN_LOCAL_TIMEOUT_SEC..MAX_LOCAL_TIMEOUT_SEC }
                 ?: DEFAULT_LOCAL_TIMEOUT_SEC
         }
-        return EffectiveLocalConfig(resolvedProvider, resolvedLocalModel, resolvedLocalTimeout)
+        val resolvedJudge = resolveSlotFrom(prefs, existing, "judge_provider", allowLocal = true)
+        val resolvedSummary = resolveSlotFrom(prefs, existing, "summary_provider", allowLocal = true)
+        val resolvedSearch = resolveSlotFrom(prefs, existing, "search_llm_provider", allowLocal = true)
+        val resolvedVision = resolveSlotFrom(prefs, existing, "vision_provider", allowLocal = false)
+
+        // 迁移逻辑：缺键时 enabled_http 默认 true；enabled_codex_local / enabled_agy_local 默认 false，
+        // 但若现有主来源或槽位已是 codex-local / agy-local 则自动迁移为 true
+        val codexUsed = resolvedProvider == LocalCliRunner.PROVIDER_CODEX ||
+            resolvedJudge == LocalCliRunner.PROVIDER_CODEX ||
+            resolvedSummary == LocalCliRunner.PROVIDER_CODEX ||
+            resolvedSearch == LocalCliRunner.PROVIDER_CODEX
+        val agyUsed = resolvedProvider == LocalCliRunner.PROVIDER_AGY ||
+            resolvedJudge == LocalCliRunner.PROVIDER_AGY ||
+            resolvedSummary == LocalCliRunner.PROVIDER_AGY ||
+            resolvedSearch == LocalCliRunner.PROVIDER_AGY
+
+        val resolvedEnabledHttp = resolveEnabledFrom(prefs, existing, "enabled_http", defaultVal = true)
+        val resolvedEnabledCodex = resolveEnabledFrom(prefs, existing, "enabled_codex_local", defaultVal = codexUsed)
+        val resolvedEnabledAgy = resolveEnabledFrom(prefs, existing, "enabled_agy_local", defaultVal = agyUsed)
+
+        val resolvedQuotaLimit = if (prefs.contains("local_quota_limit_percent")) {
+            prefs.getString("local_quota_limit_percent", "").orEmpty().trim().toIntOrNull()
+                ?.coerceIn(MIN_LOCAL_QUOTA_LIMIT_PERCENT, MAX_LOCAL_QUOTA_LIMIT_PERCENT)
+                ?: DEFAULT_LOCAL_QUOTA_LIMIT_PERCENT
+        } else {
+            val rawQuota = existing?.opt("local_quota_limit_percent")
+            parseStrictQuotaLimitPercent(rawQuota)
+                ?: (rawQuota as? String)?.trim()?.toIntOrNull()
+                    ?.takeIf { it in MIN_LOCAL_QUOTA_LIMIT_PERCENT..MAX_LOCAL_QUOTA_LIMIT_PERCENT }
+                ?: DEFAULT_LOCAL_QUOTA_LIMIT_PERCENT
+        }
+
+        return EffectiveLocalConfig(
+            provider = resolvedProvider,
+            localModel = resolvedLocalModel,
+            localTimeoutSec = resolvedLocalTimeout,
+            enabledHttp = resolvedEnabledHttp,
+            enabledCodexLocal = resolvedEnabledCodex,
+            enabledAgyLocal = resolvedEnabledAgy,
+            judgeProvider = resolvedJudge,
+            summaryProvider = resolvedSummary,
+            searchLlmProvider = resolvedSearch,
+            visionProvider = resolvedVision,
+            localQuotaLimitPercent = resolvedQuotaLimit,
+        )
     }
+
+    private val LOCAL_CONFIG_PREF_KEYS = arrayOf(
+        "provider", "local_model", "local_timeout_sec",
+        "enabled_http", "enabled_codex_local", "enabled_agy_local",
+        "judge_provider", "summary_provider", "search_llm_provider", "vision_provider",
+        "local_quota_limit_percent",
+    )
 
     /** 在互斥锁下读取有效本地配置：prefs 存在则优先 prefs，缺失则读取 llm.json。 */
     fun readEffectiveLocalConfig(ctx: Context): EffectiveLocalConfig = synchronized(llmJsonLock) {
         val prefs = sp(ctx)
-        val needFile = !prefs.contains("provider") ||
-            !prefs.contains("local_model") ||
-            !prefs.contains("local_timeout_sec")
+        val needFile = LOCAL_CONFIG_PREF_KEYS.any { !prefs.contains(it) }
         val existing = if (needFile) readLlmJsonFile(ctx) else null
         resolveLocalConfigFrom(prefs, existing)
     }
@@ -571,6 +715,62 @@ object BotStore {
         set(v) {
             sp(this).edit()
                 .putString("local_timeout_sec", v.coerceIn(MIN_LOCAL_TIMEOUT_SEC, MAX_LOCAL_TIMEOUT_SEC).toString())
+                .apply()
+        }
+
+    /** 三来源独立开关：HTTP API（默认开）、Codex 本地（默认关，若现有 provider 为 codex-local 则迁开）、Antigravity 本地。 */
+    var Context.enabledHttp: Boolean
+        get() = readEffectiveLocalConfig(this).enabledHttp
+        set(v) {
+            sp(this).edit().putString("enabled_http", if (v) "1" else "0").apply()
+        }
+
+    var Context.enabledCodexLocal: Boolean
+        get() = readEffectiveLocalConfig(this).enabledCodexLocal
+        set(v) {
+            sp(this).edit().putString("enabled_codex_local", if (v) "1" else "0").apply()
+        }
+
+    var Context.enabledAgyLocal: Boolean
+        get() = readEffectiveLocalConfig(this).enabledAgyLocal
+        set(v) {
+            sp(this).edit().putString("enabled_agy_local", if (v) "1" else "0").apply()
+        }
+
+    /** 四个槽位独立来源：inherit | http | codex-local | agy-local | off（识图不支持本地，视为 off）。 */
+    var Context.judgeProvider: String
+        get() = readEffectiveLocalConfig(this).judgeProvider
+        set(v) {
+            sp(this).edit().putString("judge_provider", normalizeSlotProvider(v, allowLocal = true)).apply()
+        }
+
+    var Context.summaryProvider: String
+        get() = readEffectiveLocalConfig(this).summaryProvider
+        set(v) {
+            sp(this).edit().putString("summary_provider", normalizeSlotProvider(v, allowLocal = true)).apply()
+        }
+
+    var Context.searchLlmProvider: String
+        get() = readEffectiveLocalConfig(this).searchLlmProvider
+        set(v) {
+            sp(this).edit().putString("search_llm_provider", normalizeSlotProvider(v, allowLocal = true)).apply()
+        }
+
+    var Context.visionProvider: String
+        get() = readEffectiveLocalConfig(this).visionProvider
+        set(v) {
+            sp(this).edit().putString("vision_provider", normalizeSlotProvider(v, allowLocal = false)).apply()
+        }
+
+    /** 本地 CLI 5 小时窗口额度上限百分比（0~100，0 = 不限）。 */
+    var Context.localQuotaLimitPercent: Int
+        get() = readEffectiveLocalConfig(this).localQuotaLimitPercent
+        set(v) {
+            sp(this).edit()
+                .putString(
+                    "local_quota_limit_percent",
+                    v.coerceIn(MIN_LOCAL_QUOTA_LIMIT_PERCENT, MAX_LOCAL_QUOTA_LIMIT_PERCENT).toString(),
+                )
                 .apply()
         }
 
@@ -1107,6 +1307,15 @@ object BotStore {
             .put("provider", localCfg.provider)
             .put("local_model", localCfg.localModel)
             .put("local_timeout_sec", localCfg.localTimeoutSec)
+            // 三来源独立开关、按槽位来源与本地 CLI 5 小时窗口额度上限
+            .put("enabled_http", localCfg.enabledHttp)
+            .put("enabled_codex_local", localCfg.enabledCodexLocal)
+            .put("enabled_agy_local", localCfg.enabledAgyLocal)
+            .put("judge_provider", localCfg.judgeProvider)
+            .put("summary_provider", localCfg.summaryProvider)
+            .put("search_llm_provider", localCfg.searchLlmProvider)
+            .put("vision_provider", localCfg.visionProvider)
+            .put("local_quota_limit_percent", localCfg.localQuotaLimitPercent)
             .put("api", api)
             .put("model", ctx.llmModel.ifBlank { "deepseek-chat" })
             // 四个槽位模型：空串就是「沿用主模型」，Python 侧按空回退（这里不复制主模型）

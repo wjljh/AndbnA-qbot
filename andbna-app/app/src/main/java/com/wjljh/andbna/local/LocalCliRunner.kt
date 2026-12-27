@@ -6,16 +6,22 @@ import android.system.Os
 import android.system.OsConstants
 import android.util.Log
 import com.wjljh.andbna.data.appContext
+import org.json.JSONObject
+import java.io.BufferedWriter
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.io.OutputStreamWriter
 import java.security.SecureRandom
+import java.util.Locale
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.roundToInt
 
 /**
  * 本地模型 CLI 执行器（codex-local / agy-local）。
@@ -52,13 +58,21 @@ object LocalCliRunner {
 
     private const val MAX_STDOUT_BYTES = 2 * 1024 * 1024
     private const val MAX_STDERR_BYTES = 256 * 1024
+    private const val MAX_QUOTA_JSONL_FRAME_BYTES = 4 * 1024 * 1024
     private const val MAX_DIAG_ENTRIES = 32
+    private const val QUOTA_CACHE_TTL_NS = 5L * 60L * 1_000_000_000L
+    private const val QUOTA_QUERY_TIMEOUT_SEC = 15L
     private const val PID_MARKER = "ANDBNA_PID:"
     private const val SYMLINK_REJECT_MARKER = "ANDBNA_SYMLINK_REJECTED"
     private const val SETSID_BIN = "/system/bin/setsid"
 
     private const val MODE_DIR_0700 = 0b111_000_000
     private const val MODE_FILE_0600 = 0b110_000_000
+
+    private val ANSI_ESCAPE_REGEX =
+        Regex("""\u001B(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001B]*(?:\u0007|\u001B\\)|[@-Z\\-_])""")
+    private val AGY_FIVE_HOUR_REMAINING_REGEX =
+        Regex("""five\s+hour\s+limit\s+remaining[^\r\n0-9]*(\d+(?:\.\d+)?)\s*%""", RegexOption.IGNORE_CASE)
 
     private val secureRandom = SecureRandom()
 
@@ -75,6 +89,7 @@ object LocalCliRunner {
         val model: String = "",
         val allowSu: Boolean = false,
         val requestId: String = "",
+        val quotaLimitPercent: Int = 0,
     )
 
     data class Diagnostic(
@@ -117,6 +132,24 @@ object LocalCliRunner {
     )
 
     private val busy = AtomicBoolean(false)
+
+    private data class QuotaCacheEntry(
+        val usedPercent: Double,
+        val fetchedAtNs: Long,
+    )
+
+    private val quotaCacheLock = Any()
+    private val quotaCache = HashMap<String, QuotaCacheEntry>()
+
+    internal fun invalidateQuotaCache(provider: String? = null) {
+        synchronized(quotaCacheLock) {
+            if (provider.isNullOrBlank()) {
+                quotaCache.clear()
+            } else {
+                quotaCache.remove(provider.trim())
+            }
+        }
+    }
 
     private val diagLock = Any()
     private var activeRequestId: String = ""
@@ -264,6 +297,20 @@ object LocalCliRunner {
         val deadlineNs = System.nanoTime() + timeoutSec.toLong() * 1_000_000_000L
         val sanitizedPrompt = req.prompt.replace("\u0000", "")
         val model = req.model.trim()
+
+        val quotaLimit = req.quotaLimitPercent.coerceIn(0, 100)
+        if (quotaLimit > 0) {
+            val quotaBlock = checkQuotaBeforeInvoke(
+                ctx = ctx,
+                provider = req.provider,
+                limitPercent = quotaLimit,
+                deadlineNs = deadlineNs,
+                startedAt = startedAt,
+            )
+            if (quotaBlock != null) {
+                return quotaBlock
+            }
+        }
 
         if (mode == BackendMode.SU_ONLY) {
             if (!req.allowSu) {
@@ -1663,6 +1710,347 @@ object LocalCliRunner {
             if (wasInterrupted) {
                 Thread.currentThread().interrupt()
             }
+        }
+    }
+
+    // ───────────────────────────── 5 小时窗口额度检查与缓存 ─────────────────────────────
+
+    /**
+     * 调用本地 CLI 前检查 5 小时窗口已用比例（仅在 quotaLimitPercent > 0 时调用）。
+     * - 命中 5 分钟内存缓存时直接复用，不重复拉起子进程；
+     * - used >= limitPercent 返回 QUOTA_EXCEEDED，不再调用 CLI；
+     * - 查询本身失败（网络/超时/解析失败）一律 fail-open 放行并记日志。
+     */
+    private fun checkQuotaBeforeInvoke(
+        ctx: Context,
+        provider: String,
+        limitPercent: Int,
+        deadlineNs: Long,
+        startedAt: Long,
+    ): Result? {
+        val nowNs = System.nanoTime()
+        val cached = synchronized(quotaCacheLock) {
+            quotaCache[provider]?.takeIf { nowNs - it.fetchedAtNs < QUOTA_CACHE_TTL_NS }
+        }
+        val fromCache: Boolean
+        val usedPercent: Double
+        if (cached != null) {
+            fromCache = true
+            usedPercent = cached.usedPercent
+        } else {
+            fromCache = false
+            val remMs = remainingMs(deadlineNs)
+            if (remMs <= 0L) {
+                Log.w(TAG, "5 小时额度查询跳过（请求剩余时间为 0），按 fail-open 放行: provider=$provider")
+                return null
+            }
+            val queryTimeoutSec = minOf(QUOTA_QUERY_TIMEOUT_SEC, ((remMs + 999L) / 1000L).coerceAtLeast(1L))
+            val queried = try {
+                when (provider) {
+                    PROVIDER_CODEX -> queryCodexQuotaUsedPercent(ctx, queryTimeoutSec)
+                    PROVIDER_AGY -> queryAgyQuotaUsedPercent(ctx, queryTimeoutSec)
+                    else -> null
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "5 小时额度查询异常，按 fail-open 放行: provider=$provider, err=${t.javaClass.simpleName}")
+                null
+            }
+            if (queried == null) {
+                Log.w(TAG, "5 小时额度查询失败，按 fail-open 放行: provider=$provider")
+                return null
+            }
+            usedPercent = queried
+            synchronized(quotaCacheLock) {
+                quotaCache[provider] = QuotaCacheEntry(usedPercent = usedPercent, fetchedAtNs = System.nanoTime())
+            }
+        }
+
+        val usedText = formatQuotaPercent(usedPercent)
+        Log.i(TAG, "5 小时额度检查: provider=$provider, used=${usedText}%, limit=${limitPercent}%, cached=$fromCache")
+        if (usedPercent >= limitPercent.toDouble()) {
+            return Result(
+                ok = false,
+                code = CODE_QUOTA_EXCEEDED,
+                message = "本地 CLI 5 小时窗口已用 ${usedText}%，已达到上限 ${limitPercent}%",
+                diag = Diagnostic(
+                    backendUsed = "quota-check",
+                    exitCode = 0,
+                    elapsedMs = System.currentTimeMillis() - startedAt,
+                ),
+            )
+        }
+        return null
+    }
+
+    private fun queryCodexQuotaUsedPercent(ctx: Context, timeoutSec: Long): Double? {
+        val pb = createProotProcessBuilder(ctx, listOf("/opt/codex", "app-server", "--stdio"))
+            ?: run {
+                Log.w(TAG, "codex 额度查询失败：缺少 proot 原生库")
+                return null
+            }
+
+        var proc: Process? = null
+        var verifiedPgrp = -1
+        var tOut: Thread? = null
+        var tErr: Thread? = null
+        try {
+            val p = pb.start()
+            proc = p
+            verifiedPgrp = probeIsolatedPgrp(p)
+
+            val stderrBuf = ByteArrayOutputStream()
+            val stderrState = StreamDrainState()
+            tErr = Thread(
+                { drainStream(p.errorStream, stderrBuf, MAX_STDERR_BYTES, stderrState) },
+                "codex-quota-err",
+            ).apply {
+                isDaemon = true
+                start()
+            }
+
+            val writer = BufferedWriter(OutputStreamWriter(p.outputStream, Charsets.UTF_8))
+            val initFuture = CompletableFuture<JSONObject?>()
+            val rateFuture = CompletableFuture<JSONObject?>()
+
+            tOut = Thread({
+                try {
+                    val buf = ByteArray(8192)
+                    val lineBuf = ByteArrayOutputStream(256)
+                    var pos = 0
+                    var limit = 0
+                    while (true) {
+                        if (pos >= limit) {
+                            val n = p.inputStream.read(buf)
+                            if (n < 0) break
+                            if (n == 0) continue
+                            pos = 0
+                            limit = n
+                        }
+                        var nlIdx = -1
+                        for (i in pos until limit) {
+                            if (buf[i] == '\n'.code.toByte()) {
+                                nlIdx = i
+                                break
+                            }
+                        }
+                        if (nlIdx >= 0) {
+                            val pieceLen = nlIdx - pos
+                            if (lineBuf.size() + pieceLen > MAX_QUOTA_JSONL_FRAME_BYTES) {
+                                break
+                            }
+                            if (pieceLen > 0) lineBuf.write(buf, pos, pieceLen)
+                            pos = nlIdx + 1
+                            val line = lineBuf.toString(Charsets.UTF_8.name()).trimEnd('\r').trim()
+                            lineBuf.reset()
+                            if (!line.startsWith("{")) continue
+                            val obj = runCatching { JSONObject(line) }.getOrNull() ?: continue
+                            if (obj.has("method") && !obj.isNull("method")) continue
+                            val id = when (val rawId = obj.opt("id")) {
+                                is Int -> rawId
+                                is Long -> if (rawId in Int.MIN_VALUE..Int.MAX_VALUE) rawId.toInt() else null
+                                else -> null
+                            } ?: continue
+                            if (id == 1 && !initFuture.isDone) {
+                                initFuture.complete(obj)
+                            } else if (id == 2 && !rateFuture.isDone) {
+                                rateFuture.complete(obj)
+                                break
+                            }
+                        } else {
+                            val pieceLen = limit - pos
+                            if (lineBuf.size() + pieceLen > MAX_QUOTA_JSONL_FRAME_BYTES) {
+                                break
+                            }
+                            lineBuf.write(buf, pos, pieceLen)
+                            pos = limit
+                        }
+                    }
+                } catch (_: Throwable) {
+                } finally {
+                    initFuture.complete(null)
+                    rateFuture.complete(null)
+                }
+            }, "codex-quota-out").apply {
+                isDaemon = true
+                start()
+            }
+
+            val queryDeadlineNs = System.nanoTime() + timeoutSec * 1_000_000_000L
+            val initReq = JSONObject()
+                .put("jsonrpc", "2.0")
+                .put("id", 1)
+                .put("method", "initialize")
+                .put(
+                    "params",
+                    JSONObject().put(
+                        "clientInfo",
+                        JSONObject().put("name", "andbna").put("version", "1.0"),
+                    ),
+                )
+            writer.write(initReq.toString())
+            writer.write("\n")
+            writer.flush()
+
+            val initWaitMs = remainingMs(queryDeadlineNs).coerceAtLeast(1L)
+            val initResp = runCatching { initFuture.get(initWaitMs, TimeUnit.MILLISECONDS) }.getOrNull()
+            if (initResp == null || (initResp.has("error") && !initResp.isNull("error"))) {
+                Log.w(TAG, "codex 额度查询 initialize 失败")
+                return null
+            }
+
+            val initializedNotif = JSONObject()
+                .put("jsonrpc", "2.0")
+                .put("method", "initialized")
+            val rateReq = JSONObject()
+                .put("jsonrpc", "2.0")
+                .put("id", 2)
+                .put("method", "account/rateLimits/read")
+                .put("params", JSONObject())
+            writer.write(initializedNotif.toString())
+            writer.write("\n")
+            writer.write(rateReq.toString())
+            writer.write("\n")
+            writer.flush()
+
+            val rateWaitMs = remainingMs(queryDeadlineNs).coerceAtLeast(1L)
+            val rateResp = runCatching { rateFuture.get(rateWaitMs, TimeUnit.MILLISECONDS) }.getOrNull()
+            if (rateResp == null) {
+                Log.w(TAG, "codex 额度查询 account/rateLimits/read 超时或无响应")
+                return null
+            }
+            val parsed = parseCodexRateLimitsUsedPercent(rateResp)
+            if (parsed == null) {
+                Log.w(TAG, "codex 额度查询响应解析失败")
+            }
+            return parsed
+        } catch (t: Throwable) {
+            Log.w(TAG, "codex 额度查询异常: ${t.javaClass.simpleName}")
+            return null
+        } finally {
+            runUninterruptibly {
+                proc?.let { p ->
+                    killProcessAndGroup(p, verifiedPgrp)
+                    closeProcessPipes(p)
+                    waitProcessQuietly(p, 1000L)
+                }
+                joinThreadQuietly(tOut, 500L)
+                joinThreadQuietly(tErr, 500L)
+            }
+        }
+    }
+
+    private fun queryAgyQuotaUsedPercent(ctx: Context, timeoutSec: Long): Double? {
+        val pb = createProotProcessBuilder(ctx, listOf("/usr/local/bin/agy", "usage"))
+            ?: run {
+                Log.w(TAG, "agy 额度查询失败：缺少 proot 原生库")
+                return null
+            }
+
+        var proc: Process? = null
+        var verifiedPgrp = -1
+        var tOut: Thread? = null
+        var tErr: Thread? = null
+        var normalExit = false
+        try {
+            val p = pb.start()
+            proc = p
+            verifiedPgrp = probeIsolatedPgrp(p)
+            runCatching { p.outputStream.close() }
+
+            val stdoutBuf = ByteArrayOutputStream()
+            val stderrBuf = ByteArrayOutputStream()
+            val stdoutState = StreamDrainState()
+            val stderrState = StreamDrainState()
+            tOut = Thread(
+                { drainStream(p.inputStream, stdoutBuf, MAX_STDERR_BYTES, stdoutState) },
+                "agy-quota-out",
+            ).apply {
+                isDaemon = true
+                start()
+            }
+            tErr = Thread(
+                { drainStream(p.errorStream, stderrBuf, MAX_STDERR_BYTES, stderrState) },
+                "agy-quota-err",
+            ).apply {
+                isDaemon = true
+                start()
+            }
+
+            val finished = p.waitFor(timeoutSec, TimeUnit.SECONDS)
+            if (!finished) {
+                Log.w(TAG, "agy usage 额度查询超时（${timeoutSec}s）")
+                return null
+            }
+            normalExit = true
+            joinThreadQuietly(tOut, 1000L)
+            joinThreadQuietly(tErr, 1000L)
+
+            val exitCode = p.exitValue()
+            val stdoutStr = stdoutBuf.toString(Charsets.UTF_8.name())
+            val stderrStr = stderrBuf.toString(Charsets.UTF_8.name())
+            if (exitCode != 0) {
+                Log.w(TAG, "agy usage 返回非零退出码: exit=$exitCode")
+                return null
+            }
+            val parsed = parseAgyUsageUsedPercent(stdoutStr)
+                ?: parseAgyUsageUsedPercent(stderrStr)
+            if (parsed == null) {
+                Log.w(TAG, "agy usage 输出未匹配到 Five Hour Limit Remaining")
+            }
+            return parsed
+        } catch (t: Throwable) {
+            Log.w(TAG, "agy 额度查询异常: ${t.javaClass.simpleName}")
+            return null
+        } finally {
+            runUninterruptibly {
+                proc?.let { p ->
+                    if (!normalExit || p.isAlive) {
+                        killProcessAndGroup(p, verifiedPgrp)
+                    }
+                    closeProcessPipes(p)
+                    if (!normalExit) {
+                        waitProcessQuietly(p, 1000L)
+                    }
+                }
+                if (!normalExit) {
+                    joinThreadQuietly(tOut, 500L)
+                    joinThreadQuietly(tErr, 500L)
+                }
+            }
+        }
+    }
+
+    internal fun parseCodexRateLimitsUsedPercent(resp: JSONObject): Double? {
+        if (resp.has("error") && !resp.isNull("error")) return null
+        val result = resp.optJSONObject("result") ?: return null
+        val rateLimits = result.optJSONObject("rateLimits")
+            ?: result.optJSONObject("rateLimitsByLimitId")?.optJSONObject("codex")
+            ?: return null
+        val primary = rateLimits.optJSONObject("primary") ?: return null
+        val raw = primary.opt("usedPercent")
+        val value = when (raw) {
+            is Number -> raw.toDouble()
+            is String -> raw.trim().toDoubleOrNull()
+            else -> null
+        } ?: return null
+        return if (value.isFinite() && value >= 0.0) value else null
+    }
+
+    internal fun parseAgyUsageUsedPercent(rawOutput: String): Double? {
+        if (rawOutput.isBlank()) return null
+        val clean = ANSI_ESCAPE_REGEX.replace(rawOutput, "")
+        val m = AGY_FIVE_HOUR_REMAINING_REGEX.find(clean) ?: return null
+        val remaining = m.groupValues.getOrNull(1)?.toDoubleOrNull() ?: return null
+        if (!remaining.isFinite() || remaining < 0.0 || remaining > 100.0) return null
+        return (100.0 - remaining).coerceIn(0.0, 100.0)
+    }
+
+    private fun formatQuotaPercent(v: Double): String {
+        val rounded = v.roundToInt().toDouble()
+        return if (kotlin.math.abs(v - rounded) < 0.05) {
+            rounded.toInt().toString()
+        } else {
+            String.format(Locale.US, "%.1f", v)
         }
     }
 

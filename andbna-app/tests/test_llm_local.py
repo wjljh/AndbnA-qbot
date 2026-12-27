@@ -1,5 +1,6 @@
 """本地 CLI 的宿主机测试，不访问网络或真机。"""
 import asyncio
+import inspect
 import json
 from pathlib import Path
 import sys
@@ -167,6 +168,92 @@ class SlotTests(unittest.TestCase):
         tmp.write_text(json.dumps(settings), encoding="utf-8")
         tmp.replace(self.base / "llm.json")
 
+    def test_set_llm_runtime_overrides_and_legacy_fallback(self):
+        self.assertIn("provider", inspect.signature(br.set_llm).parameters)
+        slots = dict(judge_provider="off", summary_provider="http",
+                     search_llm_provider="agy-local", vision_provider="off")
+        self.configure(provider="agy-local", local_model="disk", local_timeout_sec=90,
+                       local_quota_limit_percent=70, **slots)
+        old = ("key", "https://example.org", "main", "v", "j", "s", "q")
+        runtime = (*old, "codex-local", "runtime", 45)
+        self.assertEqual(br.set_llm(*runtime), "OK")
+        conf = br._conf_for("reply")
+        self.assertEqual((conf["provider"], conf["local_model"], conf["local_timeout_sec"]),
+                         runtime[7:])
+        self.assertEqual({k: conf[k] for k in slots}, slots)
+        self.assertEqual(conf["local_quota_limit_percent"], 70)
+
+        overrides = dict(judge_provider="http", summary_provider="off",
+                         search_llm_provider="inherit", vision_provider="http")
+        br.set_llm(*old, "codex-local", "", 45, local_quota_limit_percent=0, **overrides)
+        conf = br._conf_for("reply")
+        self.assertEqual({k: conf[k] for k in overrides}, overrides)
+        self.assertEqual((conf["local_model"], conf["local_quota_limit_percent"]), ("", 0))
+        self.assertEqual(br._conf_for("search")["provider"], "codex-local")
+
+        br.set_llm(*old)
+        conf = br._conf_for("reply")
+        self.assertEqual((conf["provider"], conf["local_model"], conf["local_timeout_sec"],
+                          conf["local_quota_limit_percent"]), ("agy-local", "disk", 90, 70))
+        self.assertEqual({k: conf[k] for k in slots}, slots)
+
+    def test_local_quota_clamp_and_bridge(self):
+        for raw, expected in ((-1, 0), ("65", 65), (100, 100), (125, 100),
+                              ("bad", 0), ("inf", 0), (None, 0)):
+            with self.subTest(raw=raw), patch.object(llm_local, "_bridge_call",
+                                                     return_value={"ok": True, "text": "好"}) as bridge:
+                self.configure(provider="agy-local", local_quota_limit_percent=raw)
+                conf = br._llm_conf(str(self.base))
+                self.assertIs(type(conf["local_quota_limit_percent"]), int)
+                self.assertEqual(conf["local_quota_limit_percent"], expected)
+                br._call_llm_sync(conf, [QUESTION])
+                self.assertEqual(bridge.call_args.args[0]["quotaLimitPercent"], expected)
+
+    def test_local_main_blocks_balance_even_for_http_slot(self):
+        self.configure(provider="http", vision_provider="http",
+                       balance_api="https://example.org/user/balance")
+        for index, provider in enumerate(("codex-local", "agy-local"), 1):
+            with self.subTest(provider=provider), patch.object(br.threading, "Thread") as thread, \
+                    patch.object(br, "_http_open") as http, \
+                    patch.object(br, "_usage_dir", return_value=str(self.bot)):
+                br.set_llm("key", "https://example.org", "main", provider=provider)
+                for kind in ("reply", "vision"):
+                    conf = br._conf_for(kind)
+                    self.assertEqual(conf["provider"], provider if kind == "reply" else "http")
+                    self.assertIsNone(br._balance_query(conf))
+                    br._balance_tick(str(self.bot), conf)
+                    br._usage_from_response(conf, {"usage": {"prompt_tokens": 3}})
+                snap = json.loads(br.cost_snapshot("bot", str(self.base)))
+                self.assertEqual((snap["calls"], snap["in_tokens"]), (2 * index, 6 * index))
+                thread.assert_not_called()
+                http.assert_not_called()
+                self.assertFalse((self.bot / "balance.json").exists())
+
+    def test_http_main_skips_balance_for_non_http_slots(self):
+        self.configure(provider="http", key="key", api="https://example.org",
+                       judge_provider="agy-local", summary_provider="off",
+                       search_llm_provider="codex-local", vision_provider="off")
+        with patch.object(br.threading, "Thread") as thread, patch.object(br, "_http_open") as http, \
+                patch.object(br, "_balance_running", set()):
+            for slot in ("judge", "summary", "search", "vision"):
+                br._usage_add(str(self.bot), slot, {})
+                self.assertIsNone(br._balance_query(dict(br._conf_for("reply"), slot=slot)))
+            thread.assert_not_called()
+            http.assert_not_called()
+            br._usage_add(str(self.bot), "reply", {})
+            thread.return_value.start.assert_called_once()
+
+    def test_balance_rechecks_provider_after_runtime_switch(self):
+        self.configure(vision_provider="http")
+        with patch.object(br.threading, "Thread") as thread, \
+                patch.object(br, "_usage_dir", return_value=str(self.bot)):
+            for before, after in (("codex-local", "http"), ("http", "agy-local")):
+                br.set_llm("key", "https://example.org", "main", provider=before)
+                request_conf = br._conf_for("vision")
+                br.set_llm("key", "https://example.org", "main", provider=after)
+                br._usage_from_response(request_conf, {})
+                thread.assert_not_called()
+
     def test_provider_matrix_and_model_fallback(self):
         fields = {"judge": "judge_provider", "summary": "summary_provider",
                   "search": "search_llm_provider", "vision": "vision_provider"}
@@ -287,7 +374,7 @@ class DispatchTests(unittest.TestCase):
                 with patch.object(llm_local, "_bridge_call", return_value='{"ok":true,"text":"好"}') as bridge:
                     self.assertEqual(br._call_llm_sync(conf, [QUESTION], 80, 0.2), "好")
                 bridge.assert_called_once_with({
-                    "provider": provider, "timeoutSec": 75, "model": "本地",
+                    "provider": provider, "timeoutSec": 75, "model": "本地", "quotaLimitPercent": 0,
                     "prompt": llm_local.flatten_messages([QUESTION], 80),
                 })
 
@@ -310,7 +397,7 @@ class DispatchTests(unittest.TestCase):
         payload = java.jclass.return_value.complete.call_args.args[0]
         self.assertIn("现在呢", payload)
         self.assertEqual(json.loads(payload), {
-            "provider": "agy-local", "timeoutSec": 60, "model": "",
+            "provider": "agy-local", "timeoutSec": 60, "model": "", "quotaLimitPercent": 0,
             "prompt": llm_local.flatten_messages([QUESTION]),
         })
 

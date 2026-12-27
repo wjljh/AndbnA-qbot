@@ -492,30 +492,65 @@ object BotHost {
             val localCfg = BotStore.readEffectiveLocalConfig(c)
             // Key / search_auth / B 站 Cookie 均不明文落盘，仅经内存接口推入 Python 进程
             // 四个槽位（识图/判定/摘要/搜索）留空 = 沿用主模型，由 Python 侧 _conf_for 回退
-            // 若 Python 侧 set_llm 已扩展本地三键则直接传参，否则兼容 7 参调用并同步到 _llm 内存字典
-            val setLlmSupportsLocal = runCatching {
+            // 若 Python 侧 set_llm 已扩展槽位/额度参数则传 15 参，否则兼容 10 参或 7 参调用并同步到 _llm 内存字典
+            val setLlmParams = runCatching {
                 val fn = m["set_llm"]
                 val inspect = Python.getInstance().getModule("inspect")
-                val params = inspect.callAttr("signature", fn)["parameters"]
-                params != null && params.callAttr("__contains__", "provider").toBoolean()
+                inspect.callAttr("signature", fn)["parameters"]
+            }.getOrNull()
+            val setLlmSupportsSlots = runCatching {
+                setLlmParams != null &&
+                    setLlmParams.callAttr("__contains__", "judge_provider").toBoolean() &&
+                    setLlmParams.callAttr("__contains__", "local_quota_limit_percent").toBoolean()
             }.getOrDefault(false)
-            if (setLlmSupportsLocal) {
-                m.callAttr(
-                    "set_llm", c.llmKey, c.llmApi, c.llmModel, c.llmVisionModel,
-                    c.llmJudgeModel, c.llmSummaryModel, c.llmSearchModel,
-                    localCfg.provider, localCfg.localModel, localCfg.localTimeoutSec,
-                )
-            } else {
-                m.callAttr(
-                    "set_llm", c.llmKey, c.llmApi, c.llmModel, c.llmVisionModel,
-                    c.llmJudgeModel, c.llmSummaryModel, c.llmSearchModel,
-                )
-                runCatching {
-                    val llmDict = m["_llm"]
-                    if (llmDict != null) {
-                        llmDict.callAttr("__setitem__", "provider", localCfg.provider)
-                        llmDict.callAttr("__setitem__", "local_model", localCfg.localModel)
-                        llmDict.callAttr("__setitem__", "local_timeout_sec", localCfg.localTimeoutSec)
+            val setLlmSupportsLocal = runCatching {
+                setLlmParams != null && setLlmParams.callAttr("__contains__", "provider").toBoolean()
+            }.getOrDefault(false)
+            when {
+                setLlmSupportsSlots -> {
+                    m.callAttr(
+                        "set_llm", c.llmKey, c.llmApi, c.llmModel, c.llmVisionModel,
+                        c.llmJudgeModel, c.llmSummaryModel, c.llmSearchModel,
+                        localCfg.provider, localCfg.localModel, localCfg.localTimeoutSec,
+                        localCfg.judgeProvider, localCfg.summaryProvider,
+                        localCfg.searchLlmProvider, localCfg.visionProvider,
+                        localCfg.localQuotaLimitPercent,
+                    )
+                }
+                setLlmSupportsLocal -> {
+                    m.callAttr(
+                        "set_llm", c.llmKey, c.llmApi, c.llmModel, c.llmVisionModel,
+                        c.llmJudgeModel, c.llmSummaryModel, c.llmSearchModel,
+                        localCfg.provider, localCfg.localModel, localCfg.localTimeoutSec,
+                    )
+                    runCatching {
+                        val llmDict = m["_llm"]
+                        if (llmDict != null) {
+                            llmDict.callAttr("__setitem__", "judge_provider", localCfg.judgeProvider)
+                            llmDict.callAttr("__setitem__", "summary_provider", localCfg.summaryProvider)
+                            llmDict.callAttr("__setitem__", "search_llm_provider", localCfg.searchLlmProvider)
+                            llmDict.callAttr("__setitem__", "vision_provider", localCfg.visionProvider)
+                            llmDict.callAttr("__setitem__", "local_quota_limit_percent", localCfg.localQuotaLimitPercent)
+                        }
+                    }
+                }
+                else -> {
+                    m.callAttr(
+                        "set_llm", c.llmKey, c.llmApi, c.llmModel, c.llmVisionModel,
+                        c.llmJudgeModel, c.llmSummaryModel, c.llmSearchModel,
+                    )
+                    runCatching {
+                        val llmDict = m["_llm"]
+                        if (llmDict != null) {
+                            llmDict.callAttr("__setitem__", "provider", localCfg.provider)
+                            llmDict.callAttr("__setitem__", "local_model", localCfg.localModel)
+                            llmDict.callAttr("__setitem__", "local_timeout_sec", localCfg.localTimeoutSec)
+                            llmDict.callAttr("__setitem__", "judge_provider", localCfg.judgeProvider)
+                            llmDict.callAttr("__setitem__", "summary_provider", localCfg.summaryProvider)
+                            llmDict.callAttr("__setitem__", "search_llm_provider", localCfg.searchLlmProvider)
+                            llmDict.callAttr("__setitem__", "vision_provider", localCfg.visionProvider)
+                            llmDict.callAttr("__setitem__", "local_quota_limit_percent", localCfg.localQuotaLimitPercent)
+                        }
                     }
                 }
             }

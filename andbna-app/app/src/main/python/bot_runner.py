@@ -1213,9 +1213,12 @@ def _remember(botdir, key, role, text, uid=""):
     return _remember_many(botdir, key, [(role, text, uid)])
 
 
-# Kotlin 侧启动前推过来的模型配置（含明文 Key）。Key 不落盘：llm.json 里只有地址、模型名和识图模型。
+# Kotlin 推送的运行时配置。Key 不落盘；新增项为 None 时沿用 llm.json。
 _llm = {"key": "", "api": "", "model": "", "vision_model": "",
-        "judge_model": "", "summary_model": "", "search_model": ""}
+        "judge_model": "", "summary_model": "", "search_model": "",
+        "provider": None, "local_model": None, "local_timeout_sec": None,
+        "judge_provider": None, "summary_provider": None, "search_llm_provider": None,
+        "vision_provider": None, "local_quota_limit_percent": None}
 
 # 上下文窗口的默认值（token）。128K 是现在主流模型的入门档；用户可在模型配置页改。
 # 注意：这是**估算阈值基数**（压缩阈值 = 它的 75%），不是硬上限 —— 真正发出去的只有
@@ -1224,18 +1227,22 @@ _DEFAULT_WINDOW = 131072
 
 
 def set_llm(key, api, model, vision_model="", judge_model="", summary_model="",
-            search_model=""):
-    """由 BotHost.startAll 在 start_all 之前调用，把 Key 放进本进程内存。
+            search_model="", provider=None, local_model=None, local_timeout_sec=None,
+            judge_provider=None, summary_provider=None, search_llm_provider=None,
+            vision_provider=None, local_quota_limit_percent=None):
+    """由 BotService.pushRuntimeConfig 推送，兼容旧版 7 参和新版 10 参调用。
 
     五个槽位的模型名都可以留空：留空 = 该槽位沿用主模型（槽位取值见 _conf_for）。
     """
-    _llm["key"] = str(key or "").strip()
-    _llm["api"] = str(api or "").strip()
-    _llm["model"] = str(model or "").strip()
-    _llm["vision_model"] = str(vision_model or "").strip()
-    _llm["judge_model"] = str(judge_model or "").strip()
-    _llm["summary_model"] = str(summary_model or "").strip()
-    _llm["search_model"] = str(search_model or "").strip()
+    _llm.update(
+        key=str(key or "").strip(), api=str(api or "").strip(), model=str(model or "").strip(),
+        vision_model=str(vision_model or "").strip(), judge_model=str(judge_model or "").strip(),
+        summary_model=str(summary_model or "").strip(), search_model=str(search_model or "").strip(),
+        provider=provider, local_model=local_model, local_timeout_sec=local_timeout_sec,
+        judge_provider=judge_provider, summary_provider=summary_provider,
+        search_llm_provider=search_llm_provider, vision_provider=vision_provider,
+        local_quota_limit_percent=local_quota_limit_percent,
+    )
     return "OK"
 
 
@@ -1300,15 +1307,18 @@ def _llm_settings(base_dir):
     另带几个开关：context_window（压缩阈值基数，默认 131072）、web_search_enabled（联网，
     默认开）与 search_persona_style（#搜/#读 结果用人设口吻转述，默认开）。
     """
-    c = _load_json_cached(os.path.join(base_dir, "llm.json"), {}) or {}
+    c = dict(_load_json_cached(os.path.join(base_dir, "llm.json"), {}) or {})
+    # 旧字段空串沿用文件，新字段允许显式清空本地模型、用 0 取消额度限制。
+    c.update({k: v for k, v in _llm.copy().items()
+              if v is not None and (v != "" or k == "local_model")})
     llm_provider = str(c.get("provider") or "http").strip().lower()
-    key = str(_llm.get("key") or c.get("key") or "").strip()
-    api = str(_llm.get("api") or c.get("api") or "").strip()
-    model = str(_llm.get("model") or c.get("model") or "").strip() or "deepseek-chat"
-    vision_model = str(_llm.get("vision_model") or c.get("vision_model") or "").strip()
-    judge_model = str(_llm.get("judge_model") or c.get("judge_model") or "").strip()
-    summary_model = str(_llm.get("summary_model") or c.get("summary_model") or "").strip()
-    search_model = str(_llm.get("search_model") or c.get("search_model") or "").strip()
+    key = str(c.get("key") or "").strip()
+    api = str(c.get("api") or "").strip()
+    model = str(c.get("model") or "").strip() or "deepseek-chat"
+    vision_model = str(c.get("vision_model") or "").strip()
+    judge_model = str(c.get("judge_model") or "").strip()
+    summary_model = str(c.get("summary_model") or "").strip()
+    search_model = str(c.get("search_model") or "").strip()
     effort = str(c.get("reasoning_effort") or "").strip()
     try:
         window = int(c.get("context_window") or _DEFAULT_WINDOW)
@@ -1355,6 +1365,7 @@ def _llm_settings(base_dir):
     return {"provider": llm_provider, **providers,
             "local_model": str(c.get("local_model") or "").strip(),
             "local_timeout_sec": c.get("local_timeout_sec") or 60,
+            "local_quota_limit_percent": _int_or(c.get("local_quota_limit_percent"), 0, 0, 100),
             "key": key, "api": api, "model": model, "vision_model": vision_model,
             "judge_model": judge_model, "summary_model": summary_model,
             "search_model": search_model,
@@ -1394,7 +1405,9 @@ def _slot_conf(conf, kind):
         return None
     if provider not in _LOCAL_PROVIDERS and not _has_http_credentials(conf):
         return None
-    out = dict(conf, provider=provider, slot=kind)
+    # 槽位可以单独选 HTTP，余额查询仍需知道主来源。
+    out = dict(conf, main_provider=conf.get("main_provider", conf.get("provider", "http")),
+               provider=provider, slot=kind)
     field = _SLOTS.get(kind)
     if field:
         out["model"] = (conf.get(field) or "").strip() or conf["model"]
@@ -1504,7 +1517,7 @@ def _trim_usage(d):
     return d
 
 
-def _usage_add(botdir, slot, usage):
+def _usage_add(botdir, slot, usage, conf=None):
     """记一次 chat/completions 的 usage（调用次数 +1，token 累加）。"""
     slot = str(slot or "").strip().lower()
     if slot not in _USAGE_SLOTS:
@@ -1530,7 +1543,9 @@ def _usage_add(botdir, slot, usage):
         today_calls = day_map[slot]["calls"]
     log("用量记一笔：%s 入 %d / 出 %d（今日该用途第 %d 次调用）"
         % (slot, pin, pout, today_calls), _usage_appid.get(), cat="系统", lv="detail")
-    _balance_tick(botdir)          # 顺手看一眼余额（内部 10 分钟节流，后台线程）
+    # 请求期间可能切换了来源，既检查本次调用，也让 tick 检查当前配置。
+    if conf is None or _balance_allowed(conf, slot):
+        _balance_tick(botdir, slot=slot)
 
 
 def _usage_search(botdir):
@@ -1555,9 +1570,16 @@ def _usage_from_response(conf, d):
         if not botdir:
             return
         u = d.get("usage") if isinstance(d, dict) else None
-        _usage_add(botdir, (conf or {}).get("slot") or "reply", u or {})
+        _usage_add(botdir, (conf or {}).get("slot") or "reply", u or {}, conf)
     except Exception as e:
         log("用量记账失败（忽略）：%r" % e, cat="错误")
+
+
+def _balance_allowed(conf, slot=None):
+    """主来源和触发记账的槽位都必须是 HTTP。旧配置未指定来源时默认 HTTP。"""
+    return bool(conf and conf.get("main_provider", "http") == "http"
+                and conf.get("provider", "http") == "http"
+                and _provider_for(conf, slot or conf.get("slot")) == "http")
 
 
 def _balance_url(conf):
@@ -1580,8 +1602,10 @@ def _balance_url(conf):
 
 def _balance_query(conf):
     """→ 余额（CNY，float）或 None。任何失败（网络/HTTP/字段缺失）都只返回 None。"""
-    url = _balance_url(conf or {})
-    if not url or not conf or not conf.get("key"):
+    if not _balance_allowed(conf) or not conf.get("key"):
+        return None
+    url = _balance_url(conf)
+    if not url:
         return None
     try:
         import urllib.request
@@ -1631,7 +1655,7 @@ def _balance_store(botdir, val):
     return new
 
 
-def _balance_tick(botdir, conf=None):
+def _balance_tick(botdir, conf=None, slot=None, base_dir=""):
     """余额刷新：10 分钟最多一次，查询放后台线程（界面轮询调它不会卡）。"""
     if not botdir:
         return
@@ -1642,15 +1666,15 @@ def _balance_tick(botdir, conf=None):
         ts = 0.0
     if time.time() - ts < _BALANCE_GAP:
         return
+    if conf is None:
+        base = base_dir or _base_dir
+        conf = _llm_conf(base) if base else None
+    if not _balance_allowed(conf, slot):
+        return
     with _balance_lock:
         if botdir in _balance_running:
             return
         _balance_running.add(botdir)
-    conf = conf if conf is not None else (_llm_conf(_base_dir) if _base_dir else None)
-    if not conf:
-        with _balance_lock:
-            _balance_running.discard(botdir)
-        return
 
     def _run():
         try:
@@ -1708,7 +1732,7 @@ def cost_snapshot(appid, base_dir=""):
            "today_cost_yuan": _cost_money(botdir),
            "search_calls": int(sc.get(day) or 0)}
     try:
-        _balance_tick(botdir)
+        _balance_tick(botdir, base_dir=base_dir)
     except Exception:
         pass
     return json.dumps(out, ensure_ascii=False)
@@ -9752,7 +9776,7 @@ def _int_or(v, default, lo=0, hi=10 ** 6):
     """宽松取整数：认不出 / 越界就回到默认值（配置是外部写的，不能信）。"""
     try:
         n = int(float(str(v).strip()))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return max(lo, min(hi, n))
 

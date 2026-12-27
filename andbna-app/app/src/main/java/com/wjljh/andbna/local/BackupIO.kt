@@ -3,6 +3,10 @@ package com.wjljh.andbna.local
 import android.content.Context
 import android.net.Uri
 import android.util.Log
+import com.wjljh.andbna.local.BotStore.enabledAgyLocal
+import com.wjljh.andbna.local.BotStore.enabledCodexLocal
+import com.wjljh.andbna.local.BotStore.enabledHttp
+import com.wjljh.andbna.local.BotStore.judgeProvider
 import com.wjljh.andbna.local.BotStore.llmApi
 import com.wjljh.andbna.local.BotStore.llmContextWindow
 import com.wjljh.andbna.local.BotStore.llmJudgeLevel
@@ -14,7 +18,11 @@ import com.wjljh.andbna.local.BotStore.llmReasoningEffort
 import com.wjljh.andbna.local.BotStore.llmSummaryModel
 import com.wjljh.andbna.local.BotStore.llmVisionModel
 import com.wjljh.andbna.local.BotStore.localModel
+import com.wjljh.andbna.local.BotStore.localQuotaLimitPercent
 import com.wjljh.andbna.local.BotStore.localTimeoutSec
+import com.wjljh.andbna.local.BotStore.searchLlmProvider
+import com.wjljh.andbna.local.BotStore.summaryProvider
+import com.wjljh.andbna.local.BotStore.visionProvider
 import com.wjljh.andbna.local.BotStore.webSearchEnabled
 import org.json.JSONArray
 import org.json.JSONObject
@@ -54,6 +62,15 @@ object BackupIO {
         BotStore.DEFAULT_LLM_PROVIDER,
         LocalCliRunner.PROVIDER_CODEX,
         LocalCliRunner.PROVIDER_AGY,
+    )
+
+    /** 导入允许的槽位来源白名单 */
+    private val VALID_IMPORT_SLOT_PROVIDERS = setOf(
+        BotStore.SLOT_PROVIDER_INHERIT,
+        BotStore.DEFAULT_LLM_PROVIDER,
+        LocalCliRunner.PROVIDER_CODEX,
+        LocalCliRunner.PROVIDER_AGY,
+        BotStore.SLOT_PROVIDER_OFF,
     )
 
     /** 密钥占位符：导出写这个，导入时忽略（绝不把占位符当成真密钥落盘） */
@@ -138,12 +155,20 @@ object BackupIO {
             .put("created_at", SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date()))
             .put("app", JSONObject().put("package", ctx.packageName))
 
-        // 全局：模型三件套（不含 Key）+ 通知 / 自动拉回 / 运行模式（本地三键取有效配置，覆盖仅存在于 llm.json 的情况）
+        // 全局：模型三件套（不含 Key）+ 通知 / 自动拉回 / 运行模式（本地与多来源键取有效配置，覆盖仅存在于 llm.json 的情况）
         val localCfg = BotStore.readEffectiveLocalConfig(ctx)
         val llm = JSONObject()
             .put("provider", localCfg.provider)
             .put("local_model", localCfg.localModel)
             .put("local_timeout_sec", localCfg.localTimeoutSec)
+            .put("enabled_http", localCfg.enabledHttp)
+            .put("enabled_codex_local", localCfg.enabledCodexLocal)
+            .put("enabled_agy_local", localCfg.enabledAgyLocal)
+            .put("judge_provider", localCfg.judgeProvider)
+            .put("summary_provider", localCfg.summaryProvider)
+            .put("search_llm_provider", localCfg.searchLlmProvider)
+            .put("vision_provider", localCfg.visionProvider)
+            .put("local_quota_limit_percent", localCfg.localQuotaLimitPercent)
             .put("api", ctx.llmApi)
             .put("model", ctx.llmModel)
             .put("vision_model", ctx.llmVisionModel)
@@ -581,6 +606,71 @@ object BackupIO {
                     log("导入忽略非法 local_timeout_sec 字段（要求 5~600 整数，保留现有值）")
                 }
             }
+            // 三来源独立开关、槽位来源与额度上限：缺键不覆盖，非法值忽略
+            if (l.has("enabled_http")) {
+                val parsed = BotStore.parseStrictBool(l.opt("enabled_http"))
+                if (parsed != null) {
+                    ctx.enabledHttp = parsed
+                } else {
+                    log("导入忽略非法 enabled_http 字段（保留现有值）")
+                }
+            }
+            if (l.has("enabled_codex_local")) {
+                val parsed = BotStore.parseStrictBool(l.opt("enabled_codex_local"))
+                if (parsed != null) {
+                    ctx.enabledCodexLocal = parsed
+                } else {
+                    log("导入忽略非法 enabled_codex_local 字段（保留现有值）")
+                }
+            }
+            if (l.has("enabled_agy_local")) {
+                val parsed = BotStore.parseStrictBool(l.opt("enabled_agy_local"))
+                if (parsed != null) {
+                    ctx.enabledAgyLocal = parsed
+                } else {
+                    log("导入忽略非法 enabled_agy_local 字段（保留现有值）")
+                }
+            }
+            if (l.has("judge_provider")) {
+                val clean = (l.opt("judge_provider") as? String)?.trim()?.lowercase(Locale.US)
+                if (clean in VALID_IMPORT_SLOT_PROVIDERS) {
+                    ctx.judgeProvider = clean!!
+                } else {
+                    log("导入忽略非法 judge_provider 字段（保留现有值）")
+                }
+            }
+            if (l.has("summary_provider")) {
+                val clean = (l.opt("summary_provider") as? String)?.trim()?.lowercase(Locale.US)
+                if (clean in VALID_IMPORT_SLOT_PROVIDERS) {
+                    ctx.summaryProvider = clean!!
+                } else {
+                    log("导入忽略非法 summary_provider 字段（保留现有值）")
+                }
+            }
+            if (l.has("search_llm_provider")) {
+                val clean = (l.opt("search_llm_provider") as? String)?.trim()?.lowercase(Locale.US)
+                if (clean in VALID_IMPORT_SLOT_PROVIDERS) {
+                    ctx.searchLlmProvider = clean!!
+                } else {
+                    log("导入忽略非法 search_llm_provider 字段（保留现有值）")
+                }
+            }
+            if (l.has("vision_provider")) {
+                val clean = (l.opt("vision_provider") as? String)?.trim()?.lowercase(Locale.US)
+                if (clean in VALID_IMPORT_SLOT_PROVIDERS) {
+                    ctx.visionProvider = BotStore.normalizeSlotProvider(clean, allowLocal = false)
+                } else {
+                    log("导入忽略非法 vision_provider 字段（保留现有值）")
+                }
+            }
+            if (l.has("local_quota_limit_percent")) {
+                val parsed = BotStore.parseStrictQuotaLimitPercent(l.opt("local_quota_limit_percent"))
+                if (parsed != null) {
+                    ctx.localQuotaLimitPercent = parsed
+                } else {
+                    log("导入忽略非法 local_quota_limit_percent 字段（要求 0~100 整数，保留现有值）")
+                }
+            }
             if (l.has("api")) {
                 val rawApi = l.opt("api")
                 if (rawApi is String) {
@@ -686,10 +776,18 @@ object BackupIO {
         }
         val sp = ctx.getSharedPreferences("andbna_local", Context.MODE_PRIVATE)
         val prefsSnap = JSONObject()
-            // 精确保留 prefs 中新三键的缺键态（JSONObject.NULL 表示原 prefs 无此键），避免回滚误写入默认值覆盖 llm.json
+            // 精确保留 prefs 中本地与多来源键的缺键态（JSONObject.NULL 表示原 prefs 无此键），避免回滚误写入默认值覆盖 llm.json
             .put("provider", if (sp.contains("provider")) sp.getString("provider", BotStore.DEFAULT_LLM_PROVIDER) else JSONObject.NULL)
             .put("local_model", if (sp.contains("local_model")) sp.getString("local_model", "") else JSONObject.NULL)
             .put("local_timeout_sec", if (sp.contains("local_timeout_sec")) sp.getString("local_timeout_sec", "") else JSONObject.NULL)
+            .put("enabled_http", if (sp.contains("enabled_http")) sp.getString("enabled_http", "1") else JSONObject.NULL)
+            .put("enabled_codex_local", if (sp.contains("enabled_codex_local")) sp.getString("enabled_codex_local", "0") else JSONObject.NULL)
+            .put("enabled_agy_local", if (sp.contains("enabled_agy_local")) sp.getString("enabled_agy_local", "0") else JSONObject.NULL)
+            .put("judge_provider", if (sp.contains("judge_provider")) sp.getString("judge_provider", BotStore.SLOT_PROVIDER_INHERIT) else JSONObject.NULL)
+            .put("summary_provider", if (sp.contains("summary_provider")) sp.getString("summary_provider", BotStore.SLOT_PROVIDER_INHERIT) else JSONObject.NULL)
+            .put("search_llm_provider", if (sp.contains("search_llm_provider")) sp.getString("search_llm_provider", BotStore.SLOT_PROVIDER_INHERIT) else JSONObject.NULL)
+            .put("vision_provider", if (sp.contains("vision_provider")) sp.getString("vision_provider", BotStore.SLOT_PROVIDER_INHERIT) else JSONObject.NULL)
+            .put("local_quota_limit_percent", if (sp.contains("local_quota_limit_percent")) sp.getString("local_quota_limit_percent", "0") else JSONObject.NULL)
             .put("llm_api", ctx.llmApi)
             .put("llm_model", ctx.llmModel)
             .put("llm_vision_model", ctx.llmVisionModel)
@@ -796,6 +894,45 @@ object BackupIO {
                             ?: (raw as? String)?.trim()?.toIntOrNull()
                                 ?.takeIf { it in BotStore.MIN_LOCAL_TIMEOUT_SEC..BotStore.MAX_LOCAL_TIMEOUT_SEC }
                         if (sec != null) edit.putString("local_timeout_sec", sec.toString())
+                    }
+                }
+                for (boolKey in listOf("enabled_http", "enabled_codex_local", "enabled_agy_local")) {
+                    if (ps.has(boolKey)) {
+                        if (ps.isNull(boolKey)) {
+                            edit.remove(boolKey)
+                        } else {
+                            val b = BotStore.parseStrictBool(ps.opt(boolKey))
+                            if (b != null) edit.putString(boolKey, if (b) "1" else "0")
+                        }
+                    }
+                }
+                for (slotKey in listOf("judge_provider", "summary_provider", "search_llm_provider")) {
+                    if (ps.has(slotKey)) {
+                        if (ps.isNull(slotKey)) {
+                            edit.remove(slotKey)
+                        } else {
+                            val v = ps.opt(slotKey)
+                            if (v is String) edit.putString(slotKey, BotStore.normalizeSlotProvider(v, allowLocal = true))
+                        }
+                    }
+                }
+                if (ps.has("vision_provider")) {
+                    if (ps.isNull("vision_provider")) {
+                        edit.remove("vision_provider")
+                    } else {
+                        val v = ps.opt("vision_provider")
+                        if (v is String) edit.putString("vision_provider", BotStore.normalizeSlotProvider(v, allowLocal = false))
+                    }
+                }
+                if (ps.has("local_quota_limit_percent")) {
+                    if (ps.isNull("local_quota_limit_percent")) {
+                        edit.remove("local_quota_limit_percent")
+                    } else {
+                        val raw = ps.opt("local_quota_limit_percent")
+                        val pct = BotStore.parseStrictQuotaLimitPercent(raw)
+                            ?: (raw as? String)?.trim()?.toIntOrNull()
+                                ?.takeIf { it in BotStore.MIN_LOCAL_QUOTA_LIMIT_PERCENT..BotStore.MAX_LOCAL_QUOTA_LIMIT_PERCENT }
+                        if (pct != null) edit.putString("local_quota_limit_percent", pct.toString())
                     }
                 }
                 edit.commit()

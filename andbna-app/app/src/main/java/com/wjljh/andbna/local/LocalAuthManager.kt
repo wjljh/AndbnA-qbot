@@ -648,11 +648,12 @@ object LocalAuthManager {
             return errorJson(CODE_NOT_INSTALLED, "缺少 proot 原生库")
         }
 
-        // 原子移除并作废当前（包括 STARTING 中）的登录会话
+        // 原子移除并作废当前（包括 STARTING 中）的登录会话，并清掉该 provider 的额度缓存
         val old = synchronized(stateLock) { sessions.remove(p) }
         if (old != null) {
             cancelSession(old, reason = "已退出登录")
         }
+        LocalCliRunner.invalidateQuotaCache(p)
 
         return try {
             when (p) {
