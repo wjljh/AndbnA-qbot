@@ -15,7 +15,9 @@ import java.nio.file.StandardOpenOption
  * 替换失败时绝不删除目标文件，确保已有完好数据不会因竞态丢失。
  */
 object AtomicFile {
-    fun write(f: File, text: String): Boolean {
+    fun write(f: File, text: String): Boolean = writeBytes(f, text.toByteArray(Charsets.UTF_8))
+
+    fun writeBytes(f: File, bytes: ByteArray): Boolean {
         val dir = f.parentFile ?: File(".")
         if (!dir.exists() && !dir.mkdirs() && !dir.isDirectory) return false
         val prefix = (f.name + ".").let { if (it.length < 3) "af_$it" else it }
@@ -26,7 +28,7 @@ object AtomicFile {
             // 必须先 fsync 再改名：只写进页缓存就 rename，断电/进程被杀会留下
             // 「长度对、内容全 0」的文件（2026-12-13 本机 bot 清单就是这么坏的）。
             FileOutputStream(tmp).use { out ->
-                out.write(text.toByteArray(Charsets.UTF_8))
+                out.write(bytes)
                 out.flush()
                 out.fd.sync()
             }

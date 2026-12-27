@@ -1043,9 +1043,9 @@ object RuntimeInstaller {
                 throw SecurityException("tar 拒绝非法路径段：$rawPath")
             }
         }
-        // 严禁覆盖 root/ 下的登录凭据目录
-        if (segments.first() == "root") {
-            throw SecurityException("tar 拒绝写入 root 目录：$rawPath")
+        // 严禁覆盖 root/ 与 home/ 下的登录凭据目录
+        if (segments.first() == "root" || segments.first() == "home") {
+            throw SecurityException("tar 拒绝写入凭据隔离目录：$rawPath")
         }
         return segments.joinToString("/")
     }
@@ -1219,8 +1219,8 @@ object RuntimeInstaller {
     private fun mergeStagingIntoRootfs(stagingDir: File, rootfs: File) {
         val children = stagingDir.listFiles() ?: return
         for (child in children) {
-            // 双重防线：绝不触碰 rootfs/root 下的登录态
-            if (child.name == "root") continue
+            // 双重防线：绝不触碰 rootfs/root 与 rootfs/home 下的登录态
+            if (child.name == "root" || child.name == "home") continue
             mergeEntryRecursive(child, File(rootfs, child.name))
         }
     }
@@ -1266,7 +1266,20 @@ object RuntimeInstaller {
         File(rtDir, "proot-tmp").mkdirs()
         File(rtDir, "proot-l2s").mkdirs()
 
-        val requiredDirs = listOf("proc", "dev", "dev/shm", "tmp", "root", "system", "apex", "etc")
+        val requiredDirs = listOf(
+            "proc",
+            "dev",
+            "dev/shm",
+            "tmp",
+            "etc",
+            "home/codex",
+            "home/codex/work",
+            "home/codex/.codex",
+            "home/agy",
+            "home/agy/work",
+            "home/agy/.gemini",
+            "home/agy/.gemini/config",
+        )
         for (rel in requiredDirs) {
             val d = File(rootfs, rel)
             if (!d.exists()) d.mkdirs()

@@ -32,9 +32,9 @@ import java.util.concurrent.atomic.AtomicReference
  * - agy-local: `agy login --status` / `agy login --no-browser`（stdin 接收授权码）/ `agy logout`
  *
  * 凭据目录属主说明：
- * - 若此前曾开启 `allowSu=true` 通过 `su + chroot` 运行过 CLI，`rootfs/root/.codex` 或
- *   `rootfs/root/.gemini` 等凭据目录/文件可能变成 `uid=0 (root)` 属主并带 `0600/0700` 权限，
- *   导致后续免 root 的 proot 进程访问凭据失败（EACCES）。
+ * - codex 凭据隔离在 `rootfs/home/codex/.codex`，agy 凭据隔离在 `rootfs/home/agy/.gemini`。
+ * - 若历史版本曾通过 `su + chroot` 运行过 CLI，凭据目录/文件可能变成 `uid=0 (root)` 属主并带 `0600/0700` 权限，
+ *   导致免 root 的 proot 进程访问凭据失败（EACCES）。
  * - 本管理器不会自动提权修改属主；检测到属主与当前应用 UID 不一致时会返回明确诊断，
  *   运维侧需在部署/恢复时统一 `chown -R <appUid>:<appUid>` + `restorecon` 修复凭据目录属主。
  *
@@ -372,6 +372,7 @@ object LocalAuthManager {
                     ?: return pollJson(STATE_FAILED, "应用上下文未初始化")
                 val statusRes = runProotCommand(
                     ctx = ctx,
+                    provider = LocalCliRunner.PROVIDER_AGY,
                     guestArgs = listOf("/usr/local/bin/agy", "login", "--status"),
                     timeoutSec = STATUS_TIMEOUT_SEC,
                 )
@@ -674,7 +675,8 @@ object LocalAuthManager {
 
     private fun checkCodexStatus(ctx: Context): String {
         val rootfs = LocalCliRunner.rootfsDir(ctx)
-        val authFile = File(rootfs, "root/.codex/auth.json")
+        LocalCliRunner.ensureProviderHomePrepared(rootfs, LocalCliRunner.PROVIDER_CODEX)
+        val authFile = LocalCliRunner.codexAuthFile(rootfs)
         val hasAuthFile = authFile.isFile && authFile.length() > 0L
 
         if (!LocalCliRunner.hasProotBinaries(ctx)) {
@@ -713,7 +715,11 @@ object LocalAuthManager {
     }
 
     private fun runCodexAccountRead(ctx: Context): AccountReadResult {
-        val pb = LocalCliRunner.createProotProcessBuilder(ctx, listOf("/opt/codex", "app-server", "--stdio"))
+        val pb = LocalCliRunner.createProotProcessBuilder(
+            ctx,
+            LocalCliRunner.PROVIDER_CODEX,
+            listOf("/opt/codex", "app-server", "--stdio"),
+        )
             ?: return AccountReadResult(ok = false, loggedIn = false, detail = "缺少 proot 原生库")
 
         var proc: Process? = null
@@ -828,7 +834,11 @@ object LocalAuthManager {
     }
 
     private fun startCodexLogin(ctx: Context, session: LoginSession): String {
-        val pb = LocalCliRunner.createProotProcessBuilder(ctx, listOf("/opt/codex", "app-server", "--stdio"))
+        val pb = LocalCliRunner.createProotProcessBuilder(
+            ctx,
+            LocalCliRunner.PROVIDER_CODEX,
+            listOf("/opt/codex", "app-server", "--stdio"),
+        )
             ?: run {
                 failStartupSession(session, "缺少 proot 原生库")
                 return errorJson(CODE_NOT_INSTALLED, "缺少 proot 原生库")
@@ -1197,7 +1207,11 @@ object LocalAuthManager {
     }
 
     private fun logoutCodex(ctx: Context): String {
-        val pb = LocalCliRunner.createProotProcessBuilder(ctx, listOf("/opt/codex", "app-server", "--stdio"))
+        val pb = LocalCliRunner.createProotProcessBuilder(
+            ctx,
+            LocalCliRunner.PROVIDER_CODEX,
+            listOf("/opt/codex", "app-server", "--stdio"),
+        )
             ?: return errorJson(CODE_NOT_INSTALLED, "缺少 proot 原生库")
 
         var proc: Process? = null
@@ -1315,6 +1329,7 @@ object LocalAuthManager {
         }
         val res = runProotCommand(
             ctx = ctx,
+            provider = LocalCliRunner.PROVIDER_AGY,
             guestArgs = listOf("/usr/local/bin/agy", "login", "--status"),
             timeoutSec = STATUS_TIMEOUT_SEC,
         )
@@ -1347,7 +1362,11 @@ object LocalAuthManager {
     }
 
     private fun startAgyLogin(ctx: Context, session: LoginSession): String {
-        val pb = LocalCliRunner.createProotProcessBuilder(ctx, listOf("/usr/local/bin/agy", "login", "--no-browser"))
+        val pb = LocalCliRunner.createProotProcessBuilder(
+            ctx,
+            LocalCliRunner.PROVIDER_AGY,
+            listOf("/usr/local/bin/agy", "login", "--no-browser"),
+        )
             ?: run {
                 failStartupSession(session, "缺少 proot 原生库")
                 return errorJson(CODE_NOT_INSTALLED, "缺少 proot 原生库")
@@ -1539,6 +1558,7 @@ object LocalAuthManager {
     private fun logoutAgy(ctx: Context): String {
         val res = runProotCommand(
             ctx = ctx,
+            provider = LocalCliRunner.PROVIDER_AGY,
             guestArgs = listOf("/usr/local/bin/agy", "logout"),
             timeoutSec = LOGOUT_TIMEOUT_SEC,
         )
@@ -1737,25 +1757,35 @@ object LocalAuthManager {
 
     private fun hasCredentialOwnershipConflict(ctx: Context, provider: String): Boolean {
         val appUid = android.os.Process.myUid()
-        val rootDir = File(LocalCliRunner.rootfsDir(ctx), "root")
+        val rootfs = LocalCliRunner.rootfsDir(ctx)
         val targets = when (provider) {
-            LocalCliRunner.PROVIDER_CODEX -> listOf(
-                rootDir,
-                File(rootDir, ".codex"),
-                File(rootDir, ".codex/auth.json"),
-            )
-            LocalCliRunner.PROVIDER_AGY -> listOf(
-                rootDir,
-                File(rootDir, ".gemini"),
-                File(rootDir, ".config/antigravity"),
-                File(rootDir, ".agy"),
-            )
+            LocalCliRunner.PROVIDER_CODEX -> {
+                val homeDir = File(rootfs, "home/codex")
+                listOf(
+                    homeDir,
+                    File(homeDir, "work"),
+                    File(homeDir, ".codex"),
+                    File(homeDir, ".codex/auth.json"),
+                )
+            }
+            LocalCliRunner.PROVIDER_AGY -> {
+                val homeDir = File(rootfs, "home/agy")
+                listOf(
+                    homeDir,
+                    File(homeDir, "work"),
+                    File(homeDir, ".gemini"),
+                    File(homeDir, ".gemini/config"),
+                    File(homeDir, ".gemini/antigravity-cli"),
+                    File(homeDir, ".config/antigravity"),
+                    File(homeDir, ".agy"),
+                )
+            }
             else -> emptyList()
         }
         for (target in targets) {
             val st = runCatching { Os.lstat(target.absolutePath) }.getOrNull() ?: continue
             if (st.st_uid != appUid) return true
-            if (target.isDirectory && target != rootDir) {
+            if (target.isDirectory && target.name != "codex" && target.name != "agy") {
                 val children = runCatching { target.listFiles() }.getOrNull().orEmpty()
                 for (child in children.take(32)) {
                     val cst = runCatching { Os.lstat(child.absolutePath) }.getOrNull() ?: continue
@@ -1766,8 +1796,13 @@ object LocalAuthManager {
         return false
     }
 
-    private fun runProotCommand(ctx: Context, guestArgs: List<String>, timeoutSec: Long): CommandResult {
-        val pb = LocalCliRunner.createProotProcessBuilder(ctx, guestArgs)
+    private fun runProotCommand(
+        ctx: Context,
+        provider: String,
+        guestArgs: List<String>,
+        timeoutSec: Long,
+    ): CommandResult {
+        val pb = LocalCliRunner.createProotProcessBuilder(ctx, provider, guestArgs)
             ?: return CommandResult(
                 ok = false,
                 exitCode = -1,

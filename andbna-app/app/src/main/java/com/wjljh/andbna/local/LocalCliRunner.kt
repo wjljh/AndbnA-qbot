@@ -6,12 +6,12 @@ import android.system.Os
 import android.system.OsConstants
 import android.util.Log
 import com.wjljh.andbna.data.appContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedWriter
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
-import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStreamWriter
@@ -20,15 +20,15 @@ import java.util.Locale
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.roundToInt
 
 /**
  * 本地模型 CLI 执行器（codex-local / agy-local）。
  *
- * 运行时布局：<filesDir>/model-runtime/rootfs（内含 opt/codex、usr/local/bin/agy、lib/、etc/、root/）。
- * 默认只走 jniLibs 解压出的 proot（免 root）；仅当请求显式开启 allowSu=true 且 proot 在 CLI 启动前
- * 发生环境失败时，才在共享总超时内回退 su + chroot。
+ * 运行时布局：<filesDir>/model-runtime/rootfs（内含 opt/codex、usr/local/bin/agy、lib/、etc/、
+ * home/codex/、home/agy/）。
+ * 固定仅通过 jniLibs 解压出的 proot（免 root、PROOT_ONLY）执行，彻底禁用 su + chroot 回退；
+ * 仅挂载 `/dev` 与 `/proc`，使用严格白名单环境变量，并为 codex 与 agy 分别隔离 HOME 与空工作目录。
  * 同一时刻只允许一个请求在跑，并发调用直接返回 BUSY。
  */
 object LocalCliRunner {
@@ -53,11 +53,17 @@ object LocalCliRunner {
     private const val ROOTFS_DIR_NAME = "rootfs"
     private const val PROOT_TMP_DIR_NAME = "proot-tmp"
     private const val PROOT_L2S_DIR_NAME = "proot-l2s"
-    private const val HOST_IO_DIR_NAME = "io"
     private const val GUEST_IO_DIR_NAME = ".andbna-io"
+
+    const val CODEX_GUEST_HOME = "/home/codex"
+    const val CODEX_GUEST_WORK = "/home/codex/work"
+    const val CODEX_GUEST_CODEX_HOME = "/home/codex/.codex"
+    const val AGY_GUEST_HOME = "/home/agy"
+    const val AGY_GUEST_WORK = "/home/agy/work"
 
     private const val MAX_STDOUT_BYTES = 2 * 1024 * 1024
     private const val MAX_STDERR_BYTES = 256 * 1024
+    private const val MAX_MIGRATE_FILE_BYTES = 2 * 1024 * 1024
     private const val MAX_QUOTA_JSONL_FRAME_BYTES = 4 * 1024 * 1024
     private const val MAX_DIAG_ENTRIES = 32
     private const val QUOTA_CACHE_TTL_NS = 5L * 60L * 1_000_000_000L
@@ -68,12 +74,26 @@ object LocalCliRunner {
     private const val CODEX_FIVE_HOUR_WINDOW_TARGET_MINS = 300.0
     private const val CODEX_FIVE_HOUR_WINDOW_MIN_MINS = 270.0
     private const val CODEX_FIVE_HOUR_WINDOW_MAX_MINS = 330.0
-    private const val PID_MARKER = "ANDBNA_PID:"
-    private const val SYMLINK_REJECT_MARKER = "ANDBNA_SYMLINK_REJECTED"
     private const val SETSID_BIN = "/system/bin/setsid"
 
     private const val MODE_DIR_0700 = 0b111_000_000
     private const val MODE_FILE_0600 = 0b110_000_000
+
+    private val AGY_DENY_RULES = listOf(
+        "command(*)",
+        "read_file(*)",
+        "read_file(/)",
+        "write_file(*)",
+        "write_file(/)",
+        "read_url(*)",
+        "execute_url(*)",
+        "mcp(*)",
+    )
+    private const val AGY_DENY_ALL_SETTINGS_JSON =
+        """{"permissions":{"allow":[],"ask":[],"deny":["command(*)","read_file(*)","read_file(/)","write_file(*)","write_file(/)","read_url(*)","execute_url(*)","mcp(*)"]},"toolPermission":"request-review"}"""
+    private const val AGY_EMPTY_MCP_CONFIG_JSON = """{"mcpServers":{}}"""
+
+    private val homePrepLock = Any()
 
     private val ANSI_ESCAPE_REGEX =
         Regex("""\u001B(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001B]*(?:\u0007|\u001B\\)|[@-Z\\-_])""")
@@ -124,11 +144,6 @@ object LocalCliRunner {
         @Volatile var completed: Boolean = false
         @Volatile var ioError: Throwable? = null
     }
-
-    private data class ProotAttempt(
-        val result: Result,
-        val preLaunchFailure: Boolean,
-    )
 
     private data class BoundedFileRead(
         val missing: Boolean = false,
@@ -208,7 +223,7 @@ object LocalCliRunner {
 
     fun rootfsDir(ctx: Context): File = File(runtimeDir(ctx), ROOTFS_DIR_NAME)
 
-    fun complete(req: Request, mode: BackendMode = BackendMode.AUTO): Result {
+    fun complete(req: Request, mode: BackendMode = BackendMode.PROOT_ONLY): Result {
         val startedAt = System.currentTimeMillis()
         val reqId = req.requestId.trim()
         if (req.provider != PROVIDER_CODEX && req.provider != PROVIDER_AGY) {
@@ -329,6 +344,7 @@ object LocalCliRunner {
         }
 
         ensureRuntimeDirs(rootfs, prootTmp, prootL2s)
+        ensureProviderHomePrepared(rootfs, req.provider)
         RuntimeInstaller.updateResolvConf(ctx)
 
         val timeoutSec = req.timeoutSec.coerceIn(5, 600)
@@ -350,44 +366,20 @@ object LocalCliRunner {
             }
         }
 
+        // P1-1：固定 PROOT_ONLY，彻底禁用 su chroot 路径
         if (mode == BackendMode.SU_ONLY) {
-            if (!req.allowSu) {
-                return Result(
-                    ok = false,
-                    code = CODE_ROOT_DENIED,
-                    message = "默认禁用 su chroot（请求未开启 allowSu）",
-                    diag = Diagnostic(
-                        backendUsed = "su-chroot",
-                        elapsedMs = System.currentTimeMillis() - startedAt,
-                    ),
-                )
-            }
-            if (!RootHost.hasRoot()) {
-                return Result(
-                    ok = false,
-                    code = CODE_ROOT_DENIED,
-                    message = "未获得 root 权限，无法执行 su chroot",
-                    diag = Diagnostic(
-                        backendUsed = "su-chroot",
-                        elapsedMs = System.currentTimeMillis() - startedAt,
-                    ),
-                )
-            }
-            return runViaSuChroot(
-                rtDir = rtDir,
-                rootfs = rootfs,
-                provider = req.provider,
-                prompt = sanitizedPrompt,
-                model = model,
-                timeoutSec = timeoutSec,
-                deadlineNs = deadlineNs,
-                prootDiag = "",
-                startedAt = startedAt,
+            return Result(
+                ok = false,
+                code = CODE_ROOT_DENIED,
+                message = "已禁用 su chroot，本地模型仅支持 proot 运行",
+                diag = Diagnostic(
+                    backendUsed = "proot",
+                    elapsedMs = System.currentTimeMillis() - startedAt,
+                ),
             )
         }
 
-        // 优先走 proot
-        val attempt = runViaProot(
+        return runViaProot(
             ctx = ctx,
             rootfs = rootfs,
             prootTmp = prootTmp,
@@ -399,64 +391,6 @@ object LocalCliRunner {
             deadlineNs = deadlineNs,
             startedAt = startedAt,
         )
-        val prootRes = attempt.result
-        if (prootRes.ok || mode == BackendMode.PROOT_ONLY) {
-            return prootRes
-        }
-
-        // 默认禁用 su 回退：仅当请求显式开启 allowSu 且为 CLI 启动前的环境失败才回退 su
-        if (!req.allowSu || !attempt.preLaunchFailure) {
-            return prootRes
-        }
-
-        val prootSummary = "exit=${prootRes.diag.exitCode}, code=${prootRes.code}, " +
-            "msg=${prootRes.message.take(300)}, stderr=${prootRes.diag.stderr.take(400)}"
-        Log.w(TAG, "proot 启动前环境失败且 allowSu=true，检查 root 回退: $prootSummary")
-
-        if (remainingMs(deadlineNs) <= 0L) {
-            return Result(
-                ok = false,
-                code = CODE_TIMEOUT,
-                message = "本地模型执行超时（${timeoutSec}s）",
-                diag = Diagnostic(
-                    backendUsed = "proot",
-                    exitCode = prootRes.diag.exitCode,
-                    stderr = prootRes.diag.stderr,
-                    prootDiag = prootSummary,
-                    elapsedMs = System.currentTimeMillis() - startedAt,
-                ),
-            )
-        }
-
-        if (!RootHost.hasRoot()) {
-            return prootRes
-        }
-
-        if (remainingMs(deadlineNs) <= 0L) {
-            return Result(
-                ok = false,
-                code = CODE_TIMEOUT,
-                message = "本地模型执行超时（${timeoutSec}s）",
-                diag = Diagnostic(
-                    backendUsed = "su-chroot",
-                    exitCode = -1,
-                    prootDiag = prootSummary,
-                    elapsedMs = System.currentTimeMillis() - startedAt,
-                ),
-            )
-        }
-
-        return runViaSuChroot(
-            rtDir = rtDir,
-            rootfs = rootfs,
-            provider = req.provider,
-            prompt = sanitizedPrompt,
-            model = model,
-            timeoutSec = timeoutSec,
-            deadlineNs = deadlineNs,
-            prootDiag = prootSummary,
-            startedAt = startedAt,
-        )
     }
 
     internal fun hasProotBinaries(ctx: Context): Boolean {
@@ -465,7 +399,217 @@ object LocalCliRunner {
             File(nativeLibDir, "libproot-loader.so").isFile
     }
 
-    internal fun createProotProcessBuilder(ctx: Context, guestArgs: List<String>): ProcessBuilder? {
+    internal fun codexAuthFile(rootfs: File): File = File(rootfs, "home/codex/.codex/auth.json")
+
+    internal fun ensureProviderHomePrepared(rootfs: File, provider: String) {
+        synchronized(homePrepLock) {
+            ensureDir0700(File(rootfs, "home"))
+            when (provider) {
+                PROVIDER_CODEX -> {
+                    val homeDir = ensureDir0700(File(rootfs, "home/codex"))
+                    ensureDir0700(File(homeDir, "work"))
+                    val codexDir = ensureDir0700(File(homeDir, ".codex"))
+                    migrateLegacyCodexAuth(rootfs, codexDir)
+                }
+                PROVIDER_AGY -> {
+                    val homeDir = ensureDir0700(File(rootfs, "home/agy"))
+                    ensureDir0700(File(homeDir, "work"))
+                    migrateLegacyAgyState(rootfs, homeDir)
+                    ensureAgySecurityPolicy(homeDir)
+                }
+            }
+        }
+    }
+
+    private fun ensureDir0700(dir: File): File {
+        if (!dir.exists()) {
+            dir.mkdirs()
+        }
+        runCatching { Os.chmod(dir.absolutePath, MODE_DIR_0700) }
+        return dir
+    }
+
+    private fun isRegularFileNoFollow(file: File): Boolean {
+        val st = runCatching { Os.lstat(file.absolutePath) }.getOrNull() ?: return false
+        return OsConstants.S_ISREG(st.st_mode)
+    }
+
+    private fun isDirNoFollow(file: File): Boolean {
+        val st = runCatching { Os.lstat(file.absolutePath) }.getOrNull() ?: return false
+        return OsConstants.S_ISDIR(st.st_mode)
+    }
+
+    /**
+     * 把旧布局 `<rootfs>/root/.codex/auth.json` 迁移到 `<rootfs>/home/codex/.codex/auth.json`，
+     * 并在新位置落盘验证后清理旧位置，避免再与 agy 共用 `/root`。
+     */
+    private fun migrateLegacyCodexAuth(rootfs: File, newCodexDir: File) {
+        val targetAuth = File(newCodexDir, "auth.json")
+        val legacyAuth = File(rootfs, "root/.codex/auth.json")
+        if (isRegularFileNoFollow(targetAuth) && targetAuth.length() > 0L) {
+            return
+        }
+        if (!isRegularFileNoFollow(legacyAuth) || legacyAuth.length() <= 0L) {
+            return
+        }
+        val readRes = readRegularFileBounded(legacyAuth, MAX_MIGRATE_FILE_BYTES)
+        if (readRes.missing || readRes.exceeded || readRes.error.isNotEmpty() || readRes.text.isEmpty()) {
+            Log.w(TAG, "迁移旧 codex auth.json 失败: err=${readRes.error}")
+            return
+        }
+        if (AtomicFile.write(targetAuth, readRes.text)) {
+            runCatching { Os.chmod(targetAuth.absolutePath, MODE_FILE_0600) }
+            if (isRegularFileNoFollow(targetAuth) && targetAuth.length() > 0L) {
+                runCatching { Os.remove(legacyAuth.absolutePath) }
+                Log.i(TAG, "已将 codex auth.json 迁移至隔离目录 home/codex/.codex")
+            }
+        }
+    }
+
+    /**
+     * 把旧布局 `<rootfs>/root/.gemini`（及 `.config/antigravity`、`.agy`）迁到 `<rootfs>/home/agy/`。
+     */
+    private fun migrateLegacyAgyState(rootfs: File, newAgyHome: File) {
+        val legacyGemini = File(rootfs, "root/.gemini")
+        val targetGemini = File(newAgyHome, ".gemini")
+        val targetHasState = isDirNoFollow(File(targetGemini, "antigravity-cli"))
+        if (!targetHasState && isDirNoFollow(legacyGemini)) {
+            if (!targetGemini.exists() && legacyGemini.renameTo(targetGemini)) {
+                Log.i(TAG, "已将 .gemini 目录整体迁移至隔离目录 home/agy/.gemini")
+            } else {
+                val copied = copyDirectoryNoFollow(legacyGemini, targetGemini)
+                if (copied) {
+                    deleteRecursivelyNoFollow(legacyGemini)
+                    Log.i(TAG, "已将 .gemini 目录复制迁移至隔离目录 home/agy/.gemini")
+                }
+            }
+        }
+        val legacyConfigAgy = File(rootfs, "root/.config/antigravity")
+        val targetConfigAgy = File(newAgyHome, ".config/antigravity")
+        if (!targetConfigAgy.exists() && isDirNoFollow(legacyConfigAgy)) {
+            ensureDir0700(File(newAgyHome, ".config"))
+            if (!legacyConfigAgy.renameTo(targetConfigAgy)) {
+                if (copyDirectoryNoFollow(legacyConfigAgy, targetConfigAgy)) {
+                    deleteRecursivelyNoFollow(legacyConfigAgy)
+                }
+            }
+        }
+        val legacyDotAgy = File(rootfs, "root/.agy")
+        val targetDotAgy = File(newAgyHome, ".agy")
+        if (!targetDotAgy.exists() && isDirNoFollow(legacyDotAgy)) {
+            if (!legacyDotAgy.renameTo(targetDotAgy)) {
+                if (copyDirectoryNoFollow(legacyDotAgy, targetDotAgy)) {
+                    deleteRecursivelyNoFollow(legacyDotAgy)
+                }
+            }
+        }
+    }
+
+    private fun copyDirectoryNoFollow(srcDir: File, dstDir: File): Boolean {
+        return try {
+            val st = Os.lstat(srcDir.absolutePath)
+            if (!OsConstants.S_ISDIR(st.st_mode)) return false
+            if (!dstDir.exists()) dstDir.mkdirs()
+            runCatching { Os.chmod(dstDir.absolutePath, st.st_mode and 0b111_111_111 or MODE_DIR_0700) }
+            val children = srcDir.listFiles().orEmpty()
+            for (child in children) {
+                val cst = runCatching { Os.lstat(child.absolutePath) }.getOrNull() ?: continue
+                if (OsConstants.S_ISLNK(cst.st_mode)) continue
+                val dstChild = File(dstDir, child.name)
+                if (OsConstants.S_ISDIR(cst.st_mode)) {
+                    copyDirectoryNoFollow(child, dstChild)
+                } else if (OsConstants.S_ISREG(cst.st_mode)) {
+                    if (dstChild.exists()) continue
+                    val tmp = File.createTempFile("mig.", ".tmp", dstDir)
+                    var moved = false
+                    try {
+                        FileInputStream(child).use { ins ->
+                            java.io.FileOutputStream(tmp).use { out ->
+                                val buf = ByteArray(64 * 1024)
+                                while (true) {
+                                    val n = ins.read(buf)
+                                    if (n <= 0) break
+                                    out.write(buf, 0, n)
+                                }
+                                out.flush()
+                                out.fd.sync()
+                            }
+                        }
+                        moved = AtomicFile.replace(tmp, dstChild)
+                        if (moved) {
+                            runCatching { Os.chmod(dstChild.absolutePath, (cst.st_mode and 0b111_111_111) or MODE_FILE_0600) }
+                        }
+                    } finally {
+                        if (!moved) runCatching { tmp.delete() }
+                    }
+                }
+            }
+            true
+        } catch (t: Throwable) {
+            Log.w(TAG, "迁移目录失败: ${t.javaClass.simpleName}")
+            false
+        }
+    }
+
+    /**
+     * 强制写入 agy 1.5.32 拒绝策略到 `home/agy/.gemini/config/config.json` 与 `mcp_config.json`，
+     * 关闭内置 swarm 插件、清空 MCP 配置并拒绝所有工具权限（command/read_file/write_file/read_url/execute_url/mcp）。
+     */
+    private fun ensureAgySecurityPolicy(agyHome: File) {
+        val geminiDir = ensureDir0700(File(agyHome, ".gemini"))
+        val configDir = ensureDir0700(File(geminiDir, "config"))
+
+        val configFile = File(configDir, "config.json")
+        val existingObj = runCatching {
+            if (isRegularFileNoFollow(configFile)) JSONObject(configFile.readText(Charsets.UTF_8)) else null
+        }.getOrNull() ?: JSONObject()
+
+        val pluginsObj = existingObj.optJSONObject("plugins") ?: JSONObject()
+        val swarmObj = pluginsObj.optJSONObject("swarm") ?: JSONObject()
+        swarmObj.put("enabled", false)
+        pluginsObj.put("swarm", swarmObj)
+        existingObj.put("plugins", pluginsObj)
+
+        val userSettingsObj = existingObj.optJSONObject("userSettings") ?: JSONObject()
+        val grantsObj = JSONObject()
+            .put("allow", JSONArray())
+            .put("ask", JSONArray())
+            .put("deny", JSONArray(AGY_DENY_RULES))
+        userSettingsObj.put("globalPermissionGrants", grantsObj)
+        userSettingsObj.put("permissionGrantsV2Migrated", true)
+        existingObj.put("userSettings", userSettingsObj)
+
+        val desiredConfig = existingObj.toString(2) + "\n"
+        val currentConfig = runCatching {
+            if (isRegularFileNoFollow(configFile)) configFile.readText(Charsets.UTF_8) else null
+        }.getOrNull()
+        if (currentConfig != desiredConfig) {
+            if (AtomicFile.write(configFile, desiredConfig)) {
+                runCatching { Os.chmod(configFile.absolutePath, MODE_FILE_0600) }
+            }
+        }
+
+        val mcpFile = File(configDir, "mcp_config.json")
+        val currentMcp = runCatching {
+            if (isRegularFileNoFollow(mcpFile)) mcpFile.readText(Charsets.UTF_8).trim() else null
+        }.getOrNull()
+        if (currentMcp != AGY_EMPTY_MCP_CONFIG_JSON) {
+            if (AtomicFile.write(mcpFile, AGY_EMPTY_MCP_CONFIG_JSON + "\n")) {
+                runCatching { Os.chmod(mcpFile.absolutePath, MODE_FILE_0600) }
+            }
+        }
+
+        val hooksFile = File(configDir, "hooks.json")
+        if (runCatching { Os.lstat(hooksFile.absolutePath) }.isSuccess) {
+            runCatching { Os.remove(hooksFile.absolutePath) }
+        }
+    }
+
+    internal fun createProotProcessBuilder(
+        ctx: Context,
+        provider: String,
+        guestArgs: List<String>,
+    ): ProcessBuilder? {
         val rtDir = runtimeDir(ctx)
         val rootfs = File(rtDir, ROOTFS_DIR_NAME)
         val prootTmp = File(rtDir, PROOT_TMP_DIR_NAME)
@@ -477,10 +621,24 @@ object LocalCliRunner {
             return null
         }
         ensureRuntimeDirs(rootfs, prootTmp, prootL2s)
+        ensureProviderHomePrepared(rootfs, provider)
         RuntimeInstaller.updateResolvConf(ctx)
+
+        val guestHome = when (provider) {
+            PROVIDER_CODEX -> CODEX_GUEST_HOME
+            PROVIDER_AGY -> AGY_GUEST_HOME
+            else -> "/tmp"
+        }
+        val guestCwd = when (provider) {
+            PROVIDER_CODEX -> CODEX_GUEST_WORK
+            PROVIDER_AGY -> AGY_GUEST_WORK
+            else -> "/tmp"
+        }
+
         val useSetsid = File(SETSID_BIN).canExecute()
-        // 注意：proot 不认 "--" 分隔符，客体命令直接接在绑定挂载之后
-        val cmd = ArrayList<String>(20 + guestArgs.size).apply {
+        // 注意：proot 不认 "--" 分隔符，客体命令直接接在绑定挂载之后；
+        // P1-2：去掉 /system 与 /apex 绑定，仅保留最小必要 /dev 与 /proc。
+        val cmd = ArrayList<String>(16 + guestArgs.size).apply {
             if (useSetsid) {
                 add(SETSID_BIN)
                 add("-w")
@@ -492,22 +650,28 @@ object LocalCliRunner {
             add("-L")
             add("-0")
             add("--rootfs=${rootfs.absolutePath}")
-            add("--cwd=/root")
+            add("--cwd=$guestCwd")
             add("-b"); add("/dev")
             add("-b"); add("/proc")
-            add("-b"); add("/system")
-            add("-b"); add("/apex")
             addAll(guestArgs)
         }
         return ProcessBuilder(cmd).apply {
             val env = environment()
-            env["HOME"] = "/root"
+            // P1-2：清空继承自 Android app 进程的全部环境变量，仅传最小白名单
+            env.clear()
+            env["PATH"] = "/usr/local/bin:/usr/bin:/bin"
+            env["HOME"] = guestHome
+            if (provider == PROVIDER_CODEX) {
+                env["CODEX_HOME"] = CODEX_GUEST_CODEX_HOME
+            }
+            env["LANG"] = "C.UTF-8"
+            env["LC_ALL"] = "C.UTF-8"
+            env["TMPDIR"] = "/tmp"
+            env["SSL_CERT_FILE"] = "/etc/ssl/certs/ca-certificates.crt"
             env["PROOT_LOADER"] = loaderBin.absolutePath
             env["LD_LIBRARY_PATH"] = nativeLibDir.absolutePath
             env["PROOT_TMP_DIR"] = prootTmp.absolutePath
             env["PROOT_L2S_DIR"] = prootL2s.absolutePath
-            env["SSL_CERT_FILE"] = "/etc/ssl/certs/ca-certificates.crt"
-            env["TMPDIR"] = "/tmp"
         }
     }
 
@@ -518,9 +682,7 @@ object LocalCliRunner {
         File(rootfs, "dev").mkdirs()
         File(rootfs, "dev/shm").mkdirs()
         File(rootfs, "tmp").mkdirs()
-        File(rootfs, "root").mkdirs()
-        File(rootfs, "system").mkdirs()
-        File(rootfs, "apex").mkdirs()
+        File(rootfs, "home").mkdirs()
     }
 
     private fun buildGuestArgs(provider: String, prompt: String, model: String, codexOutGuestPath: String): List<String> {
@@ -528,10 +690,39 @@ object LocalCliRunner {
             PROVIDER_CODEX -> buildList {
                 add("/opt/codex")
                 add("exec")
+                // P0-2：忽略用户配置与规则，临时无落盘会话，只读沙箱 + 禁用联网与全部本机工具能力
+                add("--ignore-user-config")
+                add("--ignore-rules")
+                add("--ephemeral")
                 add("-s")
                 add("read-only")
                 add("--no-subagents")
                 add("--skip-git-repo-check")
+                add("-c"); add("sandbox_mode=read-only")
+                add("-c"); add("web_search=disabled")
+                add("--disable"); add("shell_tool")
+                add("--disable"); add("unified_exec")
+                add("--disable"); add("code_mode_host")
+                add("--disable"); add("apps")
+                add("--disable"); add("hooks")
+                add("--disable"); add("plugins")
+                add("--disable"); add("remote_plugin")
+                add("--disable"); add("view_image")
+                add("--disable"); add("image_generation")
+                add("--disable"); add("browser_use")
+                add("--disable"); add("in_app_browser")
+                add("--disable"); add("in_app_local_automation")
+                add("--disable"); add("computer_use")
+                add("--disable"); add("sleep_tool")
+                add("--disable"); add("shell_snapshot")
+                add("--disable"); add("multi_agent")
+                add("--disable"); add("goals")
+                add("--disable"); add("defer_goal_tools")
+                add("--disable"); add("defer_async_user_messaging")
+                add("--disable"); add("mcp_connection_sharing")
+                add("--disable"); add("skill_mcp_dependency_install")
+                add("--disable"); add("tool_call_mcp_elicitation")
+                add("--disable"); add("tool_suggest")
                 if (model.isNotEmpty()) {
                     add("-m")
                     add(model)
@@ -549,6 +740,9 @@ object LocalCliRunner {
                 add("--mode")
                 add("plan")
                 add("--disable-slash-commands")
+                // P0-3：会话级覆盖 permissions.deny，与 home/agy/.gemini/config/config.json 双层拒绝全部工具
+                add("--settings")
+                add(AGY_DENY_ALL_SETTINGS_JSON)
                 if (model.isNotEmpty()) {
                     add("--model")
                     add(model)
@@ -569,39 +763,33 @@ object LocalCliRunner {
         timeoutSec: Int,
         deadlineNs: Long,
         startedAt: Long,
-    ): ProotAttempt {
+    ): Result {
         val nativeLibDir = File(ctx.applicationInfo.nativeLibraryDir)
         val prootBin = File(nativeLibDir, "libproot.so")
         val loaderBin = File(nativeLibDir, "libproot-loader.so")
         if (!prootBin.isFile || !loaderBin.isFile) {
-            return ProotAttempt(
-                result = Result(
-                    ok = false,
-                    code = CODE_NOT_INSTALLED,
-                    message = "缺少 proot 原生库（${nativeLibDir.absolutePath}）",
-                    diag = Diagnostic(
-                        backendUsed = "proot",
-                        elapsedMs = System.currentTimeMillis() - startedAt,
-                    ),
+            return Result(
+                ok = false,
+                code = CODE_NOT_INSTALLED,
+                message = "缺少 proot 原生库（${nativeLibDir.absolutePath}）",
+                diag = Diagnostic(
+                    backendUsed = "proot",
+                    elapsedMs = System.currentTimeMillis() - startedAt,
                 ),
-                preLaunchFailure = true,
             )
         }
 
         val initialRemMs = remainingMs(deadlineNs)
         if (initialRemMs <= 0L) {
-            return ProotAttempt(
-                result = Result(
-                    ok = false,
-                    code = CODE_TIMEOUT,
-                    message = "本地模型执行超时（${timeoutSec}s）",
-                    diag = Diagnostic(
-                        backendUsed = "proot",
-                        exitCode = -1,
-                        elapsedMs = System.currentTimeMillis() - startedAt,
-                    ),
+            return Result(
+                ok = false,
+                code = CODE_TIMEOUT,
+                message = "本地模型执行超时（${timeoutSec}s）",
+                diag = Diagnostic(
+                    backendUsed = "proot",
+                    exitCode = -1,
+                    elapsedMs = System.currentTimeMillis() - startedAt,
                 ),
-                preLaunchFailure = false,
             )
         }
 
@@ -623,36 +811,30 @@ object LocalCliRunner {
             val outHostFile = File(reqDir, outFileName)
 
             val guestArgs = buildGuestArgs(provider, prompt, model, outGuestPath)
-            val pb = createProotProcessBuilder(ctx, guestArgs)
-                ?: return ProotAttempt(
-                    result = Result(
-                        ok = false,
-                        code = CODE_NOT_INSTALLED,
-                        message = "缺少 proot 原生库（${nativeLibDir.absolutePath}）",
-                        diag = Diagnostic(
-                            backendUsed = "proot",
-                            elapsedMs = System.currentTimeMillis() - startedAt,
-                        ),
+            val pb = createProotProcessBuilder(ctx, provider, guestArgs)
+                ?: return Result(
+                    ok = false,
+                    code = CODE_NOT_INSTALLED,
+                    message = "缺少 proot 原生库（${nativeLibDir.absolutePath}）",
+                    diag = Diagnostic(
+                        backendUsed = "proot",
+                        elapsedMs = System.currentTimeMillis() - startedAt,
                     ),
-                    preLaunchFailure = true,
                 )
 
             val p = try {
                 pb.start()
             } catch (t: Throwable) {
-                return ProotAttempt(
-                    result = Result(
-                        ok = false,
-                        code = CODE_UNKNOWN,
-                        message = "proot 启动失败: ${t.message ?: t.javaClass.simpleName}",
-                        diag = Diagnostic(
-                            backendUsed = "proot",
-                            exitCode = -1,
-                            stderr = t.toString(),
-                            elapsedMs = System.currentTimeMillis() - startedAt,
-                        ),
+                return Result(
+                    ok = false,
+                    code = CODE_UNKNOWN,
+                    message = "proot 启动失败: ${t.message ?: t.javaClass.simpleName}",
+                    diag = Diagnostic(
+                        backendUsed = "proot",
+                        exitCode = -1,
+                        stderr = t.toString(),
+                        elapsedMs = System.currentTimeMillis() - startedAt,
                     ),
-                    preLaunchFailure = true,
                 )
             }
             proc = p
@@ -720,19 +902,16 @@ object LocalCliRunner {
                 joinThreadQuietly(tErr, 500L)
                 alreadyCleanedUp = true
                 val stderrStr = stderrBuf.toString(Charsets.UTF_8.name()).trim()
-                return ProotAttempt(
-                    result = Result(
-                        ok = false,
-                        code = CODE_TIMEOUT,
-                        message = "本地模型执行超时（${timeoutSec}s）",
-                        diag = Diagnostic(
-                            backendUsed = "proot",
-                            exitCode = -1,
-                            stderr = stderrStr,
-                            elapsedMs = System.currentTimeMillis() - startedAt,
-                        ),
+                return Result(
+                    ok = false,
+                    code = CODE_TIMEOUT,
+                    message = "本地模型执行超时（${timeoutSec}s）",
+                    diag = Diagnostic(
+                        backendUsed = "proot",
+                        exitCode = -1,
+                        stderr = stderrStr,
+                        elapsedMs = System.currentTimeMillis() - startedAt,
                     ),
-                    preLaunchFailure = false,
                 )
             }
             normalExit = true
@@ -745,7 +924,7 @@ object LocalCliRunner {
             val stdoutStr = stdoutBuf.toString(Charsets.UTF_8.name())
             val stderrStr = stderrBuf.toString(Charsets.UTF_8.name()).trim()
 
-            val result = interpretOutcome(
+            return interpretOutcome(
                 backend = "proot",
                 provider = provider,
                 exitCode = exitCode,
@@ -758,29 +937,17 @@ object LocalCliRunner {
                 prootDiag = "",
                 startedAt = startedAt,
             )
-
-            val isPreLaunch = exitCode != 0 &&
-                result.code != CODE_AUTH_REQUIRED &&
-                result.code != CODE_QUOTA_EXCEEDED &&
-                stdoutStr.isEmpty() &&
-                !outHostFile.exists() &&
-                isProotPreLaunchError(exitCode, stderrStr)
-
-            return ProotAttempt(result = result, preLaunchFailure = isPreLaunch)
         } catch (t: Throwable) {
-            return ProotAttempt(
-                result = Result(
-                    ok = false,
-                    code = CODE_UNKNOWN,
-                    message = "proot 执行异常: ${t.message ?: t.javaClass.simpleName}",
-                    diag = Diagnostic(
-                        backendUsed = "proot",
-                        exitCode = -1,
-                        stderr = t.toString(),
-                        elapsedMs = System.currentTimeMillis() - startedAt,
-                    ),
+            return Result(
+                ok = false,
+                code = CODE_UNKNOWN,
+                message = "proot 执行异常: ${t.message ?: t.javaClass.simpleName}",
+                diag = Diagnostic(
+                    backendUsed = "proot",
+                    exitCode = -1,
+                    stderr = t.toString(),
+                    elapsedMs = System.currentTimeMillis() - startedAt,
                 ),
-                preLaunchFailure = false,
             )
         } finally {
             runUninterruptibly {
@@ -799,273 +966,6 @@ object LocalCliRunner {
                     joinThreadQuietly(tOut, 500L)
                     joinThreadQuietly(tErr, 500L)
                 }
-                guestReqDir?.let { deleteRecursivelyNoFollow(it) }
-            }
-        }
-    }
-
-    private fun runViaSuChroot(
-        rtDir: File,
-        rootfs: File,
-        provider: String,
-        prompt: String,
-        model: String,
-        timeoutSec: Int,
-        deadlineNs: Long,
-        prootDiag: String,
-        startedAt: Long,
-    ): Result {
-        val initialRemMs = remainingMs(deadlineNs)
-        if (initialRemMs <= 0L) {
-            return Result(
-                ok = false,
-                code = CODE_TIMEOUT,
-                message = "本地模型执行超时（${timeoutSec}s，su chroot）",
-                diag = Diagnostic(
-                    backendUsed = "su-chroot",
-                    exitCode = -1,
-                    prootDiag = prootDiag,
-                    elapsedMs = System.currentTimeMillis() - startedAt,
-                ),
-            )
-        }
-
-        var hostReqDir: File? = null
-        var guestReqDir: File? = null
-        var proc: Process? = null
-        var tOut: Thread? = null
-        var tErr: Thread? = null
-        val remotePid = AtomicInteger(0)
-        var remoteReaped = false
-        var normalExit = false
-        var alreadyCleanedUp = false
-
-        try {
-            val hostIoBase = File(rtDir, HOST_IO_DIR_NAME)
-            val guestIoBase = File(rootfs, GUEST_IO_DIR_NAME)
-            val hDir = createControlledSubDir(hostIoBase, "su")
-            hostReqDir = hDir
-            val gDir = createControlledSubDir(guestIoBase, "su")
-            guestReqDir = gDir
-
-            val inHostFile: File?
-            val resultHostFile: File?
-            val guestOutHostFile: File?
-            val outGuestPath: String
-
-            if (provider == PROVIDER_CODEX) {
-                val inFile = File(hDir, "in-${randomHex(16)}.txt")
-                writeNewFileNoFollow(inFile, prompt.toByteArray(Charsets.UTF_8))
-                inHostFile = inFile
-
-                val resFile = File(hDir, "out-${randomHex(16)}.txt")
-                createEmptyFileNoFollow(resFile)
-                resultHostFile = resFile
-
-                val guestOutName = "out-${randomHex(16)}.txt"
-                outGuestPath = "/$GUEST_IO_DIR_NAME/${gDir.name}/$guestOutName"
-                guestOutHostFile = File(gDir, guestOutName)
-            } else {
-                inHostFile = null
-                resultHostFile = null
-                guestOutHostFile = null
-                outGuestPath = ""
-            }
-
-            val guestArgs = buildGuestArgs(provider, prompt, model, outGuestPath)
-            val guestCmd = guestArgs.joinToString(" ") { sq(it) }
-            val rootfsQ = sq(rootfs.absolutePath)
-            val remSec = ((remainingMs(deadlineNs).coerceAtLeast(1L) + 999L) / 1000L)
-            val guardSec = (remSec + 2L).coerceAtLeast(3L)
-
-            val innerScript = buildString {
-                append("mkdir -p ").append(rootfsQ).append("/proc ").append(rootfsQ).append("/dev ")
-                    .append(rootfsQ).append("/tmp ").append(rootfsQ).append("/root; ")
-                append("if [ ! -e ").append(rootfsQ).append("/proc/self ]; then ")
-                    .append("mount -t proc proc ").append(rootfsQ).append("/proc 2>/dev/null || ")
-                    .append("mount --bind /proc ").append(rootfsQ).append("/proc 2>/dev/null || true; fi; ")
-                append("if [ ! -e ").append(rootfsQ).append("/dev/urandom ]; then ")
-                    .append("mount --bind /dev ").append(rootfsQ).append("/dev 2>/dev/null || true; fi; ")
-                if (inHostFile != null) {
-                    val inQ = sq(inHostFile.absolutePath)
-                    append("if [ -L ").append(inQ).append(" ] || [ ! -f ").append(inQ).append(" ]; then ")
-                        .append("echo ").append(SYMLINK_REJECT_MARKER).append(" >&2; exit 125; fi; ")
-                }
-                append("HOME=/root SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt TMPDIR=/tmp chroot ")
-                    .append(rootfsQ).append(' ').append(guestCmd)
-                if (inHostFile != null) {
-                    append(" < ").append(sq(inHostFile.absolutePath))
-                }
-                append("; RC=\$?; ")
-                if (provider == PROVIDER_CODEX && guestOutHostFile != null && resultHostFile != null) {
-                    val guestBaseQ = sq(guestIoBase.absolutePath)
-                    val guestDirQ = sq(gDir.absolutePath)
-                    val guestOutQ = sq(guestOutHostFile.absolutePath)
-                    val resOutQ = sq(resultHostFile.absolutePath)
-                    val copyLimit = MAX_STDOUT_BYTES + 1
-                    // 严禁对客体可写路径做 root chown/chmod：防符号链接校验后有界复制到宿主受控 0600 文件
-                    append("if [ -L ").append(guestBaseQ).append(" ] || [ -L ").append(guestDirQ)
-                        .append(" ] || [ -L ").append(guestOutQ).append(" ] || [ -L ").append(resOutQ)
-                        .append(" ]; then echo ").append(SYMLINK_REJECT_MARKER).append(" >&2; RC=125; ")
-                        .append("elif [ -f ").append(guestOutQ).append(" ] && [ -f ").append(resOutQ).append(" ]; then ")
-                        .append("if ! head -c ").append(copyLimit).append(" < ").append(guestOutQ)
-                        .append(" > ").append(resOutQ).append("; then RC=125; fi; ")
-                        .append("fi; ")
-                    append("rm -f ").append(guestOutQ).append(" 2>/dev/null || true; ")
-                }
-                append("exit \$RC")
-            }
-
-            val remoteInner = "echo ${PID_MARKER}\$\$ >&2; exec timeout -s KILL $guardSec sh -c ${sq(innerScript)}"
-            val remoteScript = if (File(SETSID_BIN).canExecute()) {
-                "exec $SETSID_BIN -w sh -c ${sq(remoteInner)}"
-            } else {
-                remoteInner
-            }
-
-            val p = ProcessBuilder("su", "-c", remoteScript).start()
-            proc = p
-            runCatching { p.outputStream.close() }
-
-            val stdoutBuf = ByteArrayOutputStream()
-            val stderrBuf = ByteArrayOutputStream()
-            val stdoutState = StreamDrainState()
-            val stderrState = StreamDrainState()
-
-            val outThread = Thread(
-                { drainStream(p.inputStream, stdoutBuf, MAX_STDOUT_BYTES, stdoutState) },
-                "local-cli-su-out",
-            ).apply {
-                isDaemon = true
-                start()
-            }
-            tOut = outThread
-
-            val errThread = Thread(
-                { drainSuStderr(p.errorStream, stderrBuf, MAX_STDERR_BYTES, remotePid, stderrState) },
-                "local-cli-su-err",
-            ).apply {
-                isDaemon = true
-                start()
-            }
-            tErr = errThread
-
-            val waitMs = remainingMs(deadlineNs).coerceAtLeast(1L)
-            val finished = p.waitFor(waitMs, TimeUnit.MILLISECONDS)
-            if (!finished) {
-                val rpid = remotePid.get()
-                if (rpid > 0) {
-                    reapRemotePid(rpid)
-                    remoteReaped = true
-                }
-                killProcessAndGroup(p, -1)
-                closeProcessPipes(p)
-                waitProcessQuietly(p, 2000L)
-                joinThreadQuietly(tOut, 500L)
-                joinThreadQuietly(tErr, 500L)
-                if (!remoteReaped) {
-                    val latePid = remotePid.get()
-                    if (latePid > 0) {
-                        reapRemotePid(latePid)
-                        remoteReaped = true
-                    }
-                }
-                alreadyCleanedUp = true
-                return Result(
-                    ok = false,
-                    code = CODE_TIMEOUT,
-                    message = "本地模型执行超时（${timeoutSec}s，su chroot）",
-                    diag = Diagnostic(
-                        backendUsed = "su-chroot",
-                        exitCode = -1,
-                        stderr = stderrBuf.toString(Charsets.UTF_8.name()).trim(),
-                        prootDiag = prootDiag,
-                        elapsedMs = System.currentTimeMillis() - startedAt,
-                    ),
-                )
-            }
-            normalExit = true
-
-            joinThreadQuietly(tOut, 2000L)
-            joinThreadQuietly(tErr, 2000L)
-
-            val exitCode = p.exitValue()
-            val stdoutStr = stdoutBuf.toString(Charsets.UTF_8.name())
-            val stderrStr = stderrBuf.toString(Charsets.UTF_8.name()).trim()
-
-            if (stderrStr.contains(SYMLINK_REJECT_MARKER)) {
-                return Result(
-                    ok = false,
-                    code = CODE_BAD_OUTPUT,
-                    message = "su chroot 检测到非法符号链接，已拒绝读取输出",
-                    diag = Diagnostic(
-                        backendUsed = "su-chroot",
-                        exitCode = exitCode,
-                        stderr = stderrStr,
-                        prootDiag = prootDiag,
-                        elapsedMs = System.currentTimeMillis() - startedAt,
-                    ),
-                )
-            }
-
-            return interpretOutcome(
-                backend = "su-chroot",
-                provider = provider,
-                exitCode = exitCode,
-                stdout = stdoutStr,
-                stderr = stderrStr,
-                stdoutState = stdoutState,
-                stderrState = stderrState,
-                stdinState = null,
-                codexOutFile = if (provider == PROVIDER_CODEX) resultHostFile else null,
-                prootDiag = prootDiag,
-                startedAt = startedAt,
-            )
-        } catch (t: Throwable) {
-            return Result(
-                ok = false,
-                code = CODE_UNKNOWN,
-                message = "su chroot 执行失败: ${t.message ?: t.javaClass.simpleName}",
-                diag = Diagnostic(
-                    backendUsed = "su-chroot",
-                    exitCode = -1,
-                    stderr = t.toString(),
-                    prootDiag = prootDiag,
-                    elapsedMs = System.currentTimeMillis() - startedAt,
-                ),
-            )
-        } finally {
-            runUninterruptibly {
-                val p = proc
-                val needReap = !alreadyCleanedUp && (!normalExit || (p?.isAlive == true))
-                if (needReap && !remoteReaped) {
-                    val rpid = remotePid.get()
-                    if (rpid > 0) {
-                        reapRemotePid(rpid)
-                        remoteReaped = true
-                    }
-                }
-                if (p != null) {
-                    if (needReap) {
-                        killProcessAndGroup(p, -1)
-                    }
-                    closeProcessPipes(p)
-                    if (!alreadyCleanedUp) {
-                        waitProcessQuietly(p, 2000L)
-                    }
-                }
-                if (!alreadyCleanedUp) {
-                    joinThreadQuietly(tOut, 500L)
-                    joinThreadQuietly(tErr, 500L)
-                }
-                if (needReap && !remoteReaped) {
-                    val rpid = remotePid.get()
-                    if (rpid > 0) {
-                        reapRemotePid(rpid)
-                        remoteReaped = true
-                    }
-                }
-                hostReqDir?.let { deleteRecursivelyNoFollow(it) }
                 guestReqDir?.let { deleteRecursivelyNoFollow(it) }
             }
         }
@@ -1263,30 +1163,6 @@ object LocalCliRunner {
         return CODE_UNKNOWN
     }
 
-    private fun isProotPreLaunchError(exitCode: Int, stderr: String): Boolean {
-        val lower = stderr.lowercase()
-        val preLaunchMarkers = listOf(
-            "proot error:",
-            "proot_loader",
-            "libproot",
-            "libtalloc",
-            "cannot link executable",
-            "cannot locate symbol",
-            "ptrace(",
-            "ptrace_traceme",
-            "setsid:",
-        )
-        if (preLaunchMarkers.any { lower.contains(it) }) {
-            return true
-        }
-        if ((exitCode == 126 || exitCode == 127) &&
-            (lower.contains("proot") || lower.contains("loader") || lower.contains("permission denied"))
-        ) {
-            return true
-        }
-        return false
-    }
-
     private fun drainStream(
         input: InputStream,
         out: ByteArrayOutputStream,
@@ -1312,104 +1188,6 @@ object LocalCliRunner {
                     }
                 } else {
                     state.truncated = true
-                }
-            }
-        } catch (t: Throwable) {
-            state.ioError = t
-        }
-    }
-
-    /**
-     * su 路径 stderr 按固定块有界读取（禁止 forEachLine 整行缓冲），同时解析首行 ANDBNA_PID:<pid>。
-     */
-    private fun drainSuStderr(
-        input: InputStream,
-        out: ByteArrayOutputStream,
-        maxBytes: Int,
-        remotePid: AtomicInteger,
-        state: StreamDrainState,
-    ) {
-        try {
-            val buf = ByteArray(4096)
-            val headerCap = 128
-            val headerBuf = ByteArrayOutputStream(headerCap)
-            var headerDone = false
-            var total = 0
-
-            fun appendStderr(data: ByteArray, offset: Int, len: Int) {
-                if (len <= 0) return
-                if (total < maxBytes) {
-                    val toWrite = minOf(len, maxBytes - total)
-                    out.write(data, offset, toWrite)
-                    total += toWrite
-                    if (toWrite < len) {
-                        state.truncated = true
-                    }
-                } else {
-                    state.truncated = true
-                }
-            }
-
-            while (true) {
-                val n = input.read(buf)
-                if (n < 0) {
-                    state.eofReached = true
-                    break
-                }
-                if (n == 0) continue
-
-                if (!headerDone) {
-                    var nlIdx = -1
-                    for (i in 0 until n) {
-                        if (buf[i] == '\n'.code.toByte()) {
-                            nlIdx = i
-                            break
-                        }
-                    }
-                    if (nlIdx >= 0) {
-                        val toHeader = minOf(nlIdx, headerCap - headerBuf.size())
-                        if (toHeader > 0) {
-                            headerBuf.write(buf, 0, toHeader)
-                        }
-                        headerDone = true
-                        val line = headerBuf.toString(Charsets.UTF_8.name()).trimEnd('\r')
-                        if (nlIdx <= headerCap && line.startsWith(PID_MARKER)) {
-                            remotePid.set(line.removePrefix(PID_MARKER).trim().toIntOrNull() ?: 0)
-                        } else {
-                            val hb = headerBuf.toByteArray()
-                            appendStderr(hb, 0, hb.size)
-                            if (nlIdx > toHeader) {
-                                appendStderr(buf, toHeader, nlIdx - toHeader)
-                            }
-                            appendStderr(byteArrayOf('\n'.code.toByte()), 0, 1)
-                        }
-                        val restStart = nlIdx + 1
-                        if (restStart < n) {
-                            appendStderr(buf, restStart, n - restStart)
-                        }
-                    } else {
-                        val remainingCap = headerCap - headerBuf.size()
-                        if (n <= remainingCap) {
-                            headerBuf.write(buf, 0, n)
-                        } else {
-                            headerDone = true
-                            val hb = headerBuf.toByteArray()
-                            appendStderr(hb, 0, hb.size)
-                            appendStderr(buf, 0, n)
-                        }
-                    }
-                } else {
-                    appendStderr(buf, 0, n)
-                }
-            }
-
-            if (!headerDone && headerBuf.size() > 0) {
-                val line = headerBuf.toString(Charsets.UTF_8.name()).trimEnd('\r')
-                if (line.startsWith(PID_MARKER)) {
-                    remotePid.set(line.removePrefix(PID_MARKER).trim().toIntOrNull() ?: 0)
-                } else {
-                    val hb = headerBuf.toByteArray()
-                    appendStderr(hb, 0, hb.size)
                 }
             }
         } catch (t: Throwable) {
@@ -1492,46 +1270,6 @@ object LocalCliRunner {
             throw IOException("受控子目录校验失败: ${sub.absolutePath}")
         }
         return sub
-    }
-
-    private fun writeNewFileNoFollow(file: File, bytes: ByteArray) {
-        val fd = Os.open(
-            file.absolutePath,
-            OsConstants.O_WRONLY or OsConstants.O_CREAT or OsConstants.O_EXCL or OsConstants.O_NOFOLLOW,
-            MODE_FILE_0600,
-        )
-        var closeFdManually = true
-        try {
-            val st = Os.fstat(fd)
-            if (!OsConstants.S_ISREG(st.st_mode)) {
-                throw IOException("临时输入目标不是普通文件: ${file.absolutePath}")
-            }
-            closeFdManually = false
-            FileOutputStream(fd).use { fos ->
-                fos.write(bytes)
-                fos.flush()
-            }
-        } finally {
-            if (closeFdManually) {
-                runCatching { Os.close(fd) }
-            }
-        }
-    }
-
-    private fun createEmptyFileNoFollow(file: File) {
-        val fd = Os.open(
-            file.absolutePath,
-            OsConstants.O_WRONLY or OsConstants.O_CREAT or OsConstants.O_EXCL or OsConstants.O_NOFOLLOW,
-            MODE_FILE_0600,
-        )
-        try {
-            val st = Os.fstat(fd)
-            if (!OsConstants.S_ISREG(st.st_mode)) {
-                throw IOException("临时输出目标不是普通文件: ${file.absolutePath}")
-            }
-        } finally {
-            runCatching { Os.close(fd) }
-        }
     }
 
     private fun deleteRecursivelyNoFollow(target: File) {
@@ -1685,46 +1423,6 @@ object LocalCliRunner {
         runCatching { p.destroyForcibly() }
     }
 
-    private fun reapRemotePid(pid: Int) {
-        if (pid <= 1) return
-        // 先递归查子进程树与各自 PGID，再按 -pgid 与逐 PID 清理，避免先杀父进程丢失子进程
-        val cmd = buildString {
-            append("P=").append(pid).append("; ")
-            append("ALL=\"\"; PGRPS=\"\"; ")
-            append("collect() { ")
-            append("for c in \$(pgrep -P \"\$1\" 2>/dev/null); do ")
-            append("case \" \$ALL \" in *\" \$c \"*) ;; *) ALL=\"\$ALL \$c\"; collect \"\$c\";; esac; ")
-            append("done; ")
-            append("}; ")
-            append("collect \"\$P\"; ")
-            append("SELF_PG=\$(sed 's/.*) //' /proc/\$\$/stat 2>/dev/null | awk '{print \$3}'); ")
-            append("for t in \$P \$ALL; do ")
-            append("pg=\$(sed 's/.*) //' \"/proc/\$t/stat\" 2>/dev/null | awk '{print \$3}'); ")
-            append("if [ -n \"\$pg\" ] && [ \"\$pg\" -gt 1 ] 2>/dev/null && [ \"\$pg\" != \"\$SELF_PG\" ]; then ")
-            append("case \" \$PGRPS \" in *\" \$pg \"*) ;; *) PGRPS=\"\$PGRPS \$pg\";; esac; ")
-            append("fi; ")
-            append("done; ")
-            append("for pg in \$PGRPS; do kill -9 -- \"-\$pg\" 2>/dev/null; done; ")
-            append("for t in \$ALL \$P; do kill -9 \"\$t\" 2>/dev/null; done")
-        }
-        var reapProc: Process? = null
-        try {
-            val p = ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start()
-            reapProc = p
-            runCatching { p.outputStream.close() }
-            p.waitFor(5, TimeUnit.SECONDS)
-        } catch (_: Throwable) {
-        } finally {
-            reapProc?.let { p ->
-                if (p.isAlive) {
-                    runCatching { p.destroyForcibly() }
-                }
-                closeProcessPipes(p)
-                waitProcessQuietly(p, 1000L)
-            }
-        }
-    }
-
     internal fun closeProcessPipes(p: Process) {
         runCatching { p.outputStream.close() }
         runCatching { p.inputStream.close() }
@@ -1857,7 +1555,7 @@ object LocalCliRunner {
             Log.w(TAG, "codex 额度查询预算已耗尽，按 fail-open 放行")
             return null
         }
-        val pb = createProotProcessBuilder(ctx, listOf("/opt/codex", "app-server", "--stdio"))
+        val pb = createProotProcessBuilder(ctx, PROVIDER_CODEX, listOf("/opt/codex", "app-server", "--stdio"))
             ?: run {
                 Log.w(TAG, "codex 额度查询失败：缺少 proot 原生库")
                 return null
@@ -2044,7 +1742,7 @@ object LocalCliRunner {
             Log.w(TAG, "agy 额度查询预算已耗尽，按 fail-open 放行")
             return null
         }
-        val pb = createProotProcessBuilder(ctx, listOf("/usr/local/bin/agy", "usage"))
+        val pb = createProotProcessBuilder(ctx, PROVIDER_AGY, listOf("/usr/local/bin/agy", "usage"))
             ?: run {
                 Log.w(TAG, "agy 额度查询失败：缺少 proot 原生库")
                 return null
@@ -2205,6 +1903,4 @@ object LocalCliRunner {
             String.format(Locale.US, "%.1f", v)
         }
     }
-
-    private fun sq(s: String): String = "'" + s.replace("'", "'\\''") + "'"
 }

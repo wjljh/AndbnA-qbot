@@ -32,20 +32,21 @@ object LocalCliBridge {
         val prompt = reqObj.optString("prompt", "")
         val timeoutSec = reqObj.optInt("timeoutSec", 60)
         val model = reqObj.optString("model", "").trim()
-        val allowSu = reqObj.opt("allowSu") == true
         val requestId = reqObj.optString("requestId", "").trim()
         val quotaLimitPercent = reqObj.optInt("quotaLimitPercent", 0).coerceIn(0, 100)
 
+        // 固定 PROOT_ONLY：忽略任何外部传入的 allowSu
         val result = LocalCliRunner.complete(
             LocalCliRunner.Request(
                 provider = provider,
                 prompt = prompt,
                 timeoutSec = timeoutSec,
                 model = model,
-                allowSu = allowSu,
+                allowSu = false,
                 requestId = requestId,
                 quotaLimitPercent = quotaLimitPercent,
-            )
+            ),
+            mode = LocalCliRunner.BackendMode.PROOT_ONLY,
         )
 
         return if (result.ok) {
