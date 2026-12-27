@@ -11915,6 +11915,7 @@ def _sticker_nl_kw(mid):
 _DRAW_REQUEST = re.compile(
     r"(?:^|[，。！？、\s]|帮我|给我|请你?|能否|来|想让你|可以)(?:画(?!面|质|风|得|师|家|报|像素)|绘制|生图|文生图)"
     r"|生图"
+    r"|生(?:成)?(?:一|两|个|张|只|幅)?[^，。！？\s]{0,12}?(?:图|表情|贴纸|头像|壁纸)"
     r"|(?:来|整|搞|出|发)(?:一|两)?(?:张|个|只|幅)图"
     r"|(?<![动绘图漫油插壁])画(?:一|个|张|只|幅|些|条|朵|头|出|点)"
     r"|(?:生成|制作|绘制|设计|创作|做).{0,40}?(?:表情|贴纸|插画|图|头像|海报|壁纸)"
@@ -11997,9 +11998,9 @@ async def sticker_nl(appid, botdir, message, key, text, gid="", mid=""):
             appid, cat="判定", lv="detail")
         item, why = _sticker_pick_any(botdir, "")
     if item is None:
-        log("表情：自然语言触发 → %s" % why, appid, cat="判定")
-        await _sticker_cmd_say(api, appid, message, key, gid, mid, why)
-        return True
+        # 图库里没有可用图：不要抢答「库里还没有表情」——交回正常回复流程（模型可以自己生图）
+        log("表情：自然语言触发 → %s（交回正常流程）" % why, appid, cat="判定")
+        return False
     _sticker_note_sent(botdir, key, item["id"])
     log("表情：自然语言触发（关键词=%s）→ 已发 %s" % (kw or "无", item["id"]), appid, cat="判定")
     # 只发图：不再补一句固定配文（用户要的是表情包，不是那句话）

@@ -208,7 +208,7 @@ class LocalToolsTests(unittest.TestCase):
                 bridge.assert_called_once()
 
     def test_draw_request_is_distinct_from_asking_about_images(self):
-        for text in ("画一只鲸鱼", "给我画个表情", "生成蓝色鲸鱼贴纸", "draw a whale", "你来张图", "那你自己生图啊", "来一张图"):
+        for text in ("画一只鲸鱼", "给我画个表情", "生成蓝色鲸鱼贴纸", "draw a whale", "你来张图", "那你自己生图啊", "来一张图", "给我生张派蒙的图"):
             self.assertTrue(br._wants_drawing(text), text)
         for text in ("画面里有什么", "不要画一只鲸鱼", "怎么生图", "动画一般多久", "发张鲸鱼图片"):
             self.assertFalse(br._wants_drawing(text), text)
