@@ -28,6 +28,17 @@ import top.yukonga.miuix.kmp.window.WindowDialog
  * 高度上限是屏高的 55%（与旧 WebView 版同一视口），超出部分**滚动**看，不做截断。
  */
 private val WHATS_NEW: Map<String, String> = mapOf(
+    "3.0.0" to """
+- 新增「模型拓展」：在「设置 → 模型拓展」安装本地运行环境并登录后，可把 Codex 或 Antigravity 账号当作模型使用
+- 模型配置新增「模型来源」卡片：HTTP API、Codex 本地、Antigravity 本地可同时启用，各自独立开关并显示状态
+- 支持配置多个 HTTP API：可新建、命名、编辑、删除，每个配置单独保存接口地址、Key 与模型
+- 新增「来源分配」：主回复、判定、摘要、搜索、识图可分别选择模型来源；Bot 新建与编辑也可单独分配来源
+- 本地模型支持识图、联网搜索、生图（生成的表情会入库「表情包」并带描述）与读取可选模型
+- 本地模型以纯文本回复：不会执行群里的搜索、代发、群管等指令标签
+- 新增本地额度上限：本地模型 5 小时额度已用超过设定比例后自动停用（0 = 不限）
+- 新增人格「无人格」：不注入人格设定，让模型以自身口吻聊天；新增人格「Gemini（哈基米）」及定时问候
+- 升级后首次启动会把旧的模型配置迁移为「HTTP API-1」，并显示一次迁移动画
+""",
     "2.9.0" to """
 > 这一版是一次稳定性与安全修补：修了第二轮审查发现的 20 个问题。
 
@@ -592,7 +603,7 @@ Bot 编辑页「群配置」下面多了一张 `群管理` 卡片，点进去是
 )
 
 /** 兜底正文：版本号没登记时用最新一条。 */
-private const val LATEST_VERSION = "2.9.0"
+private const val LATEST_VERSION = "3.0.0"
 
 @Composable
 fun WhatsNewScreen(onDismiss: () -> Unit) {
