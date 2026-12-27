@@ -16,6 +16,7 @@ import llm_local
 
 RULE = {"role": "system", "content": "只说中文"}
 QUESTION = {"role": "user", "content": "现在呢？"}
+LOCAL_ENABLED = {"enabled_codex_local": True, "enabled_agy_local": True}
 
 
 def rows(prompt):
@@ -73,7 +74,7 @@ class LocalToolsTests(unittest.TestCase):
     def reply(self, config, text, images=None, answers=("收到啦",)):
         with tempfile.TemporaryDirectory() as base, patch.object(br, "_base_dir", base), \
                 patch.dict(br._llm, clear=True), patch.object(llm_local, "_bridge_call") as bridge:
-            Path(base, "llm.json").write_text(json.dumps(config), encoding="utf-8")
+            Path(base, "llm.json").write_text(json.dumps({**LOCAL_ENABLED, **config}), encoding="utf-8")
             botdir = Path(base, "bot")
             botdir.mkdir()
             bridge.side_effect = [{"ok": True, "text": answer} for answer in answers]
@@ -173,7 +174,7 @@ class SlotTests(unittest.TestCase):
         slots = dict(judge_provider="off", summary_provider="http",
                      search_llm_provider="agy-local", vision_provider="off")
         self.configure(provider="agy-local", local_model="disk", local_timeout_sec=90,
-                       local_quota_limit_percent=70, **slots)
+                       local_quota_limit_percent=70, **LOCAL_ENABLED, **slots)
         old = ("key", "https://example.org", "main", "v", "j", "s", "q")
         runtime = (*old, "codex-local", "runtime", 45)
         self.assertEqual(br.set_llm(*runtime), "OK")
@@ -197,12 +198,66 @@ class SlotTests(unittest.TestCase):
                           conf["local_quota_limit_percent"]), ("agy-local", "disk", 90, 70))
         self.assertEqual({k: conf[k] for k in slots}, slots)
 
+    def test_provider_switch_defaults_and_runtime_overrides(self):
+        self.configure(judge_provider="codex-local", summary_provider="agy-local",
+                       search_llm_provider="http", vision_provider="http")
+        args = ("key", "https://example.org", "main")
+        br.set_llm(*args)
+        conf = br._llm_conf(str(self.base))
+        self.assertEqual((conf["enabled_http"], conf["enabled_codex_local"],
+                          conf["enabled_agy_local"]), (True, False, False))
+        self.assertIsNone(br._conf_for("judge"))
+        self.assertIsNone(br._conf_for("summary"))
+        for provider in ("codex-local", "agy-local"):
+            br.set_llm(*args, provider=provider)
+            self.assertIsNone(br._llm_conf(str(self.base)))
+            self.assertIsNone(br._conf_for("reply"))
+            self.assertEqual(br._conf_for("vision")["provider"], "http")
+
+        br.set_llm(*args, enabled_http="0", enabled_codex_local="1", enabled_agy_local=True)
+        self.assertIsNone(br._llm_conf(str(self.base)))
+        self.assertEqual(br._conf_for("judge")["provider"], "codex-local")
+        self.assertEqual(br._conf_for("summary")["provider"], "agy-local")
+        self.assertIsNone(br._conf_for("search"))
+        self.assertIsNone(br._conf_for("vision"))
+        br._llm.update(enabled_codex_local=False, enabled_agy_local="false")
+        for kind in br._SLOTS:
+            self.assertIsNone(br._conf_for(kind))
+
+    def test_disabled_http_with_saved_credentials(self):
+        self.configure(provider="agy-local", enabled_agy_local=True, enabled_http=False,
+                       api="https://example.org", key="key", vision_provider="http")
+        conf = br._llm_conf(str(self.base))
+        self.assertIsNone(br._slot_conf(conf, "vision"))
+        self.assertFalse(br._can_use_vision(conf))
+        with patch.object(br, "_http_open") as http:
+            self.assertEqual(br.web_search("新闻", conf), [])
+            self.assertEqual(br.web_fetch("https://example.org", conf), "")
+            self.assertNotIn("Authorization", br._search_headers(conf))
+            self.assertIsNone(br._balance_query(dict(conf, provider="http", main_provider="http")))
+            http.assert_not_called()
+
+    def test_local_models_by_slot_and_legacy_fallback(self):
+        self.configure(provider="codex-local", judge_provider="agy-local", local_model="shared",
+                       local_model_codex=" code ", local_model_agy=" agent ", **LOCAL_ENABLED)
+        with patch.object(llm_local, "_bridge_call", return_value={"ok": True, "text": "好"}) as bridge:
+            for overrides, expected in [
+                ({}, ("code", "agent")),
+                ({"local_model_codex": "", "local_model_agy": "new"}, ("shared", "new")),
+                ({"local_model": "", "local_model_agy": "  "}, ("code", "")),
+            ]:
+                br.set_llm("", "", "", **overrides)
+                for kind, want in zip(("reply", "judge"), expected):
+                    with self.subTest(overrides=overrides, kind=kind):
+                        br._call_llm_sync(br._conf_for(kind), [QUESTION])
+                        self.assertEqual(bridge.call_args.args[0]["model"], want)
+
     def test_local_quota_clamp_and_bridge(self):
         for raw, expected in ((-1, 0), ("65", 65), (100, 100), (125, 100),
                               ("bad", 0), ("inf", 0), (None, 0)):
             with self.subTest(raw=raw), patch.object(llm_local, "_bridge_call",
                                                      return_value={"ok": True, "text": "好"}) as bridge:
-                self.configure(provider="agy-local", local_quota_limit_percent=raw)
+                self.configure(provider="agy-local", enabled_agy_local=True, local_quota_limit_percent=raw)
                 conf = br._llm_conf(str(self.base))
                 self.assertIs(type(conf["local_quota_limit_percent"]), int)
                 self.assertEqual(conf["local_quota_limit_percent"], expected)
@@ -211,7 +266,7 @@ class SlotTests(unittest.TestCase):
 
     def test_local_main_blocks_balance_even_for_http_slot(self):
         self.configure(provider="http", vision_provider="http",
-                       balance_api="https://example.org/user/balance")
+                       balance_api="https://example.org/user/balance", **LOCAL_ENABLED)
         for index, provider in enumerate(("codex-local", "agy-local"), 1):
             with self.subTest(provider=provider), patch.object(br.threading, "Thread") as thread, \
                     patch.object(br, "_http_open") as http, \
@@ -244,7 +299,7 @@ class SlotTests(unittest.TestCase):
             thread.return_value.start.assert_called_once()
 
     def test_balance_rechecks_provider_after_runtime_switch(self):
-        self.configure(vision_provider="http")
+        self.configure(vision_provider="http", **LOCAL_ENABLED)
         with patch.object(br.threading, "Thread") as thread, \
                 patch.object(br, "_usage_dir", return_value=str(self.bot)):
             for before, after in (("codex-local", "http"), ("http", "agy-local")):
@@ -254,12 +309,96 @@ class SlotTests(unittest.TestCase):
                 br._usage_from_response(request_conf, {})
                 thread.assert_not_called()
 
+    def test_balance_request_stays_on_api_origin(self):
+        for api, expected in (
+            ("https://api.deepseek.com/v1/chat/completions", "https://api.deepseek.com"),
+            ("https://relay.invalid/deepseek.com/chat/completions", "https://relay.invalid"),
+            ("https://api.deepseek.com.invalid/v1", "https://api.deepseek.com.invalid"),
+            ("http://relay.invalid:8080/chat?host=deepseek.com", "http://relay.invalid:8080"),
+        ):
+            with self.subTest(api=api), patch.object(br, "_http_open") as http:
+                http.return_value.__enter__.return_value.read.return_value = b'{}'
+                br._balance_query({"api": api, "key": "test"})
+                request = http.call_args.args[0]
+                self.assertEqual(request.full_url, expected + "/user/balance")
+                self.assertEqual(request.get_header("Authorization"), "Bearer test")
+
+    def test_balance_override_requires_same_origin(self):
+        api = "https://relay.invalid/chat/completions"
+        valid = "https://RELAY.invalid:443/custom"
+        self.assertEqual(br._balance_url({"api": api, "balance_api": valid}), valid)
+        for url in ("https://api.deepseek.com/custom", "http://relay.invalid/custom",
+                    "https://relay.invalid:444/custom", "https://relay.invalid@other.invalid/",
+                    "https://relay.invalid:bad/custom"):
+            self.assertEqual(br._balance_url({"api": api, "balance_api": url}),
+                             "https://relay.invalid/user/balance")
+        for url in ("/deepseek.com", "https://[broken", "https://api.deepseek.com@relay.invalid"):
+            self.assertEqual(br._balance_url({"api": url}), "")
+
+    def test_balance_worker_rechecks_before_request(self):
+        bot = str(self.bot)
+        args = ("key", "https://relay.invalid", "main")
+        for change in ({"provider": "agy-local"}, {"enabled_http": False},
+                       {"judge_provider": "codex-local"}, {"key": "changed"},
+                       {"api": "https://other.invalid"}, {"balance_api": "https://relay.invalid/new"},
+                       {"rotate_back": True}):
+            with self.subTest(change=change), patch.object(br.threading, "Thread") as thread, \
+                    patch.object(br, "_http_open") as http:
+                self.configure(**LOCAL_ENABLED)
+                br.set_llm(*args)
+                br._balance_tick(bot, slot="judge")
+                thread.return_value.start.assert_called_once()
+                if "rotate_back" in change:
+                    br.set_llm(*args, provider="agy-local")
+                    br.set_llm(*args)
+                elif "key" in change or "api" in change:
+                    br._llm.update(change)
+                else:
+                    self.configure(**LOCAL_ENABLED, **change)
+                thread.call_args.kwargs["target"]()
+                http.assert_not_called()
+                self.assertNotIn(bot, br._balance_running)
+                self.assertFalse((self.bot / "balance.json").exists())
+
+    def test_balance_worker_switch_during_request_setup(self):
+        from urllib.request import Request
+
+        def switch(*args, **kwargs):
+            req = Request(*args, **kwargs)
+            br.set_llm("", "", "", provider="codex-local", enabled_codex_local=True)
+            return req
+
+        bot = str(self.bot)
+        br.set_llm("key", "https://relay.invalid", "main")
+        with patch.object(br.threading, "Thread") as thread, patch.object(br, "_http_open") as http, \
+                patch("urllib.request.Request", side_effect=switch) as request:
+            br._balance_tick(bot)
+            thread.call_args.kwargs["target"]()
+            request.assert_called_once()
+            http.assert_not_called()
+            self.assertFalse((self.bot / "balance.json").exists())
+
+    def test_balance_worker_discards_inflight_result(self):
+        bot = str(self.bot)
+        br.set_llm("key", "https://relay.invalid", "main")
+        with patch.object(br.threading, "Thread") as thread, patch.object(br, "_http_open") as http:
+            def switch(*args):
+                br.set_llm("new", "https://relay.invalid", "main")
+                return b'{"balance_infos":[{"currency":"CNY","total_balance":"15"}]}'
+
+            http.return_value.__enter__.return_value.read.side_effect = switch
+            br._balance_tick(bot)
+            thread.call_args.kwargs["target"]()
+            http.assert_called_once()
+            self.assertFalse((self.bot / "balance.json").exists())
+            self.assertNotIn(bot, br._balance_running)
+
     def test_provider_matrix_and_model_fallback(self):
         fields = {"judge": "judge_provider", "summary": "summary_provider",
                   "search": "search_llm_provider", "vision": "vision_provider"}
         for main in ("http", "codex-local", "agy-local"):
             defaults = dict(provider=main, model="main", api="https://example.org", key="k",
-                            search_provider="searxng")
+                            search_provider="searxng", **LOCAL_ENABLED)
             self.configure(**defaults)
             conf = br._llm_conf(str(self.base))
             for kind, field in fields.items():
@@ -281,19 +420,20 @@ class SlotTests(unittest.TestCase):
 
     def test_credentials_follow_selected_provider(self):
         self.configure(provider="codex-local", judge_provider="agy-local", summary_provider="http",
-                       search_llm_provider="http", vision_provider="http", judge_model="judge-m")
+                       search_llm_provider="http", vision_provider="http", judge_model="judge-m",
+                       **LOCAL_ENABLED)
         self.assertEqual(br._conf_for("reply")["provider"], "codex-local")
         judge = br._conf_for("judge")
         self.assertEqual((judge["provider"], judge["model"]), ("agy-local", "judge-m"))
         for kind in ("summary", "search", "vision"):
             self.assertIsNone(br._conf_for(kind))
-        self.configure(summary_provider="codex-local")
+        self.configure(summary_provider="codex-local", enabled_codex_local=True)
         self.assertIsNone(br._conf_for("reply"))
         self.assertEqual(br._conf_for("summary")["provider"], "codex-local")
 
     def test_three_providers_dispatch_in_one_config(self):
         self.configure(provider="codex-local", judge_provider="agy-local", summary_provider="http",
-                       api="https://example.org", key="k", summary_model="small")
+                       api="https://example.org", key="k", summary_model="small", **LOCAL_ENABLED)
         conf = br._llm_conf(str(self.base))
         with patch.object(llm_local, "_bridge_call", side_effect=[
                 {"ok": True, "text": "0"}, {"ok": True, "text": "你好"}]) as bridge, \
@@ -366,7 +506,7 @@ class DispatchTests(unittest.TestCase):
     def test_local_conf_without_api_or_key(self):
         for provider in ("codex-local", "agy-local"):
             with self.subTest(provider=provider):
-                conf = self.read_conf({"provider": provider, "local_model": "本地",
+                conf = self.read_conf({**LOCAL_ENABLED, "provider": provider, "local_model": "本地",
                                        "local_timeout_sec": 75, "search_provider": "off"})
                 self.assertEqual(conf["provider"], provider)
                 self.assertEqual(conf["search_provider"], "off")

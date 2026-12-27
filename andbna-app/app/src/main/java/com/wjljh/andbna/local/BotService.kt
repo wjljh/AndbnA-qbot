@@ -12,6 +12,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import com.chaquo.python.Kwarg
 import com.chaquo.python.PyObject
 import com.chaquo.python.Python
 import com.chaquo.python.android.AndroidPlatform
@@ -498,6 +499,17 @@ object BotHost {
                 val inspect = Python.getInstance().getModule("inspect")
                 inspect.callAttr("signature", fn)["parameters"]
             }.getOrNull()
+            val setLlmSupportsLocalModels = runCatching {
+                setLlmParams != null &&
+                    setLlmParams.callAttr("__contains__", "local_model_codex").toBoolean() &&
+                    setLlmParams.callAttr("__contains__", "local_model_agy").toBoolean()
+            }.getOrDefault(false)
+            val setLlmSupportsEnabledFlags = runCatching {
+                setLlmParams != null &&
+                    setLlmParams.callAttr("__contains__", "enabled_http").toBoolean() &&
+                    setLlmParams.callAttr("__contains__", "enabled_codex_local").toBoolean() &&
+                    setLlmParams.callAttr("__contains__", "enabled_agy_local").toBoolean()
+            }.getOrDefault(false)
             val setLlmSupportsSlots = runCatching {
                 setLlmParams != null &&
                     setLlmParams.callAttr("__contains__", "judge_provider").toBoolean() &&
@@ -507,6 +519,33 @@ object BotHost {
                 setLlmParams != null && setLlmParams.callAttr("__contains__", "provider").toBoolean()
             }.getOrDefault(false)
             when {
+                setLlmSupportsSlots && setLlmSupportsLocalModels && setLlmSupportsEnabledFlags -> {
+                    m.callAttr(
+                        "set_llm", c.llmKey, c.llmApi, c.llmModel, c.llmVisionModel,
+                        c.llmJudgeModel, c.llmSummaryModel, c.llmSearchModel,
+                        localCfg.provider, localCfg.localModel, localCfg.localTimeoutSec,
+                        localCfg.judgeProvider, localCfg.summaryProvider,
+                        localCfg.searchLlmProvider, localCfg.visionProvider,
+                        localCfg.localQuotaLimitPercent,
+                        Kwarg("enabled_http", localCfg.enabledHttp),
+                        Kwarg("enabled_codex_local", localCfg.enabledCodexLocal),
+                        Kwarg("enabled_agy_local", localCfg.enabledAgyLocal),
+                        Kwarg("local_model_codex", localCfg.localModelCodex),
+                        Kwarg("local_model_agy", localCfg.localModelAgy),
+                    )
+                }
+                setLlmSupportsSlots && setLlmSupportsLocalModels -> {
+                    m.callAttr(
+                        "set_llm", c.llmKey, c.llmApi, c.llmModel, c.llmVisionModel,
+                        c.llmJudgeModel, c.llmSummaryModel, c.llmSearchModel,
+                        localCfg.provider, localCfg.localModel, localCfg.localTimeoutSec,
+                        localCfg.judgeProvider, localCfg.summaryProvider,
+                        localCfg.searchLlmProvider, localCfg.visionProvider,
+                        localCfg.localQuotaLimitPercent,
+                        Kwarg("local_model_codex", localCfg.localModelCodex),
+                        Kwarg("local_model_agy", localCfg.localModelAgy),
+                    )
+                }
                 setLlmSupportsSlots -> {
                     m.callAttr(
                         "set_llm", c.llmKey, c.llmApi, c.llmModel, c.llmVisionModel,
@@ -516,6 +555,16 @@ object BotHost {
                         localCfg.searchLlmProvider, localCfg.visionProvider,
                         localCfg.localQuotaLimitPercent,
                     )
+                    runCatching {
+                        val llmDict = m["_llm"]
+                        if (llmDict != null) {
+                            llmDict.callAttr("__setitem__", "enabled_http", localCfg.enabledHttp)
+                            llmDict.callAttr("__setitem__", "enabled_codex_local", localCfg.enabledCodexLocal)
+                            llmDict.callAttr("__setitem__", "enabled_agy_local", localCfg.enabledAgyLocal)
+                            llmDict.callAttr("__setitem__", "local_model_codex", localCfg.localModelCodex)
+                            llmDict.callAttr("__setitem__", "local_model_agy", localCfg.localModelAgy)
+                        }
+                    }
                 }
                 setLlmSupportsLocal -> {
                     m.callAttr(
@@ -526,6 +575,8 @@ object BotHost {
                     runCatching {
                         val llmDict = m["_llm"]
                         if (llmDict != null) {
+                            llmDict.callAttr("__setitem__", "local_model_codex", localCfg.localModelCodex)
+                            llmDict.callAttr("__setitem__", "local_model_agy", localCfg.localModelAgy)
                             llmDict.callAttr("__setitem__", "judge_provider", localCfg.judgeProvider)
                             llmDict.callAttr("__setitem__", "summary_provider", localCfg.summaryProvider)
                             llmDict.callAttr("__setitem__", "search_llm_provider", localCfg.searchLlmProvider)
@@ -544,6 +595,8 @@ object BotHost {
                         if (llmDict != null) {
                             llmDict.callAttr("__setitem__", "provider", localCfg.provider)
                             llmDict.callAttr("__setitem__", "local_model", localCfg.localModel)
+                            llmDict.callAttr("__setitem__", "local_model_codex", localCfg.localModelCodex)
+                            llmDict.callAttr("__setitem__", "local_model_agy", localCfg.localModelAgy)
                             llmDict.callAttr("__setitem__", "local_timeout_sec", localCfg.localTimeoutSec)
                             llmDict.callAttr("__setitem__", "judge_provider", localCfg.judgeProvider)
                             llmDict.callAttr("__setitem__", "summary_provider", localCfg.summaryProvider)

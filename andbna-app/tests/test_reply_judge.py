@@ -112,7 +112,8 @@ def restore_conf():
 
 
 def judge_conf(level="normal"):
-    return {"provider": "codex-local", "model": "judge-stub", "judge_level": level}
+    return {"provider": "codex-local", "enabled_codex_local": True,
+            "model": "judge-stub", "judge_level": level}
 
 
 def main():

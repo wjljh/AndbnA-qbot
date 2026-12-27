@@ -102,6 +102,8 @@ fun ModelConfigScreen(
         )
     }
     var localModel by remember { mutableStateOf(ModelPrefs.read(ctx, "local_model")) }
+    var localModelCodex by remember { mutableStateOf(ModelPrefs.read(ctx, "local_model_codex")) }
+    var localModelAgy by remember { mutableStateOf(ModelPrefs.read(ctx, "local_model_agy")) }
     var localTimeoutSec by remember {
         mutableStateOf(
             ModelPrefs.read(ctx, "local_timeout_sec")
@@ -205,6 +207,8 @@ fun ModelConfigScreen(
         visionProvider = sanitizeSlotForEnabled(eff.visionProvider, enabledSet, allowLocal = false)
         localQuotaLimitPercent = eff.localQuotaLimitPercent.toString()
         localModel = eff.localModel
+        localModelCodex = eff.localModelCodex
+        localModelAgy = eff.localModelAgy
         localTimeoutSec = eff.localTimeoutSec.toString()
         key = loaded.keyState.plain
         keyBroken = loaded.keyState.broken
@@ -410,6 +414,8 @@ fun ModelConfigScreen(
         val snapSearchLlmProvider = searchLlmProvider
         val snapVisionProvider = visionProvider
         val snapLocalModel = localModel
+        val snapLocalModelCodex = localModelCodex
+        val snapLocalModelAgy = localModelAgy
         val snapIsLocal = snapProvider != BotStore.DEFAULT_LLM_PROVIDER
         val snapApi = api
         val snapKey = key.trim()
@@ -433,6 +439,7 @@ fun ModelConfigScreen(
             try {
                 // 保存（含 Keystore 加密、prefs 写盘、llm.json 合并写与 fsync）全放 IO 线程，避免卡主线程
                 val outcome = withContext(Dispatchers.IO) {
+                    val wasPendingSync = ModelPrefs.isPendingRuntimeSync(ctx)
                     val before = ModelPrefs.snapshot(ctx)
                     val writeOk = ModelPrefs.save(
                         ctx,
@@ -446,6 +453,8 @@ fun ModelConfigScreen(
                         visionProvider = snapVisionProvider,
                         localQuotaLimitPercent = resolvedQuotaLimit,
                         localModel = snapLocalModel,
+                        localModelCodex = snapLocalModelCodex,
+                        localModelAgy = snapLocalModelAgy,
                         localTimeoutSec = resolvedTimeout,
                         api = snapApi, key = snapKey, model = snapMainModel, vision = snapVision,
                         judge = snapJudge, summary = snapSummary, search = snapSearch,
@@ -456,17 +465,34 @@ fun ModelConfigScreen(
                         searchFields = snapSearchFields,
                     )
                     val broken = ModelPrefs.readKeyState(ctx).broken
-                    val restarted = if (writeOk && ModelPrefs.snapshot(ctx) != before) {
-                        // 全局配置：所有启用中的 bot 都要重连（Key / 模型名只在进程内存里，光重启不够）
-                        BotRestarts.requestAllEnabled(ctx, "模型配置保存")
+                    if (!writeOk) {
+                        SaveModelOutcome(ok = false, pushOk = false, keyBroken = broken, restarted = 0)
                     } else {
-                        0
+                        val changed = ModelPrefs.snapshot(ctx) != before
+                        // 保存成功后保证同步到运行中的 Python（即使本次 prefs 快照相同也推一次），
+                        // 防止上次写 llm.json 失败后原样重试时运行时永久残留旧来源/额度。
+                        val pushOk = if (BotHost.pythonReady) {
+                            BotHost.pushRuntimeConfig(ctx)
+                        } else {
+                            true
+                        }
+                        ModelPrefs.setPendingRuntimeSync(ctx, !pushOk)
+                        val restarted = if (pushOk && (changed || wasPendingSync)) {
+                            // 全局配置：所有启用中的 bot 都要重连（Key / 模型名只在进程内存里，光重启不够）
+                            BotRestarts.requestAllEnabled(ctx, "模型配置保存")
+                        } else {
+                            0
+                        }
+                        SaveModelOutcome(ok = true, pushOk = pushOk, keyBroken = broken, restarted = restarted)
                     }
-                    SaveModelOutcome(ok = writeOk, keyBroken = broken, restarted = restarted)
                 }
                 keyBroken = outcome.keyBroken
                 if (!outcome.ok) {
                     AppToast.show("保存失败：写入 llm.json 失败，配置未同步，未触发重启")
+                    return@launch
+                }
+                if (!outcome.pushOk) {
+                    AppToast.show("已保存文件，但同步运行时配置失败，请重试保存")
                     return@launch
                 }
                 val summaryToast = if (snapIsLocal) {
@@ -688,6 +714,20 @@ fun ModelConfigScreen(
             if (anyLocalEnabled) {
                 PrefDivider()
                 PrefCardContent {
+                    PanelEllipsisField(
+                        value = localModelCodex,
+                        onValueChange = { localModelCodex = it },
+                        hint = "留空沿用「本地模型」或 CLI 默认",
+                        label = "Codex 本地模型",
+                        mono = false,
+                    )
+                    PanelEllipsisField(
+                        value = localModelAgy,
+                        onValueChange = { localModelAgy = it },
+                        hint = "留空沿用「本地模型」或 CLI 默认",
+                        label = "Antigravity 本地模型",
+                        mono = false,
+                    )
                     PanelEllipsisField(
                         value = localModel,
                         onValueChange = { localModel = it },
@@ -1373,17 +1413,33 @@ private data class LoadedModelConfig(
 
 private data class SaveModelOutcome(
     val ok: Boolean,
+    val pushOk: Boolean,
     val keyBroken: Boolean,
     val restarted: Int,
 )
 
 /** 模型配置的读写：Key 走 SecureStore（密文落盘），其余字段是普通 prefs。 */
 private object ModelPrefs {
+    private const val KEY_PENDING_RUNTIME_SYNC = "llm_pending_runtime_sync"
+
     private fun sp(ctx: Context) = ctx.getSharedPreferences("andbna_local", Context.MODE_PRIVATE)
+
+    fun isPendingRuntimeSync(ctx: Context): Boolean =
+        sp(ctx).getString(KEY_PENDING_RUNTIME_SYNC, "0").orEmpty().trim() == "1"
+
+    fun setPendingRuntimeSync(ctx: Context, pending: Boolean) {
+        val edit = sp(ctx).edit()
+        if (pending) {
+            edit.putString(KEY_PENDING_RUNTIME_SYNC, "1")
+        } else {
+            edit.remove(KEY_PENDING_RUNTIME_SYNC)
+        }
+        edit.commit()
+    }
 
     /** 保存会写到的那些键：保存前后各取一次，值真变了才自动重启 bot。 */
     private val SAVED_KEYS = listOf(
-        "provider", "local_model", "local_timeout_sec",
+        "provider", "local_model", "local_model_codex", "local_model_agy", "local_timeout_sec",
         "enabled_http", "enabled_codex_local", "enabled_agy_local",
         "judge_provider", "summary_provider", "search_llm_provider", "vision_provider",
         "local_quota_limit_percent",
@@ -1400,6 +1456,8 @@ private object ModelPrefs {
             when (k) {
                 "provider" -> localCfg.provider
                 "local_model" -> localCfg.localModel
+                "local_model_codex" -> localCfg.localModelCodex
+                "local_model_agy" -> localCfg.localModelAgy
                 "local_timeout_sec" -> localCfg.localTimeoutSec.toString()
                 "enabled_http" -> if (localCfg.enabledHttp) "1" else "0"
                 "enabled_codex_local" -> if (localCfg.enabledCodexLocal) "1" else "0"
@@ -1442,6 +1500,8 @@ private object ModelPrefs {
         visionProvider: String,
         localQuotaLimitPercent: Int,
         localModel: String,
+        localModelCodex: String,
+        localModelAgy: String,
         localTimeoutSec: Int,
         api: String,
         key: String,
@@ -1480,7 +1540,11 @@ private object ModelPrefs {
             .putString("vision_provider", BotStore.normalizeSlotProvider(visionProvider, allowLocal = false))
             .putString("local_quota_limit_percent", normQuota.toString())
             .putString("local_model", localModel.trim())
+            .putString("local_model_codex", localModelCodex.trim())
+            .putString("local_model_agy", localModelAgy.trim())
             .putString("local_timeout_sec", normTimeout.toString())
+            // 先持久标记待同步：若后续写 llm.json 或推送运行时失败，下次原样重试仍会强制同步与重启
+            .putString(KEY_PENDING_RUNTIME_SYNC, "1")
             .putString("llm_api", api.trim())
             .putString("llm_model", model.trim())
             // 四个槽位留空就存空串：Python 侧按「空 = 用主模型」回退

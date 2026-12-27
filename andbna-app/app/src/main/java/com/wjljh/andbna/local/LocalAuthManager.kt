@@ -648,7 +648,7 @@ object LocalAuthManager {
             return errorJson(CODE_NOT_INSTALLED, "缺少 proot 原生库")
         }
 
-        // 原子移除并作废当前（包括 STARTING 中）的登录会话，并清掉该 provider 的额度缓存
+        // 原子移除并作废当前（包括 STARTING 中）的登录会话，并递增账号版本 + 清掉该 provider 的额度缓存
         val old = synchronized(stateLock) { sessions.remove(p) }
         if (old != null) {
             cancelSession(old, reason = "已退出登录")
@@ -664,6 +664,9 @@ object LocalAuthManager {
         } catch (t: Throwable) {
             Log.e(TAG, "logout($p) 异常: ${t.javaClass.simpleName}")
             errorJson(CODE_LOGOUT_FAILED, "退出登录发生内部异常")
+        } finally {
+            // 退出完成后再递增一次账号版本并清缓存，防止退出期间并发启动的查询把旧账号额度回填
+            LocalCliRunner.invalidateQuotaCache(p)
         }
     }
 
@@ -1659,11 +1662,13 @@ object LocalAuthManager {
     }
 
     private fun finishSession(session: LoginSession, newState: String, detail: String): SessionSnapshot {
+        var becameLoggedIn = false
         val snap = synchronized(session.lock) {
             if (session.phase != Phase.TERMINAL) {
                 session.phase = Phase.TERMINAL
                 session.state = newState
                 session.detail = detail
+                becameLoggedIn = (newState == STATE_LOGGED_IN)
             }
             SessionSnapshot(
                 phase = session.phase,
@@ -1673,6 +1678,10 @@ object LocalAuthManager {
                 codeSubmitted = session.codeSubmitted,
                 awaitingVerify = session.awaitingVerify,
             )
+        }
+        if (becameLoggedIn) {
+            // 登录成功（含切换账号）时递增账号版本并清缓存，避免沿用旧账号缓存或被并发旧查询回填
+            LocalCliRunner.invalidateQuotaCache(session.provider)
         }
         session.fireStartupCancelHooks()
         cleanupProcessOnly(session)

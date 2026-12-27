@@ -61,7 +61,13 @@ object LocalCliRunner {
     private const val MAX_QUOTA_JSONL_FRAME_BYTES = 4 * 1024 * 1024
     private const val MAX_DIAG_ENTRIES = 32
     private const val QUOTA_CACHE_TTL_NS = 5L * 60L * 1_000_000_000L
-    private const val QUOTA_QUERY_TIMEOUT_SEC = 15L
+    private const val QUOTA_QUERY_MAX_BUDGET_MS = 15_000L
+    private const val QUOTA_INVOKE_MIN_RESERVE_MS = 3_500L
+    private const val QUOTA_MIN_TOTAL_BUDGET_MS = 1_000L
+    private const val QUOTA_CLEANUP_RESERVE_MAX_MS = 1_000L
+    private const val CODEX_FIVE_HOUR_WINDOW_TARGET_MINS = 300.0
+    private const val CODEX_FIVE_HOUR_WINDOW_MIN_MINS = 270.0
+    private const val CODEX_FIVE_HOUR_WINDOW_MAX_MINS = 330.0
     private const val PID_MARKER = "ANDBNA_PID:"
     private const val SYMLINK_REJECT_MARKER = "ANDBNA_SYMLINK_REJECTED"
     private const val SETSID_BIN = "/system/bin/setsid"
@@ -136,19 +142,51 @@ object LocalCliRunner {
     private data class QuotaCacheEntry(
         val usedPercent: Double,
         val fetchedAtNs: Long,
+        val accountVersion: Long,
     )
 
     private val quotaCacheLock = Any()
     private val quotaCache = HashMap<String, QuotaCacheEntry>()
+    private val quotaAccountVersions = HashMap<String, Long>()
+
+    internal fun currentQuotaAccountVersion(provider: String): Long = synchronized(quotaCacheLock) {
+        quotaAccountVersions[provider.trim()] ?: 0L
+    }
 
     internal fun invalidateQuotaCache(provider: String? = null) {
         synchronized(quotaCacheLock) {
             if (provider.isNullOrBlank()) {
+                val keys = LinkedHashSet<String>().apply {
+                    add(PROVIDER_CODEX)
+                    add(PROVIDER_AGY)
+                    addAll(quotaAccountVersions.keys)
+                    addAll(quotaCache.keys)
+                }
+                for (k in keys) {
+                    quotaAccountVersions[k] = (quotaAccountVersions[k] ?: 0L) + 1L
+                }
                 quotaCache.clear()
             } else {
-                quotaCache.remove(provider.trim())
+                val key = provider.trim()
+                quotaAccountVersions[key] = (quotaAccountVersions[key] ?: 0L) + 1L
+                quotaCache.remove(key)
             }
         }
+    }
+
+    /**
+     * 计算本次额度查询可用的总时间预算（毫秒，含进程启动与超时清理）：
+     * - 至少给正式 CLI 调用预留 [QUOTA_INVOKE_MIN_RESERVE_MS]，且额度查询不超过剩余预算的 1/4 与上限 15s；
+     * - 若可用预算低于 [QUOTA_MIN_TOTAL_BUDGET_MS]，返回 0 表示直接跳过查询并 fail-open。
+     */
+    internal fun computeQuotaBudgetMs(remainingRequestMs: Long): Long {
+        if (remainingRequestMs <= QUOTA_INVOKE_MIN_RESERVE_MS) return 0L
+        val available = minOf(
+            QUOTA_QUERY_MAX_BUDGET_MS,
+            remainingRequestMs / 4L,
+            remainingRequestMs - QUOTA_INVOKE_MIN_RESERVE_MS,
+        )
+        return if (available < QUOTA_MIN_TOTAL_BUDGET_MS) 0L else available
     }
 
     private val diagLock = Any()
@@ -1729,8 +1767,12 @@ object LocalCliRunner {
         startedAt: Long,
     ): Result? {
         val nowNs = System.nanoTime()
-        val cached = synchronized(quotaCacheLock) {
-            quotaCache[provider]?.takeIf { nowNs - it.fetchedAtNs < QUOTA_CACHE_TTL_NS }
+        val (cached, observedVersion) = synchronized(quotaCacheLock) {
+            val ver = quotaAccountVersions[provider] ?: 0L
+            val entry = quotaCache[provider]?.takeIf {
+                it.accountVersion == ver && nowNs - it.fetchedAtNs < QUOTA_CACHE_TTL_NS
+            }
+            entry to ver
         }
         val fromCache: Boolean
         val usedPercent: Double
@@ -1740,15 +1782,22 @@ object LocalCliRunner {
         } else {
             fromCache = false
             val remMs = remainingMs(deadlineNs)
-            if (remMs <= 0L) {
-                Log.w(TAG, "5 小时额度查询跳过（请求剩余时间为 0），按 fail-open 放行: provider=$provider")
+            val totalQuotaBudgetMs = computeQuotaBudgetMs(remMs)
+            if (totalQuotaBudgetMs <= 0L) {
+                Log.w(
+                    TAG,
+                    "5 小时额度查询跳过（剩余预算 ${remMs}ms 优先预留给正式调用），按 fail-open 放行: provider=$provider",
+                )
                 return null
             }
-            val queryTimeoutSec = minOf(QUOTA_QUERY_TIMEOUT_SEC, ((remMs + 999L) / 1000L).coerceAtLeast(1L))
+            val cleanupReserveMs = minOf(QUOTA_CLEANUP_RESERVE_MAX_MS, totalQuotaBudgetMs / 3L)
+            val queryStartNs = System.nanoTime()
+            val totalQuotaDeadlineNs = queryStartNs + TimeUnit.MILLISECONDS.toNanos(totalQuotaBudgetMs)
+            val workDeadlineNs = totalQuotaDeadlineNs - TimeUnit.MILLISECONDS.toNanos(cleanupReserveMs)
             val queried = try {
                 when (provider) {
-                    PROVIDER_CODEX -> queryCodexQuotaUsedPercent(ctx, queryTimeoutSec)
-                    PROVIDER_AGY -> queryAgyQuotaUsedPercent(ctx, queryTimeoutSec)
+                    PROVIDER_CODEX -> queryCodexQuotaUsedPercent(ctx, workDeadlineNs, totalQuotaDeadlineNs)
+                    PROVIDER_AGY -> queryAgyQuotaUsedPercent(ctx, workDeadlineNs, totalQuotaDeadlineNs)
                     else -> null
                 }
             } catch (t: Throwable) {
@@ -1760,8 +1809,25 @@ object LocalCliRunner {
                 return null
             }
             usedPercent = queried
+            var versionChanged = false
             synchronized(quotaCacheLock) {
-                quotaCache[provider] = QuotaCacheEntry(usedPercent = usedPercent, fetchedAtNs = System.nanoTime())
+                val currentVer = quotaAccountVersions[provider] ?: 0L
+                if (currentVer == observedVersion) {
+                    quotaCache[provider] = QuotaCacheEntry(
+                        usedPercent = usedPercent,
+                        fetchedAtNs = System.nanoTime(),
+                        accountVersion = currentVer,
+                    )
+                } else {
+                    versionChanged = true
+                }
+            }
+            if (versionChanged) {
+                Log.w(
+                    TAG,
+                    "5 小时额度查询期间账号已变更（v$observedVersion），丢弃旧结果不回填缓存并按 fail-open 放行: provider=$provider",
+                )
+                return null
             }
         }
 
@@ -1782,7 +1848,15 @@ object LocalCliRunner {
         return null
     }
 
-    private fun queryCodexQuotaUsedPercent(ctx: Context, timeoutSec: Long): Double? {
+    private fun queryCodexQuotaUsedPercent(
+        ctx: Context,
+        workDeadlineNs: Long,
+        totalDeadlineNs: Long,
+    ): Double? {
+        if (remainingMs(workDeadlineNs) <= 0L) {
+            Log.w(TAG, "codex 额度查询预算已耗尽，按 fail-open 放行")
+            return null
+        }
         val pb = createProotProcessBuilder(ctx, listOf("/opt/codex", "app-server", "--stdio"))
             ?: run {
                 Log.w(TAG, "codex 额度查询失败：缺少 proot 原生库")
@@ -1794,6 +1868,10 @@ object LocalCliRunner {
         var tOut: Thread? = null
         var tErr: Thread? = null
         try {
+            if (remainingMs(workDeadlineNs) <= 0L) {
+                Log.w(TAG, "codex 额度查询启动前超时")
+                return null
+            }
             val p = pb.start()
             proc = p
             verifiedPgrp = probeIsolatedPgrp(p)
@@ -1875,7 +1953,10 @@ object LocalCliRunner {
                 start()
             }
 
-            val queryDeadlineNs = System.nanoTime() + timeoutSec * 1_000_000_000L
+            if (remainingMs(workDeadlineNs) <= 0L) {
+                Log.w(TAG, "codex 额度查询 initialize 前超时")
+                return null
+            }
             val initReq = JSONObject()
                 .put("jsonrpc", "2.0")
                 .put("id", 1)
@@ -1891,13 +1972,21 @@ object LocalCliRunner {
             writer.write("\n")
             writer.flush()
 
-            val initWaitMs = remainingMs(queryDeadlineNs).coerceAtLeast(1L)
+            val initWaitMs = remainingMs(workDeadlineNs)
+            if (initWaitMs <= 0L) {
+                Log.w(TAG, "codex 额度查询 initialize 超时")
+                return null
+            }
             val initResp = runCatching { initFuture.get(initWaitMs, TimeUnit.MILLISECONDS) }.getOrNull()
             if (initResp == null || (initResp.has("error") && !initResp.isNull("error"))) {
                 Log.w(TAG, "codex 额度查询 initialize 失败")
                 return null
             }
 
+            if (remainingMs(workDeadlineNs) <= 0L) {
+                Log.w(TAG, "codex 额度查询 account/rateLimits/read 前超时")
+                return null
+            }
             val initializedNotif = JSONObject()
                 .put("jsonrpc", "2.0")
                 .put("method", "initialized")
@@ -1912,7 +2001,11 @@ object LocalCliRunner {
             writer.write("\n")
             writer.flush()
 
-            val rateWaitMs = remainingMs(queryDeadlineNs).coerceAtLeast(1L)
+            val rateWaitMs = remainingMs(workDeadlineNs)
+            if (rateWaitMs <= 0L) {
+                Log.w(TAG, "codex 额度查询 account/rateLimits/read 超时")
+                return null
+            }
             val rateResp = runCatching { rateFuture.get(rateWaitMs, TimeUnit.MILLISECONDS) }.getOrNull()
             if (rateResp == null) {
                 Log.w(TAG, "codex 额度查询 account/rateLimits/read 超时或无响应")
@@ -1931,15 +2024,26 @@ object LocalCliRunner {
                 proc?.let { p ->
                     killProcessAndGroup(p, verifiedPgrp)
                     closeProcessPipes(p)
-                    waitProcessQuietly(p, 1000L)
+                    val waitProcMs = remainingMs(totalDeadlineNs).coerceIn(0L, 600L)
+                    if (waitProcMs > 0L) waitProcessQuietly(p, waitProcMs)
                 }
-                joinThreadQuietly(tOut, 500L)
-                joinThreadQuietly(tErr, 500L)
+                val joinOutMs = remainingMs(totalDeadlineNs).coerceIn(0L, 200L)
+                if (joinOutMs > 0L) joinThreadQuietly(tOut, joinOutMs)
+                val joinErrMs = remainingMs(totalDeadlineNs).coerceIn(0L, 200L)
+                if (joinErrMs > 0L) joinThreadQuietly(tErr, joinErrMs)
             }
         }
     }
 
-    private fun queryAgyQuotaUsedPercent(ctx: Context, timeoutSec: Long): Double? {
+    private fun queryAgyQuotaUsedPercent(
+        ctx: Context,
+        workDeadlineNs: Long,
+        totalDeadlineNs: Long,
+    ): Double? {
+        if (remainingMs(workDeadlineNs) <= 0L) {
+            Log.w(TAG, "agy 额度查询预算已耗尽，按 fail-open 放行")
+            return null
+        }
         val pb = createProotProcessBuilder(ctx, listOf("/usr/local/bin/agy", "usage"))
             ?: run {
                 Log.w(TAG, "agy 额度查询失败：缺少 proot 原生库")
@@ -1952,6 +2056,10 @@ object LocalCliRunner {
         var tErr: Thread? = null
         var normalExit = false
         try {
+            if (remainingMs(workDeadlineNs) <= 0L) {
+                Log.w(TAG, "agy usage 额度查询启动前超时")
+                return null
+            }
             val p = pb.start()
             proc = p
             verifiedPgrp = probeIsolatedPgrp(p)
@@ -1976,14 +2084,21 @@ object LocalCliRunner {
                 start()
             }
 
-            val finished = p.waitFor(timeoutSec, TimeUnit.SECONDS)
+            val waitMs = remainingMs(workDeadlineNs)
+            if (waitMs <= 0L) {
+                Log.w(TAG, "agy usage 额度查询超时（启动即耗尽工作预算）")
+                return null
+            }
+            val finished = p.waitFor(waitMs, TimeUnit.MILLISECONDS)
             if (!finished) {
-                Log.w(TAG, "agy usage 额度查询超时（${timeoutSec}s）")
+                Log.w(TAG, "agy usage 额度查询超时（预算 ${waitMs}ms）")
                 return null
             }
             normalExit = true
-            joinThreadQuietly(tOut, 1000L)
-            joinThreadQuietly(tErr, 1000L)
+            val drainOutMs = remainingMs(totalDeadlineNs).coerceIn(0L, 500L)
+            if (drainOutMs > 0L) joinThreadQuietly(tOut, drainOutMs)
+            val drainErrMs = remainingMs(totalDeadlineNs).coerceIn(0L, 500L)
+            if (drainErrMs > 0L) joinThreadQuietly(tErr, drainErrMs)
 
             val exitCode = p.exitValue()
             val stdoutStr = stdoutBuf.toString(Charsets.UTF_8.name())
@@ -2009,31 +2124,68 @@ object LocalCliRunner {
                     }
                     closeProcessPipes(p)
                     if (!normalExit) {
-                        waitProcessQuietly(p, 1000L)
+                        val waitProcMs = remainingMs(totalDeadlineNs).coerceIn(0L, 600L)
+                        if (waitProcMs > 0L) waitProcessQuietly(p, waitProcMs)
                     }
                 }
                 if (!normalExit) {
-                    joinThreadQuietly(tOut, 500L)
-                    joinThreadQuietly(tErr, 500L)
+                    val joinOutMs = remainingMs(totalDeadlineNs).coerceIn(0L, 200L)
+                    if (joinOutMs > 0L) joinThreadQuietly(tOut, joinOutMs)
+                    val joinErrMs = remainingMs(totalDeadlineNs).coerceIn(0L, 200L)
+                    if (joinErrMs > 0L) joinThreadQuietly(tErr, joinErrMs)
                 }
             }
         }
     }
 
+    private fun readFiniteDouble(obj: JSONObject, vararg keys: String): Double? {
+        for (k in keys) {
+            if (!obj.has(k) || obj.isNull(k)) continue
+            val raw = obj.opt(k)
+            val v = when (raw) {
+                is Number -> raw.toDouble()
+                is String -> raw.trim().toDoubleOrNull()
+                else -> null
+            }
+            if (v != null && v.isFinite()) return v
+        }
+        return null
+    }
+
+    /**
+     * 从单个 rateLimits 对象中筛选 5 小时窗口（windowDurationMins 在 270~330 分钟区间内，优先最接近 300 分钟者）。
+     * 同时检查 primary 与 secondary；未找到合法 5 小时窗口返回 null（fail-open）。
+     */
+    private fun extractCodexFiveHourUsedPercent(rateLimits: JSONObject?): Double? {
+        if (rateLimits == null) return null
+        val candidates = listOfNotNull(
+            rateLimits.optJSONObject("primary"),
+            rateLimits.optJSONObject("secondary"),
+        )
+        var bestUsed: Double? = null
+        var bestDist = Double.POSITIVE_INFINITY
+        for (win in candidates) {
+            val mins = readFiniteDouble(win, "windowDurationMins", "window_duration_mins") ?: continue
+            if (mins !in CODEX_FIVE_HOUR_WINDOW_MIN_MINS..CODEX_FIVE_HOUR_WINDOW_MAX_MINS) continue
+            val used = readFiniteDouble(win, "usedPercent", "used_percent") ?: continue
+            if (used < 0.0) continue
+            val dist = kotlin.math.abs(mins - CODEX_FIVE_HOUR_WINDOW_TARGET_MINS)
+            if (bestUsed == null || dist < bestDist) {
+                bestUsed = used
+                bestDist = dist
+            }
+        }
+        return bestUsed
+    }
+
     internal fun parseCodexRateLimitsUsedPercent(resp: JSONObject): Double? {
         if (resp.has("error") && !resp.isNull("error")) return null
         val result = resp.optJSONObject("result") ?: return null
-        val rateLimits = result.optJSONObject("rateLimits")
-            ?: result.optJSONObject("rateLimitsByLimitId")?.optJSONObject("codex")
-            ?: return null
-        val primary = rateLimits.optJSONObject("primary") ?: return null
-        val raw = primary.opt("usedPercent")
-        val value = when (raw) {
-            is Number -> raw.toDouble()
-            is String -> raw.trim().toDoubleOrNull()
-            else -> null
-        } ?: return null
-        return if (value.isFinite() && value >= 0.0) value else null
+        // 两套结构都尝试：先解析 rateLimits，若缺窗口或无 5 小时窗口再回退解析 rateLimitsByLimitId.codex
+        return extractCodexFiveHourUsedPercent(result.optJSONObject("rateLimits"))
+            ?: extractCodexFiveHourUsedPercent(
+                result.optJSONObject("rateLimitsByLimitId")?.optJSONObject("codex"),
+            )
     }
 
     internal fun parseAgyUsageUsedPercent(rawOutput: String): Double? {

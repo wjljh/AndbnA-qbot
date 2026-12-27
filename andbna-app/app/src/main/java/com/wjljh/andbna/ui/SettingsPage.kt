@@ -307,7 +307,7 @@ private class SettingsVm(val ctx: Context, val scope: CoroutineScope) {
                 val localCfg = BotStore.readEffectiveLocalConfig(ctx)
                 arrayOf(
                     localCfg.provider,
-                    localCfg.localModel,
+                    localCfg.effectiveLocalModelFor(localCfg.provider),
                     SettingsPrefs.ui(ctx, "llm_model").ifBlank { "deepseek-chat" },
                     SettingsPrefs.ui(ctx, "llm_vision_model"),
                     if (SettingsPrefs.ui(ctx, "llm_key").isNotBlank()) "1" else "0",

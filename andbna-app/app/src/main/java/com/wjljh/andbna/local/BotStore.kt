@@ -468,19 +468,24 @@ object BotStore {
 
     /**
      * 归一化槽位来源值：支持 inherit / http / codex-local / agy-local / off。
-     * [allowLocal] 为 false（识图槽位）时，本地来源统一视为 off；空白或未知值回落 inherit。
+     * 与 Python 侧 _provider_for 同一口径：
+     * - 仅 null（缺键）/ 空串 / 显式 "inherit" 允许继承；
+     * - [allowLocal] 为 false（识图槽位）时，本地来源统一视为 off；
+     * - 其余未知值一律按 "off" 处理（绝不回落成 inherit）。
      */
-    fun normalizeSlotProvider(raw: String?, allowLocal: Boolean = true): String =
-        when (raw?.trim()?.lowercase()) {
-            "", SLOT_PROVIDER_INHERIT -> SLOT_PROVIDER_INHERIT
-            DEFAULT_LLM_PROVIDER -> DEFAULT_LLM_PROVIDER
-            SLOT_PROVIDER_OFF -> SLOT_PROVIDER_OFF
-            LocalCliRunner.PROVIDER_CODEX ->
+    fun normalizeSlotProvider(raw: String?, allowLocal: Boolean = true): String {
+        val norm = raw?.trim()?.lowercase(java.util.Locale.US)
+        return when {
+            norm.isNullOrEmpty() || norm == SLOT_PROVIDER_INHERIT -> SLOT_PROVIDER_INHERIT
+            norm == DEFAULT_LLM_PROVIDER -> DEFAULT_LLM_PROVIDER
+            norm == SLOT_PROVIDER_OFF -> SLOT_PROVIDER_OFF
+            norm == LocalCliRunner.PROVIDER_CODEX ->
                 if (allowLocal) LocalCliRunner.PROVIDER_CODEX else SLOT_PROVIDER_OFF
-            LocalCliRunner.PROVIDER_AGY ->
+            norm == LocalCliRunner.PROVIDER_AGY ->
                 if (allowLocal) LocalCliRunner.PROVIDER_AGY else SLOT_PROVIDER_OFF
-            else -> SLOT_PROVIDER_INHERIT
+            else -> SLOT_PROVIDER_OFF
         }
+    }
 
     /** 严格解析本地超时秒数（仅接受 5..600 的整数，非法返回 null）。 */
     internal fun parseStrictLocalTimeout(raw: Any?): Int? {
@@ -576,7 +581,16 @@ object BotStore {
         val searchLlmProvider: String = SLOT_PROVIDER_INHERIT,
         val visionProvider: String = SLOT_PROVIDER_INHERIT,
         val localQuotaLimitPercent: Int = DEFAULT_LOCAL_QUOTA_LIMIT_PERCENT,
-    )
+        val localModelCodex: String = "",
+        val localModelAgy: String = "",
+    ) {
+        /** 按本地来源解析最终生效的模型名：优先专用键，留空回落通用 local_model。 */
+        fun effectiveLocalModelFor(targetProvider: String): String = when (targetProvider) {
+            LocalCliRunner.PROVIDER_CODEX -> localModelCodex.ifBlank { localModel }
+            LocalCliRunner.PROVIDER_AGY -> localModelAgy.ifBlank { localModel }
+            else -> localModel
+        }
+    }
 
     private fun readLlmJsonFile(ctx: Context): JSONObject? {
         val file = File(ctx.filesDir, "localbot/llm.json")
@@ -590,10 +604,20 @@ object BotStore {
         key: String,
         allowLocal: Boolean = true,
     ): String = if (prefs.contains(key)) {
-        normalizeSlotProvider(prefs.getString(key, SLOT_PROVIDER_INHERIT), allowLocal)
+        val raw = runCatching { prefs.getString(key, null) }.getOrNull()
+        // 仅 null / 空串 / "inherit" 允许继承；prefs 里存在非字符串脏值时按未知值处理为 off
+        if (raw == null && runCatching { prefs.all[key] }.getOrNull() != null) {
+            SLOT_PROVIDER_OFF
+        } else {
+            normalizeSlotProvider(raw, allowLocal)
+        }
+    } else if (existing == null || !existing.has(key) || existing.isNull(key)) {
+        SLOT_PROVIDER_INHERIT
     } else {
-        val raw = existing?.opt(key)
-        if (raw is String) normalizeSlotProvider(raw, allowLocal) else SLOT_PROVIDER_INHERIT
+        when (val raw = existing.opt(key)) {
+            is String -> normalizeSlotProvider(raw, allowLocal)
+            else -> SLOT_PROVIDER_OFF
+        }
     }
 
     private fun resolveEnabledFrom(
@@ -621,6 +645,18 @@ object BotStore {
             prefs.getString("local_model", "").orEmpty().trim()
         } else {
             val raw = existing?.opt("local_model")
+            if (raw is String) raw.trim() else ""
+        }
+        val resolvedLocalModelCodex = if (prefs.contains("local_model_codex")) {
+            prefs.getString("local_model_codex", "").orEmpty().trim()
+        } else {
+            val raw = existing?.opt("local_model_codex")
+            if (raw is String) raw.trim() else ""
+        }
+        val resolvedLocalModelAgy = if (prefs.contains("local_model_agy")) {
+            prefs.getString("local_model_agy", "").orEmpty().trim()
+        } else {
+            val raw = existing?.opt("local_model_agy")
             if (raw is String) raw.trim() else ""
         }
         val resolvedLocalTimeout = if (prefs.contains("local_timeout_sec")) {
@@ -677,11 +713,13 @@ object BotStore {
             searchLlmProvider = resolvedSearch,
             visionProvider = resolvedVision,
             localQuotaLimitPercent = resolvedQuotaLimit,
+            localModelCodex = resolvedLocalModelCodex,
+            localModelAgy = resolvedLocalModelAgy,
         )
     }
 
     private val LOCAL_CONFIG_PREF_KEYS = arrayOf(
-        "provider", "local_model", "local_timeout_sec",
+        "provider", "local_model", "local_model_codex", "local_model_agy", "local_timeout_sec",
         "enabled_http", "enabled_codex_local", "enabled_agy_local",
         "judge_provider", "summary_provider", "search_llm_provider", "vision_provider",
         "local_quota_limit_percent",
@@ -707,6 +745,20 @@ object BotStore {
         get() = readEffectiveLocalConfig(this).localModel
         set(v) {
             sp(this).edit().putString("local_model", v.trim()).apply()
+        }
+
+    /** Codex 本地 CLI 专用模型名（空串 = 回落 local_model 或 CLI 默认）：prefs 缺键时回退读 llm.json。 */
+    var Context.localModelCodex: String
+        get() = readEffectiveLocalConfig(this).localModelCodex
+        set(v) {
+            sp(this).edit().putString("local_model_codex", v.trim()).apply()
+        }
+
+    /** Antigravity 本地 CLI 专用模型名（空串 = 回落 local_model 或 CLI 默认）：prefs 缺键时回退读 llm.json。 */
+    var Context.localModelAgy: String
+        get() = readEffectiveLocalConfig(this).localModelAgy
+        set(v) {
+            sp(this).edit().putString("local_model_agy", v.trim()).apply()
         }
 
     /** 本地 CLI 超时秒数（默认 60，5~600）：prefs 缺键时回退读 llm.json。 */
@@ -1306,6 +1358,8 @@ object BotStore {
             // 模型来源与本地 CLI 参数（http | codex-local | agy-local）
             .put("provider", localCfg.provider)
             .put("local_model", localCfg.localModel)
+            .put("local_model_codex", localCfg.localModelCodex)
+            .put("local_model_agy", localCfg.localModelAgy)
             .put("local_timeout_sec", localCfg.localTimeoutSec)
             // 三来源独立开关、按槽位来源与本地 CLI 5 小时窗口额度上限
             .put("enabled_http", localCfg.enabledHttp)

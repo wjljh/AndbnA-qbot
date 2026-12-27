@@ -1217,6 +1217,8 @@ def _remember(botdir, key, role, text, uid=""):
 _llm = {"key": "", "api": "", "model": "", "vision_model": "",
         "judge_model": "", "summary_model": "", "search_model": "",
         "provider": None, "local_model": None, "local_timeout_sec": None,
+        "enabled_http": None, "enabled_codex_local": None, "enabled_agy_local": None,
+        "local_model_codex": None, "local_model_agy": None,
         "judge_provider": None, "summary_provider": None, "search_llm_provider": None,
         "vision_provider": None, "local_quota_limit_percent": None}
 
@@ -1229,8 +1231,10 @@ _DEFAULT_WINDOW = 131072
 def set_llm(key, api, model, vision_model="", judge_model="", summary_model="",
             search_model="", provider=None, local_model=None, local_timeout_sec=None,
             judge_provider=None, summary_provider=None, search_llm_provider=None,
-            vision_provider=None, local_quota_limit_percent=None):
-    """由 BotService.pushRuntimeConfig 推送，兼容旧版 7 参和新版 10 参调用。
+            vision_provider=None, local_quota_limit_percent=None,
+            enabled_http=None, enabled_codex_local=None, enabled_agy_local=None,
+            local_model_codex=None, local_model_agy=None):
+    """由 BotService.pushRuntimeConfig 推送，兼容原有 7、10、15 参调用。
 
     五个槽位的模型名都可以留空：留空 = 该槽位沿用主模型（槽位取值见 _conf_for）。
     """
@@ -1242,6 +1246,10 @@ def set_llm(key, api, model, vision_model="", judge_model="", summary_model="",
         judge_provider=judge_provider, summary_provider=summary_provider,
         search_llm_provider=search_llm_provider, vision_provider=vision_provider,
         local_quota_limit_percent=local_quota_limit_percent,
+        enabled_http=enabled_http, enabled_codex_local=enabled_codex_local,
+        enabled_agy_local=enabled_agy_local,
+        local_model_codex=local_model_codex, local_model_agy=local_model_agy,
+        _runtime_version=_llm.get("_runtime_version", 0) + 1,
     )
     return "OK"
 
@@ -1270,9 +1278,20 @@ def set_reply_judge(judge, prob):
 
 
 _LOCAL_PROVIDERS = ("codex-local", "agy-local")
+_PROVIDER_FLAGS = {"http": "enabled_http", "codex-local": "enabled_codex_local",
+                   "agy-local": "enabled_agy_local"}
 # search_provider 是联网后端，搜索转述用独立的 search_llm_provider。
 _SLOT_PROVIDERS = {"judge": "judge_provider", "summary": "summary_provider",
                    "search": "search_llm_provider", "vision": "vision_provider"}
+
+
+def _provider_enabled(conf, provider):
+    value = conf.get(_PROVIDER_FLAGS[provider])
+    if value is None:
+        return provider == "http"
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in ("1", "true")
 
 
 def _provider_for(conf, kind):
@@ -1280,13 +1299,16 @@ def _provider_for(conf, kind):
     field = _SLOT_PROVIDERS.get(kind)
     choice = conf.get(field) if field else None
     if not choice or choice == "inherit":
-        return main
-    # 未识别的槽位来源不能误发到已有的 HTTP 服务。
-    return choice if choice == "http" or choice in _LOCAL_PROVIDERS else "off"
+        # 旧配置的未知主来源沿用 HTTP；显式指定的未知槽位不回退。
+        choice = main if main in _PROVIDER_FLAGS or main == "off" else "http"
+    if choice not in _PROVIDER_FLAGS or not _provider_enabled(conf, choice):
+        return "off"
+    return choice
 
 
 def _has_http_credentials(conf):
-    return bool(conf and str(conf.get("api") or "").strip() and str(conf.get("key") or "").strip())
+    return bool(conf and _provider_enabled(conf, "http")
+                and str(conf.get("api") or "").strip() and str(conf.get("key") or "").strip())
 
 
 def _can_use_vision(conf):
@@ -1309,8 +1331,10 @@ def _llm_settings(base_dir):
     """
     c = dict(_load_json_cached(os.path.join(base_dir, "llm.json"), {}) or {})
     # 旧字段空串沿用文件，新字段允许显式清空本地模型、用 0 取消额度限制。
-    c.update({k: v for k, v in _llm.copy().items()
-              if v is not None and (v != "" or k == "local_model")})
+    runtime = _llm.copy()
+    local_models = ("local_model", "local_model_codex", "local_model_agy")
+    c.update({k: v for k, v in runtime.items()
+              if v is not None and (v != "" or k in local_models)})
     llm_provider = str(c.get("provider") or "http").strip().lower()
     key = str(c.get("key") or "").strip()
     api = str(c.get("api") or "").strip()
@@ -1363,7 +1387,9 @@ def _llm_settings(base_dir):
     if api and not api.endswith("/chat/completions"):
         api = api.rstrip("/") + "/chat/completions"
     return {"provider": llm_provider, **providers,
-            "local_model": str(c.get("local_model") or "").strip(),
+            "_runtime_version": runtime.get("_runtime_version", 0),
+            **{flag: _provider_enabled(c, name) for name, flag in _PROVIDER_FLAGS.items()},
+            **{field: str(c.get(field) or "").strip() for field in local_models},
             "local_timeout_sec": c.get("local_timeout_sec") or 60,
             "local_quota_limit_percent": _int_or(c.get("local_quota_limit_percent"), 0, 0, 100),
             "key": key, "api": api, "model": model, "vision_model": vision_model,
@@ -1582,25 +1608,36 @@ def _balance_allowed(conf, slot=None):
                 and _provider_for(conf, slot or conf.get("slot")) == "http")
 
 
+def _balance_origin(parts):
+    if (parts.scheme not in ("http", "https") or not parts.hostname
+            or parts.username is not None or "\\" in parts.netloc or "%" in parts.netloc):
+        return None
+    port = parts.port
+    if port is None:
+        port = 443 if parts.scheme == "https" else 80
+    return parts.scheme, parts.hostname, port
+
+
 def _balance_url(conf):
-    """余额接口地址：官方 Key 用 api.deepseek.com，中转站退回 api 主机根路径的 /user/balance。"""
-    override = str(conf.get("balance_api") or "").strip()
-    if override:
-        return override
-    api = str(conf.get("api") or "").strip()
-    if "deepseek.com" in api:
-        return "https://api.deepseek.com/user/balance"
+    """官方和中转都默认查询 API 同源的 /user/balance，手填地址也须严格同源。"""
+    from urllib.parse import urlsplit
     try:
-        import urllib.parse
-        p = urllib.parse.urlsplit(api)
-        if p.scheme and p.netloc:
-            return "%s://%s/user/balance" % (p.scheme, p.netloc)
-    except Exception:
+        api = urlsplit(str(conf.get("api") or "").strip())
+        origin = _balance_origin(api)
+    except ValueError:
+        return ""
+    if not origin:
+        return ""
+    override = str(conf.get("balance_api") or "").strip()
+    try:
+        if override and _balance_origin(urlsplit(override)) == origin:
+            return override
+    except ValueError:
         pass
-    return ""
+    return api._replace(path="/user/balance", query="", fragment="").geturl()
 
 
-def _balance_query(conf):
+def _balance_query(conf, still_current=None):
     """→ 余额（CNY，float）或 None。任何失败（网络/HTTP/字段缺失）都只返回 None。"""
     if not _balance_allowed(conf) or not conf.get("key"):
         return None
@@ -1613,6 +1650,9 @@ def _balance_query(conf):
             "Authorization": "Bearer " + conf["key"],
             "Accept": "application/json",
         })
+        # 首次加载 urllib 和构造请求期间也可能切换来源。
+        if still_current is not None and not still_current():
+            return None
         with _http_open(req, 8) as r:
             d = json.loads(r.read(_HTTP_SMALL_MAX).decode("utf-8", "replace"))
         infos = d.get("balance_infos") if isinstance(d, dict) else None
@@ -1666,19 +1706,38 @@ def _balance_tick(botdir, conf=None, slot=None, base_dir=""):
         ts = 0.0
     if time.time() - ts < _BALANCE_GAP:
         return
+    base = base_dir or _base_dir
+    if not base:
+        return
     if conf is None:
-        base = base_dir or _base_dir
-        conf = _llm_conf(base) if base else None
+        conf = _llm_conf(base)
     if not _balance_allowed(conf, slot):
         return
+    slot = slot or conf.get("slot")
     with _balance_lock:
         if botdir in _balance_running:
             return
         _balance_running.add(botdir)
 
+    def _current():
+        # 运行时版本也能识别切走后又切回的情况；文件或字典直接改动另核对凭据和地址。
+        current = _llm_conf(base)
+        if not _balance_allowed(current, slot):
+            return None
+        if any(current.get(k) != conf.get(k)
+               for k in ("_runtime_version", "key", "api", "balance_api")):
+            return None
+        return current
+
     def _run():
         try:
-            _balance_store(botdir, _balance_query(conf))
+            current = _current()
+            if current is None:
+                return
+            val = _balance_query(current, still_current=_current)
+            # 请求在途时切换，也不要用旧结果覆盖新配置的余额或触发十分钟节流。
+            if _current() is not None:
+                _balance_store(botdir, val)
         finally:
             with _balance_lock:
                 _balance_running.discard(botdir)
@@ -6087,7 +6146,7 @@ def _search_headers(conf):
     h = {"Accept": "application/json", "User-Agent": "AndbnA-bot/1.0"}
     if low in ("", "none"):
         return h
-    if low == "bearer":
+    if low == "bearer" and _provider_enabled(conf, "http"):
         h["Authorization"] = "Bearer " + str(conf.get("key") or "")
         return h
     if low.startswith("header:") and "=" in auth:

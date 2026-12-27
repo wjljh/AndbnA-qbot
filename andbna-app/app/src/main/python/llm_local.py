@@ -66,12 +66,15 @@ def _bridge_call(req):
 
 
 def complete(conf, messages, max_tokens=400, temperature=0.9, appid=None) -> str:
+    provider = conf.get("provider")
+    model_field = {"codex-local": "local_model_codex", "agy-local": "local_model_agy"}.get(provider)
+    model = str(conf.get(model_field) or "").strip() or str(conf.get("local_model") or "").strip()
     req = {
-        "provider": conf.get("provider"),
+        "provider": provider,
         "prompt": flatten_messages(messages, max_tokens),
         "timeoutSec": int(conf.get("local_timeout_sec") or 60),
         "quotaLimitPercent": int(conf.get("local_quota_limit_percent") or 0),
-        "model": str(conf.get("local_model") or ""),
+        "model": model,
     }
     res = _bridge_call(req)
     if isinstance(res, str):

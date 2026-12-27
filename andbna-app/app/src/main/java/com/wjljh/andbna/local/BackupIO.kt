@@ -15,9 +15,12 @@ import com.wjljh.andbna.local.BotStore.nameHitAsCall
 import com.wjljh.andbna.local.BotStore.llmModel
 import com.wjljh.andbna.local.BotStore.llmProvider
 import com.wjljh.andbna.local.BotStore.llmReasoningEffort
+import com.wjljh.andbna.local.BotStore.llmSearchModel
 import com.wjljh.andbna.local.BotStore.llmSummaryModel
 import com.wjljh.andbna.local.BotStore.llmVisionModel
 import com.wjljh.andbna.local.BotStore.localModel
+import com.wjljh.andbna.local.BotStore.localModelAgy
+import com.wjljh.andbna.local.BotStore.localModelCodex
 import com.wjljh.andbna.local.BotStore.localQuotaLimitPercent
 import com.wjljh.andbna.local.BotStore.localTimeoutSec
 import com.wjljh.andbna.local.BotStore.searchLlmProvider
@@ -160,6 +163,8 @@ object BackupIO {
         val llm = JSONObject()
             .put("provider", localCfg.provider)
             .put("local_model", localCfg.localModel)
+            .put("local_model_codex", localCfg.localModelCodex)
+            .put("local_model_agy", localCfg.localModelAgy)
             .put("local_timeout_sec", localCfg.localTimeoutSec)
             .put("enabled_http", localCfg.enabledHttp)
             .put("enabled_codex_local", localCfg.enabledCodexLocal)
@@ -175,9 +180,10 @@ object BackupIO {
             .put("reasoning_effort", ctx.llmReasoningEffort)
             .put("judge_level", ctx.llmJudgeLevel)
             .put("name_hit_as_call", if (ctx.nameHitAsCall) "1" else "0")
-            // 三个槽位模型 / 上下文窗口 / 联网开关：与 llm.json 同名同值（字符串原样带走）
+            // 四个槽位模型 / 上下文窗口 / 联网开关：与 llm.json 同名同值（字符串原样带走）
             .put("judge_model", ctx.llmJudgeModel)
             .put("summary_model", ctx.llmSummaryModel)
+            .put("search_model", ctx.llmSearchModel)
             .put("context_window", ctx.llmContextWindow.ifBlank { DEFAULT_CONTEXT_WINDOW })
             .put("web_search_enabled", if (ctx.webSearchEnabled) "true" else "false")
             .put("secret", PLACEHOLDER)
@@ -598,6 +604,28 @@ object BackupIO {
                     log("导入忽略非法 local_model 字段（保留现有值）")
                 }
             }
+            if (l.has("local_model_codex")) {
+                val rawLocalModelCodex = l.opt("local_model_codex")
+                if (rawLocalModelCodex is String &&
+                    rawLocalModelCodex.trim().length <= 128 &&
+                    rawLocalModelCodex.none { it.code < 0x20 || it.code == 0x7F }
+                ) {
+                    ctx.localModelCodex = rawLocalModelCodex.trim()
+                } else {
+                    log("导入忽略非法 local_model_codex 字段（保留现有值）")
+                }
+            }
+            if (l.has("local_model_agy")) {
+                val rawLocalModelAgy = l.opt("local_model_agy")
+                if (rawLocalModelAgy is String &&
+                    rawLocalModelAgy.trim().length <= 128 &&
+                    rawLocalModelAgy.none { it.code < 0x20 || it.code == 0x7F }
+                ) {
+                    ctx.localModelAgy = rawLocalModelAgy.trim()
+                } else {
+                    log("导入忽略非法 local_model_agy 字段（保留现有值）")
+                }
+            }
             if (l.has("local_timeout_sec")) {
                 val parsed = BotStore.parseStrictLocalTimeout(l.opt("local_timeout_sec"))
                 if (parsed != null) {
@@ -697,16 +725,30 @@ object BackupIO {
             if (l.has("vision_model")) {
                 val rawVision = l.opt("vision_model")
                 if (rawVision is String) ctx.llmVisionModel = rawVision
+                else log("导入忽略非法 vision_model 字段（保留现有值）")
             }
             if (l.has("reasoning_effort")) {
                 val rawEffort = l.opt("reasoning_effort")
                 if (rawEffort is String) ctx.llmReasoningEffort = rawEffort
             }
-            // 这 4 个键是后加的：旧备份里没有，就按默认值写（不报错），别让换机恢复缺项
+            // 槽位模型键：缺键不覆盖，非法类型忽略
             val old = !l.has("judge_model") && !l.has("summary_model") &&
-                !l.has("context_window") && !l.has("web_search_enabled")
-            ctx.llmJudgeModel = l.optString("judge_model", "")
-            ctx.llmSummaryModel = l.optString("summary_model", "")
+                !l.has("search_model") && !l.has("context_window") && !l.has("web_search_enabled")
+            if (l.has("judge_model")) {
+                val rawJudge = l.opt("judge_model")
+                if (rawJudge is String) ctx.llmJudgeModel = rawJudge
+                else log("导入忽略非法 judge_model 字段（保留现有值）")
+            }
+            if (l.has("summary_model")) {
+                val rawSummary = l.opt("summary_model")
+                if (rawSummary is String) ctx.llmSummaryModel = rawSummary
+                else log("导入忽略非法 summary_model 字段（保留现有值）")
+            }
+            if (l.has("search_model")) {
+                val rawSearch = l.opt("search_model")
+                if (rawSearch is String) ctx.llmSearchModel = rawSearch
+                else log("导入忽略非法 search_model 字段（保留现有值）")
+            }
             ctx.llmContextWindow = l.optString("context_window", DEFAULT_CONTEXT_WINDOW)
             // 旧备份没有这两个键：按默认值（偏积极 / 名字命中即回）写，不报错
             ctx.llmJudgeLevel = l.optString("judge_level", "normal")
@@ -716,11 +758,12 @@ object BackupIO {
                 "模型配置已写入：" + ctx.llmApi + " / " + ctx.llmModel +
                     "（判定 " + ctx.llmJudgeModel.ifBlank { "同主模型" } +
                     " / 摘要 " + ctx.llmSummaryModel.ifBlank { "同主模型" } +
+                    " / 搜索 " + ctx.llmSearchModel.ifBlank { "同主模型" } +
                     " / 判定 " + ctx.llmJudgeLevel +
                     (if (ctx.nameHitAsCall) "（名字命中即回）" else "（名字不算被叫）") +
                     " / 窗口 " + ctx.llmContextWindow +
                     " / 联网 " + (if (ctx.webSearchEnabled) "开" else "关") +
-                    (if (old) "；旧备份无这 4 个键，已按默认值写" else "") +
+                    (if (old) "；旧备份缺部分槽位键，已保留现有值或按默认处理" else "") +
                     (if (keyUnbound) "；接口域名变化，本机 Key 已解绑" else "；Key 不在备份里，没有改动") +
                     "）"
             )
@@ -779,6 +822,8 @@ object BackupIO {
             // 精确保留 prefs 中本地与多来源键的缺键态（JSONObject.NULL 表示原 prefs 无此键），避免回滚误写入默认值覆盖 llm.json
             .put("provider", if (sp.contains("provider")) sp.getString("provider", BotStore.DEFAULT_LLM_PROVIDER) else JSONObject.NULL)
             .put("local_model", if (sp.contains("local_model")) sp.getString("local_model", "") else JSONObject.NULL)
+            .put("local_model_codex", if (sp.contains("local_model_codex")) sp.getString("local_model_codex", "") else JSONObject.NULL)
+            .put("local_model_agy", if (sp.contains("local_model_agy")) sp.getString("local_model_agy", "") else JSONObject.NULL)
             .put("local_timeout_sec", if (sp.contains("local_timeout_sec")) sp.getString("local_timeout_sec", "") else JSONObject.NULL)
             .put("enabled_http", if (sp.contains("enabled_http")) sp.getString("enabled_http", "1") else JSONObject.NULL)
             .put("enabled_codex_local", if (sp.contains("enabled_codex_local")) sp.getString("enabled_codex_local", "0") else JSONObject.NULL)
@@ -794,6 +839,7 @@ object BackupIO {
             .put("llm_reasoning_effort", ctx.llmReasoningEffort)
             .put("llm_judge_model", ctx.llmJudgeModel)
             .put("llm_summary_model", ctx.llmSummaryModel)
+            .put("llm_search_model", ctx.llmSearchModel)
             .put("llm_context_window", ctx.llmContextWindow)
             .put("llm_judge_level", ctx.llmJudgeLevel)
             .put("name_hit_as_call", ctx.nameHitAsCall)
@@ -877,12 +923,14 @@ object BackupIO {
                         if (v is String) edit.putString("provider", BotStore.normalizeLlmProvider(v))
                     }
                 }
-                if (ps.has("local_model")) {
-                    if (ps.isNull("local_model")) {
-                        edit.remove("local_model")
-                    } else {
-                        val v = ps.opt("local_model")
-                        if (v is String) edit.putString("local_model", v.trim())
+                for (localModelKey in listOf("local_model", "local_model_codex", "local_model_agy")) {
+                    if (ps.has(localModelKey)) {
+                        if (ps.isNull(localModelKey)) {
+                            edit.remove(localModelKey)
+                        } else {
+                            val v = ps.opt(localModelKey)
+                            if (v is String) edit.putString(localModelKey, v.trim())
+                        }
                     }
                 }
                 if (ps.has("local_timeout_sec")) {
@@ -942,6 +990,9 @@ object BackupIO {
                 ctx.llmReasoningEffort = ps.optString("llm_reasoning_effort", ctx.llmReasoningEffort)
                 ctx.llmJudgeModel = ps.optString("llm_judge_model", ctx.llmJudgeModel)
                 ctx.llmSummaryModel = ps.optString("llm_summary_model", ctx.llmSummaryModel)
+                if (ps.has("llm_search_model")) {
+                    ctx.llmSearchModel = ps.optString("llm_search_model", ctx.llmSearchModel)
+                }
                 ctx.llmContextWindow = ps.optString("llm_context_window", ctx.llmContextWindow)
                 ctx.llmJudgeLevel = ps.optString("llm_judge_level", ctx.llmJudgeLevel)
                 ctx.nameHitAsCall = ps.optBoolean("name_hit_as_call", ctx.nameHitAsCall)
