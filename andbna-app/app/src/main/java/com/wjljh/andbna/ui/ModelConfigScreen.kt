@@ -12,6 +12,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -19,7 +20,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -28,17 +28,21 @@ import com.wjljh.andbna.ModelCatalog
 import com.wjljh.andbna.local.BotHost
 import com.wjljh.andbna.local.BotRestarts
 import com.wjljh.andbna.local.BotStore
+import com.wjljh.andbna.local.HttpApiConfig
 import com.wjljh.andbna.local.LocalAuthManager
 import com.wjljh.andbna.local.LocalCliRunner
 import com.wjljh.andbna.local.RuntimeInstaller
 import com.wjljh.andbna.local.SecureStore
 import com.wjljh.andbna.ui.component.AppToast
 import com.wjljh.andbna.ui.component.PanelChip
+import com.wjljh.andbna.ui.component.PanelConfirmDialog
+import com.wjljh.andbna.ui.component.PanelDangerSolidButton
 import com.wjljh.andbna.ui.component.PanelEllipsisField
+import com.wjljh.andbna.ui.component.PanelIconPillButton
 import com.wjljh.andbna.ui.component.PanelIcons
 import com.wjljh.andbna.ui.component.PanelPillRow
 import com.wjljh.andbna.ui.component.PanelPrimaryButton
-import com.wjljh.andbna.ui.component.PanelTokens
+import com.wjljh.andbna.ui.component.PanelSecondaryButton
 import com.wjljh.andbna.ui.component.PrefArrowRow
 import com.wjljh.andbna.ui.component.PrefBasicRow
 import com.wjljh.andbna.ui.component.PrefCardContent
@@ -49,6 +53,7 @@ import com.wjljh.andbna.ui.component.PrefNote
 import com.wjljh.andbna.ui.component.PrefSection
 import com.wjljh.andbna.ui.component.PrefSwitchRow
 import com.wjljh.andbna.ui.component.SecondaryPrefScaffold
+import com.wjljh.andbna.ui.util.PredictiveBackGate
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -57,24 +62,35 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import top.yukonga.miuix.kmp.basic.BasicComponent
 import top.yukonga.miuix.kmp.basic.Text
+import top.yukonga.miuix.kmp.icon.MiuixIcons
+import top.yukonga.miuix.kmp.icon.extended.Add
 import top.yukonga.miuix.kmp.layout.SheetMotion
+import top.yukonga.miuix.kmp.nav.core.NavDisplay
+import top.yukonga.miuix.kmp.nav.core.NavDisplayEffects
+import top.yukonga.miuix.kmp.nav.core.NavKey
+import top.yukonga.miuix.kmp.nav.core.navBackStackOf
+import top.yukonga.miuix.kmp.nav.core.rememberNavSystemCornerRadius
+import top.yukonga.miuix.kmp.nav.transition.NavSwipeDirection
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.window.WindowBottomSheet
 
+/** 模型配置二级页内部栈：主配置页 + 新建/编辑单个 HTTP API 配置页。 */
+private sealed interface ModelConfigSub : NavKey {
+    data object Main : ModelConfigSub
+    data class HttpApiEdit(val editId: String?) : ModelConfigSub
+}
+
 /**
- * 「模型配置」二级页（设置页那一行进来）。
+ * 「模型配置」二级页（设置页进来）。
  *
- * 版式照「关于 / 主题设置」：细线返回箭头 + 大标题一行（同一个顶栏）。
- * 读写分成两步，互不代替：
- *   · 「读取模型」只问接口要列表（[ModelCatalog] 的 GET {base}/v1/models），
- *     拿到了从**底部弹一张选择卡片**（miuix 的 OverlayBottomSheet + BasicComponent 行，不自绘），
- *     选中 → 卡片消失、值填进对应输入框 —— 这一步**不落盘**；
- *   · 「保存」才把地址 / Key / 主模型 / 识图模型一起写进 prefs + localbot/llm.json。
- *
- * 识图模型留空 = 识图沿用主模型：落盘存空串，不在这里复制主模型的名字（复制了以后改主模型就不同步了）。
- *
- * 思考强度同样是「留空 = 请求体不带该字段（平台默认）」：各家取值不一样，所以是下拉候选
- * （与人格选择器同一个 miuix 下拉，末尾还有「自定义…」），真伪由「验证思考强度」发一次最小请求问平台。
+ * 新版架构：
+ *  · 「模型来源」：三路总开关（HTTP API / Codex 本地 / Antigravity 本地）+ 状态 + 模型拓展入口；
+ *  · 「HTTP API 配置」：支持多组 HTTP API（id 自增 http-1/http-2…、可改名、Key 独立加密不落 llm.json），
+ *    点条目编辑、点「新建」新增，支持删除（被全局/槽位/bot 引用时阻止并提示）；
+ *  · 「来源分配」：主回复 + 4 个槽位（判定 / 摘要 / 搜索-LLM / 识图）按名字选各个 HTTP API 或本地来源
+ *    （识图不含本地来源）；
+ *  · 「本地模型设置」：Codex / Antigravity 专用本地模型、本地超时秒数、5 小时窗口额度上限；
+ *  · 「上下文窗口」与「联网搜索」保留。
  */
 @Composable
 fun ModelConfigScreen(
@@ -85,9 +101,20 @@ fun ModelConfigScreen(
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var llmProvider by remember {
-        mutableStateOf(BotStore.normalizeLlmProvider(ModelPrefs.read(ctx, "provider")))
+    val subStack = remember { navBackStackOf(ModelConfigSub.Main) }
+    var httpApisRev by remember { mutableIntStateOf(0) }
+    fun popSub() {
+        if (subStack.size > 1) subStack.removeLastOrNull()
     }
+    fun openHttpEdit(id: String?) {
+        val target = ModelConfigSub.HttpApiEdit(id)
+        if (subStack.lastOrNull() != target) subStack.add(target)
+    }
+
+    var httpApis by remember { mutableStateOf<List<HttpApiConfig>>(emptyList()) }
+    var httpKeyStates by remember { mutableStateOf<Map<String, SecureStore.PrefState>>(emptyMap()) }
+
+    var llmProvider by remember { mutableStateOf(BotStore.DEFAULT_LLM_PROVIDER) }
     var enabledHttp by remember { mutableStateOf(true) }
     var enabledCodexLocal by remember { mutableStateOf(false) }
     var enabledAgyLocal by remember { mutableStateOf(false) }
@@ -110,75 +137,51 @@ fun ModelConfigScreen(
                 .ifBlank { BotStore.DEFAULT_LOCAL_TIMEOUT_SEC.toString() }
         )
     }
-    // 本地来源状态副标题（IO 线程加载 RuntimeInstaller.status + LocalAuthManager.status）
+
     var codexStatusSubtitle by remember { mutableStateOf("检测中…") }
     var agyStatusSubtitle by remember { mutableStateOf("检测中…") }
 
-    val enabledSourceKeys = buildList {
-        if (enabledHttp) add(BotStore.DEFAULT_LLM_PROVIDER)
-        if (enabledCodexLocal) add(LocalCliRunner.PROVIDER_CODEX)
-        if (enabledAgyLocal) add(LocalCliRunner.PROVIDER_AGY)
-    }.ifEmpty { listOf(BotStore.DEFAULT_LLM_PROVIDER) }
-    val anyLocalEnabled = enabledCodexLocal || enabledAgyLocal
-
-    val mainUsesHttp = llmProvider == BotStore.DEFAULT_LLM_PROVIDER
-    val judgeEffProvider = resolveEffectiveSlotProvider(judgeProvider, llmProvider, allowLocal = true)
-    val summaryEffProvider = resolveEffectiveSlotProvider(summaryProvider, llmProvider, allowLocal = true)
-    val searchEffProvider = resolveEffectiveSlotProvider(searchLlmProvider, llmProvider, allowLocal = true)
-    val visionEffProvider = resolveEffectiveSlotProvider(visionProvider, llmProvider, allowLocal = false)
-    val anyHttpUsed = mainUsesHttp ||
-        judgeEffProvider == BotStore.DEFAULT_LLM_PROVIDER ||
-        summaryEffProvider == BotStore.DEFAULT_LLM_PROVIDER ||
-        searchEffProvider == BotStore.DEFAULT_LLM_PROVIDER ||
-        visionEffProvider == BotStore.DEFAULT_LLM_PROVIDER
-    // 只要 HTTP API 已启用，或任意槽位（如主回复本地但识图显式 HTTP）实际需要 HTTP，就保持 HTTP 配置区可用
-    val httpActive = enabledHttp || anyHttpUsed
-
-    var api by remember { mutableStateOf(ModelPrefs.read(ctx, "llm_api")) }
-    var key by remember { mutableStateOf("") }
-    var keyBroken by remember { mutableStateOf(false) }
-    var mainModel by remember { mutableStateOf(ModelPrefs.read(ctx, "llm_model")) }
-    var visionModel by remember { mutableStateOf(ModelPrefs.read(ctx, "llm_vision_model")) }
-    var judgeModel by remember { mutableStateOf(ModelPrefs.read(ctx, "llm_judge_model")) }
-    var summaryModel by remember { mutableStateOf(ModelPrefs.read(ctx, "llm_summary_model")) }
-    var searchModel by remember { mutableStateOf(ModelPrefs.read(ctx, "llm_search_model")) }
     // 上下文窗口（token）：压缩阈值 = 它的 75%，默认 131072（128K）
     var contextWindow by remember {
         mutableStateOf(ModelPrefs.read(ctx, "llm_context_window").ifBlank { BotStore.DEFAULT_CONTEXT_WINDOW })
     }
-    // 联网搜索（DeepSeek 官方 Search / Fetch）：默认开
-    var webOn by remember {
-        mutableStateOf(ModelPrefs.read(ctx, "web_search_enabled").trim() != "0")
-    }
-    // 搜索结果人设化加工：默认开（关掉 = 原始列表贴法，便于对比）
-    var personaStyle by remember {
-        mutableStateOf(ModelPrefs.read(ctx, "search_persona_style").trim() != "0")
-    }
-    // 让模型自己判断该不该联网查：默认开（关掉 = 只认 #搜/#读 与触发词）
-    var autoDecide by remember {
-        mutableStateOf(ModelPrefs.read(ctx, "search_auto_decide").trim() != "0")
-    }
-    // 上下文窗口的「自定义…」：只是把输入框就地摊开，值仍由 contextWindow 持有
     var windowCustom by remember { mutableStateOf(false) }
-    // 搜索后端（deepseek / searxng / custom / off）与它的三个字段
-    var provider by remember {
+    // 联网搜索
+    var webOn by remember { mutableStateOf(ModelPrefs.read(ctx, "web_search_enabled").trim() != "0") }
+    var personaStyle by remember { mutableStateOf(ModelPrefs.read(ctx, "search_persona_style").trim() != "0") }
+    var autoDecide by remember { mutableStateOf(ModelPrefs.read(ctx, "search_auto_decide").trim() != "0") }
+    var searchProvider by remember {
         mutableStateOf(ModelPrefs.read(ctx, "search_provider").ifBlank { "deepseek" })
     }
     var searchBase by remember { mutableStateOf(ModelPrefs.read(ctx, "search_base")) }
     var searchFields by remember { mutableStateOf(ModelPrefs.read(ctx, "search_fields")) }
-    // 鉴权："" = 跟随默认（deepseek 用 bearer、其它用 none）；密钥类字段与仅在 llm.json 中的本地配置在 IO 加载
     var authMode by remember { mutableStateOf("") }
     var authName by remember { mutableStateOf("") }
     var authValue by remember { mutableStateOf("") }
+
     var configLoaded by remember { mutableStateOf(false) }
     var saving by remember { mutableStateOf(false) }
 
+    fun buildEnabledSourceKeys(
+        httpOn: Boolean,
+        codexOn: Boolean,
+        agyOn: Boolean,
+        apis: List<HttpApiConfig>,
+    ): List<String> = buildList {
+        if (httpOn) {
+            apis.forEach { add(BotStore.httpSourceValue(it.id)) }
+        }
+        if (codexOn) add(LocalCliRunner.PROVIDER_CODEX)
+        if (agyOn) add(LocalCliRunner.PROVIDER_AGY)
+    }
+
+    // 首次进入加载全部配置（含自动旧配置迁移）
     LaunchedEffect(Unit) {
         val loaded = withContext(Dispatchers.IO) {
             val eff = BotStore.readEffectiveLocalConfig(ctx)
-            val keyState = ModelPrefs.readKeyState(ctx)
+            val keyMap = eff.httpApis.associate { it.id to BotStore.readHttpApiKeyState(ctx, it.id) }
             val authRaw = ModelPrefs.read(ctx, "search_auth")
-            LoadedModelConfig(eff, keyState, authRaw)
+            LoadedModelConfig(eff, keyMap, authRaw)
         }
         val eff = loaded.effectiveLocal
         var nextHttp = eff.enabledHttp
@@ -187,38 +190,56 @@ fun ModelConfigScreen(
         if (!nextHttp && !nextCodex && !nextAgy) {
             nextHttp = true
         }
-        val enabledSet = buildSet {
-            if (nextHttp) add(BotStore.DEFAULT_LLM_PROVIDER)
-            if (nextCodex) add(LocalCliRunner.PROVIDER_CODEX)
-            if (nextAgy) add(LocalCliRunner.PROVIDER_AGY)
+        val enabledKeys = buildEnabledSourceKeys(nextHttp, nextCodex, nextAgy, eff.httpApis)
+        val enabledSet = enabledKeys.toSet()
+        val nextMain = when {
+            eff.provider in enabledSet -> eff.provider
+            enabledKeys.isNotEmpty() -> enabledKeys.first()
+            else -> BotStore.DEFAULT_LLM_PROVIDER
         }
-        val nextMain = if (eff.provider in enabledSet) {
-            eff.provider
-        } else {
-            enabledSet.first()
-        }
+        httpApis = eff.httpApis
+        httpKeyStates = loaded.httpKeyStates
         enabledHttp = nextHttp
         enabledCodexLocal = nextCodex
         enabledAgyLocal = nextAgy
         llmProvider = nextMain
-        judgeProvider = sanitizeSlotForEnabled(eff.judgeProvider, enabledSet, allowLocal = true)
-        summaryProvider = sanitizeSlotForEnabled(eff.summaryProvider, enabledSet, allowLocal = true)
-        searchLlmProvider = sanitizeSlotForEnabled(eff.searchLlmProvider, enabledSet, allowLocal = true)
-        visionProvider = sanitizeSlotForEnabled(eff.visionProvider, enabledSet, allowLocal = false)
+        judgeProvider = sanitizeSlotForEnabled(eff.judgeProvider, enabledSet, allowLocal = true, eff.httpApis)
+        summaryProvider = sanitizeSlotForEnabled(eff.summaryProvider, enabledSet, allowLocal = true, eff.httpApis)
+        searchLlmProvider = sanitizeSlotForEnabled(eff.searchLlmProvider, enabledSet, allowLocal = true, eff.httpApis)
+        visionProvider = sanitizeSlotForEnabled(eff.visionProvider, enabledSet, allowLocal = false, eff.httpApis)
         localQuotaLimitPercent = eff.localQuotaLimitPercent.toString()
         localModel = eff.localModel
         localModelCodex = eff.localModelCodex
         localModelAgy = eff.localModelAgy
         localTimeoutSec = eff.localTimeoutSec.toString()
-        key = loaded.keyState.plain
-        keyBroken = loaded.keyState.broken
         authMode = authModeOf(loaded.searchAuthRaw)
         authName = authNameOf(loaded.searchAuthRaw)
         authValue = authValueOf(loaded.searchAuthRaw)
         configLoaded = true
     }
 
-    // 独立 IO 协程探测本地 CLI 安装与登录状态（进入页面与返回页面时刷新），不阻塞配置加载与保存按钮
+    // 新建/编辑/删除 HTTP API 返回后刷新列表与当前来源校验
+    LaunchedEffect(httpApisRev) {
+        if (httpApisRev == 0) return@LaunchedEffect
+        val (apis, keys) = withContext(Dispatchers.IO) {
+            val list = BotStore.loadHttpApis(ctx)
+            val map = list.associate { it.id to BotStore.readHttpApiKeyState(ctx, it.id) }
+            list to map
+        }
+        httpApis = apis
+        httpKeyStates = keys
+        val enabledKeys = buildEnabledSourceKeys(enabledHttp, enabledCodexLocal, enabledAgyLocal, apis)
+        val enabledSet = enabledKeys.toSet()
+        if (llmProvider !in enabledSet) {
+            llmProvider = enabledKeys.firstOrNull() ?: BotStore.DEFAULT_LLM_PROVIDER
+        }
+        judgeProvider = sanitizeSlotForEnabled(judgeProvider, enabledSet, allowLocal = true, apis)
+        summaryProvider = sanitizeSlotForEnabled(summaryProvider, enabledSet, allowLocal = true, apis)
+        searchLlmProvider = sanitizeSlotForEnabled(searchLlmProvider, enabledSet, allowLocal = true, apis)
+        visionProvider = sanitizeSlotForEnabled(visionProvider, enabledSet, allowLocal = false, apis)
+    }
+
+    // 探测本地 CLI 安装与登录态
     var probingLocalStatus by remember { mutableStateOf(false) }
     LifecycleResumeEffect(Unit) {
         if (!probingLocalStatus) {
@@ -231,18 +252,12 @@ fun ModelConfigScreen(
                         val agyBinOk = rtObj?.optBoolean("agyInstalled", false)
                         coroutineScope {
                             val codexDeferred = async {
-                                if (codexBinOk == false) {
-                                    "未安装"
-                                } else {
-                                    probeLocalSourceStatus(LocalCliRunner.PROVIDER_CODEX)
-                                }
+                                if (codexBinOk == false) "未安装"
+                                else probeLocalSourceStatus(LocalCliRunner.PROVIDER_CODEX)
                             }
                             val agyDeferred = async {
-                                if (agyBinOk == false) {
-                                    "未安装"
-                                } else {
-                                    probeLocalSourceStatus(LocalCliRunner.PROVIDER_AGY)
-                                }
+                                if (agyBinOk == false) "未安装"
+                                else probeLocalSourceStatus(LocalCliRunner.PROVIDER_AGY)
                             }
                             codexDeferred.await() to agyDeferred.await()
                         }
@@ -256,86 +271,34 @@ fun ModelConfigScreen(
         }
         onPauseOrDispose {}
     }
-    // 老配置可能存过大写（显示值）：预设项一律归一到小写发送值，自定义值原样保留
-    var effort by remember {
-        mutableStateOf(
-            ModelPrefs.read(ctx, "llm_reasoning_effort").trim().let {
-                if (effortPresetIndex(it) >= 0) it.lowercase() else it
-            },
-        )
-    }
-    // 「自定义…」：只是把输入框就地摊开，值仍由 effort 持有
-    var customOpen by remember { mutableStateOf(false) }
 
-    val effortTrim = effort.trim()
-    val presetAt = effortPresetIndex(effortTrim)
-    val customShown = customOpen || (effortTrim.isNotEmpty() && presetAt < 0)
-    // 列表选中项：空 = 第一项「不指定」，预设值 = 顺位，其余（default 之类）= 末尾「自定义…」
-    val effortIndex = when {
-        customShown -> EFFORT_ITEMS.lastIndex
-        effortTrim.isEmpty() -> 0
-        else -> presetAt + 1
-    }
+    val enabledSourceKeys = buildEnabledSourceKeys(enabledHttp, enabledCodexLocal, enabledAgyLocal, httpApis)
+    val anyLocalEnabled = enabledCodexLocal || enabledAgyLocal
 
-    // 验证思考强度：结论走 AppToast，可展开详情还能在这里看（完整响应在日志里，前缀「思考强度验证：」）
-    var verifyBusy by remember { mutableStateOf(false) }
-    var verifyDetail by remember { mutableStateOf("") }
-    var verifyOpen by remember { mutableStateOf(false) }
-
-    // busy: 正在读哪一路（"" 表示空闲）；sheetFor: 卡片为哪一路弹着
-    // 结果反馈一律走 AppToast：页内不再留提示条
-    var busy by remember { mutableStateOf("") }
-    var sheetFor by remember { mutableStateOf("") }
-    var models by remember { mutableStateOf<List<String>>(emptyList()) }
-
-    fun readInto(target: String) {
-        if (!httpActive) {
-            AppToast.show("未启用 HTTP API，无法读取 HTTP 模型")
-            return
-        }
-        if (api.isBlank() || key.isBlank()) {
-            AppToast.show("先填「接口地址」和「API Key」，再读取模型")
-            return
-        }
-        busy = target
-        scope.launch {
-            val out = withContext(Dispatchers.IO) { ModelCatalog.fetch(api, key) }
-            busy = ""
-            if (!httpActive) {
-                models = emptyList()
-                sheetFor = ""
-                return@launch
-            }
-            if (out.ok) {
-                models = out.models
-                sheetFor = target
-            } else {
-                models = emptyList()
-                sheetFor = ""
-                AppToast.show("没读到模型：" + out.error + "，地址和 Key 再核一遍")
-            }
-        }
-    }
-
-    fun toggleSource(sourceKey: String, checked: Boolean) {
+    fun toggleSource(sourceGroup: String, checked: Boolean) {
         if (checked) {
-            when (sourceKey) {
+            when (sourceGroup) {
                 BotStore.DEFAULT_LLM_PROVIDER -> enabledHttp = true
                 LocalCliRunner.PROVIDER_CODEX -> enabledCodexLocal = true
                 LocalCliRunner.PROVIDER_AGY -> enabledAgyLocal = true
             }
-            AppToast.show("已启用「${llmProviderLabel(sourceKey)}」，点保存才落盘")
+            // 若刚开启 HTTP 且之前主来源无效，自动指向第一个 HTTP 配置
+            val nextKeys = buildEnabledSourceKeys(
+                enabledHttp || sourceGroup == BotStore.DEFAULT_LLM_PROVIDER,
+                enabledCodexLocal || sourceGroup == LocalCliRunner.PROVIDER_CODEX,
+                enabledAgyLocal || sourceGroup == LocalCliRunner.PROVIDER_AGY,
+                httpApis,
+            )
+            if (llmProvider !in nextKeys && nextKeys.isNotEmpty()) {
+                llmProvider = nextKeys.first()
+            }
+            AppToast.show("已启用「${sourceGroupLabel(sourceGroup)}」，点保存才落盘")
             return
         }
-        val nextHttp = if (sourceKey == BotStore.DEFAULT_LLM_PROVIDER) false else enabledHttp
-        val nextCodex = if (sourceKey == LocalCliRunner.PROVIDER_CODEX) false else enabledCodexLocal
-        val nextAgy = if (sourceKey == LocalCliRunner.PROVIDER_AGY) false else enabledAgyLocal
-        val remaining = buildList {
-            if (nextHttp) add(BotStore.DEFAULT_LLM_PROVIDER)
-            if (nextCodex) add(LocalCliRunner.PROVIDER_CODEX)
-            if (nextAgy) add(LocalCliRunner.PROVIDER_AGY)
-        }
-        if (remaining.isEmpty()) {
+        val nextHttp = if (sourceGroup == BotStore.DEFAULT_LLM_PROVIDER) false else enabledHttp
+        val nextCodex = if (sourceGroup == LocalCliRunner.PROVIDER_CODEX) false else enabledCodexLocal
+        val nextAgy = if (sourceGroup == LocalCliRunner.PROVIDER_AGY) false else enabledAgyLocal
+        if (!nextHttp && !nextCodex && !nextAgy) {
             AppToast.show("至少保留一个已启用的模型来源")
             return
         }
@@ -343,40 +306,42 @@ fun ModelConfigScreen(
         enabledCodexLocal = nextCodex
         enabledAgyLocal = nextAgy
 
+        val remainingKeys = buildEnabledSourceKeys(nextHttp, nextCodex, nextAgy, httpApis)
+        val remainingSet = remainingKeys.toSet()
+        fun matchesGroup(v: String): Boolean = when (sourceGroup) {
+            BotStore.DEFAULT_LLM_PROVIDER -> BotStore.isHttpSource(v)
+            else -> v == sourceGroup
+        }
+
         var mainSwitched = false
-        if (llmProvider == sourceKey) {
-            llmProvider = remaining.first()
+        if (matchesGroup(llmProvider) || (remainingKeys.isNotEmpty() && llmProvider !in remainingSet)) {
+            llmProvider = remainingKeys.firstOrNull() ?: BotStore.DEFAULT_LLM_PROVIDER
             mainSwitched = true
         }
         var slotsReset = false
-        if (judgeProvider == sourceKey) {
+        if (matchesGroup(judgeProvider)) {
             judgeProvider = BotStore.SLOT_PROVIDER_INHERIT
             slotsReset = true
         }
-        if (summaryProvider == sourceKey) {
+        if (matchesGroup(summaryProvider)) {
             summaryProvider = BotStore.SLOT_PROVIDER_INHERIT
             slotsReset = true
         }
-        if (searchLlmProvider == sourceKey) {
+        if (matchesGroup(searchLlmProvider)) {
             searchLlmProvider = BotStore.SLOT_PROVIDER_INHERIT
             slotsReset = true
         }
-        if (visionProvider == sourceKey) {
+        if (matchesGroup(visionProvider)) {
             visionProvider = BotStore.SLOT_PROVIDER_INHERIT
             slotsReset = true
         }
-        if (!nextHttp) {
-            sheetFor = ""
-            models = emptyList()
-            verifyDetail = ""
-            verifyOpen = false
-        }
-        val closedLabel = llmProviderLabel(sourceKey)
+        val closedLabel = sourceGroupLabel(sourceGroup)
+        val newMainLabel = BotStore.sourceDisplayName(llmProvider, httpApis)
         val toast = when {
             mainSwitched && slotsReset ->
-                "已关闭「$closedLabel」，主回复来源已自动改为「${llmProviderLabel(llmProvider)}」，相关槽位已改回跟随主来源"
+                "已关闭「$closedLabel」，主回复来源已自动改为「$newMainLabel」，相关槽位已改回跟随主来源"
             mainSwitched ->
-                "已关闭「$closedLabel」，主回复来源已自动改为「${llmProviderLabel(llmProvider)}」"
+                "已关闭「$closedLabel」，主回复来源已自动改为「$newMainLabel」"
             slotsReset ->
                 "已关闭「$closedLabel」，相关槽位已改回跟随主来源"
             else ->
@@ -416,33 +381,24 @@ fun ModelConfigScreen(
         val snapLocalModel = localModel
         val snapLocalModelCodex = localModelCodex
         val snapLocalModelAgy = localModelAgy
-        val snapIsLocal = snapProvider != BotStore.DEFAULT_LLM_PROVIDER
-        val snapApi = api
-        val snapKey = key.trim()
-        val snapMainModel = mainModel
-        val snapVision = visionModel
-        val snapJudge = judgeModel
-        val snapSummary = summaryModel
-        val snapSearch = searchModel
         val snapWindow = contextWindow
         val snapWeb = webOn
         val snapPersonaStyle = personaStyle
         val snapAutoDecide = autoDecide
-        val snapEffort = effort
-        val snapSearchProvider = provider
+        val snapSearchProvider = searchProvider
         val snapSearchBase = searchBase
-        val snapSearchAuth = authWire(authMode, authName, authValue, provider)
+        val snapSearchAuth = authWire(authMode, authName, authValue, searchProvider)
         val snapSearchFields = searchFields
+        val snapApis = httpApis
 
         saving = true
         scope.launch {
             try {
-                // 保存（含 Keystore 加密、prefs 写盘、llm.json 合并写与 fsync）全放 IO 线程，避免卡主线程
                 val outcome = withContext(Dispatchers.IO) {
                     val wasPendingSync = ModelPrefs.isPendingRuntimeSync(ctx)
                     val before = ModelPrefs.snapshot(ctx)
                     val writeOk = ModelPrefs.save(
-                        ctx,
+                        ctx = ctx,
                         llmProvider = snapProvider,
                         enabledHttp = snapEnabledHttp,
                         enabledCodexLocal = snapEnabledCodex,
@@ -456,21 +412,19 @@ fun ModelConfigScreen(
                         localModelCodex = snapLocalModelCodex,
                         localModelAgy = snapLocalModelAgy,
                         localTimeoutSec = resolvedTimeout,
-                        api = snapApi, key = snapKey, model = snapMainModel, vision = snapVision,
-                        judge = snapJudge, summary = snapSummary, search = snapSearch,
-                        window = snapWindow, web = snapWeb, personaStyle = snapPersonaStyle,
-                        autoDecide = snapAutoDecide, effort = snapEffort,
-                        searchProvider = snapSearchProvider, searchBase = snapSearchBase,
+                        window = snapWindow,
+                        web = snapWeb,
+                        personaStyle = snapPersonaStyle,
+                        autoDecide = snapAutoDecide,
+                        searchProvider = snapSearchProvider,
+                        searchBase = snapSearchBase,
                         searchAuth = snapSearchAuth,
                         searchFields = snapSearchFields,
                     )
-                    val broken = ModelPrefs.readKeyState(ctx).broken
                     if (!writeOk) {
-                        SaveModelOutcome(ok = false, pushOk = false, keyBroken = broken, restarted = 0)
+                        SaveModelOutcome(ok = false, pushOk = false, restarted = 0)
                     } else {
                         val changed = ModelPrefs.snapshot(ctx) != before
-                        // 保存成功后保证同步到运行中的 Python（即使本次 prefs 快照相同也推一次），
-                        // 防止上次写 llm.json 失败后原样重试时运行时永久残留旧来源/额度。
                         val pushOk = if (BotHost.pythonReady) {
                             BotHost.pushRuntimeConfig(ctx)
                         } else {
@@ -478,15 +432,13 @@ fun ModelConfigScreen(
                         }
                         ModelPrefs.setPendingRuntimeSync(ctx, !pushOk)
                         val restarted = if (pushOk && (changed || wasPendingSync)) {
-                            // 全局配置：所有启用中的 bot 都要重连（Key / 模型名只在进程内存里，光重启不够）
                             BotRestarts.requestAllEnabled(ctx, "模型配置保存")
                         } else {
                             0
                         }
-                        SaveModelOutcome(ok = true, pushOk = pushOk, keyBroken = broken, restarted = restarted)
+                        SaveModelOutcome(ok = true, pushOk = pushOk, restarted = restarted)
                     }
                 }
-                keyBroken = outcome.keyBroken
                 if (!outcome.ok) {
                     AppToast.show("保存失败：写入 llm.json 失败，配置未同步，未触发重启")
                     return@launch
@@ -495,17 +447,17 @@ fun ModelConfigScreen(
                     AppToast.show("已保存文件，但同步运行时配置失败，请重试保存")
                     return@launch
                 }
-                val summaryToast = if (snapIsLocal) {
-                    "已保存 · 主回复 " + llmProviderLabel(snapProvider) +
-                        " · 超时 " + resolvedTimeout + " 秒" +
+                val mainName = BotStore.sourceDisplayName(snapProvider, snapApis)
+                val summaryToast = if (!BotStore.isHttpSource(snapProvider)) {
+                    "已保存 · 主回复 $mainName · 超时 ${resolvedTimeout} 秒" +
                         if (resolvedQuotaLimit > 0) " · 额度上限 ${resolvedQuotaLimit}%" else ""
                 } else {
-                    "已保存 · 主模型 " + snapMainModel.trim().ifBlank { "deepseek-chat" } +
-                        " · 窗口 " + snapWindow.trim().ifBlank { BotStore.DEFAULT_CONTEXT_WINDOW } +
+                    "已保存 · 主回复 $mainName · 窗口 " +
+                        snapWindow.trim().ifBlank { BotStore.DEFAULT_CONTEXT_WINDOW } +
                         (if (snapWeb) " · 联网开" else " · 联网关")
                 }
                 AppToast.show(
-                    summaryToast + if (outcome.restarted > 0) "，在重启 " + outcome.restarted + " 个 bot…" else ""
+                    summaryToast + if (outcome.restarted > 0) "，在重启 ${outcome.restarted} 个 bot…" else ""
                 )
             } finally {
                 saving = false
@@ -513,704 +465,718 @@ fun ModelConfigScreen(
         }
     }
 
-    /** 验证思考强度：用当前配置发一次最小请求（留空也照发，那就是平台默认行为）。 */
-    fun runVerify() {
-        if (!httpActive) {
-            AppToast.show("未启用 HTTP API，不支持验证 HTTP 思考强度")
-            return
-        }
-        if (api.isBlank() || key.isBlank()) {
-            AppToast.show("先填「接口地址」和「API Key」，再验证思考强度")
-            return
-        }
-        if (effort.isBlank()) AppToast.show("未设思考强度，本次按平台默认验")
-        verifyBusy = true
-        verifyDetail = ""
-        verifyOpen = false
-        scope.launch {
-            val raw = withContext(Dispatchers.IO) {
-                BotHost.verifyReasoning(
-                    ctx, api.trim(), key.trim(),
-                    mainModel.trim().ifBlank { "deepseek-chat" }, effort.trim(),
-                )
-            }
-            val o = runCatching { JSONObject(raw) }.getOrNull()
-            verifyBusy = false
-            if (!httpActive) return@launch
-            AppToast.show(
-                o?.optString("line").orEmpty().ifBlank { "未验出结果：接口一个结论都没回" }
-            )
-            verifyDetail = o?.optString("detail").orEmpty()
-        }
-    }
-
-    fun pick(name: String) {
-        when (sheetFor) {
-            "main" -> mainModel = name
-            "vision" -> visionModel = name
-            "judge" -> judgeModel = name
-            "summary" -> summaryModel = name
-            "search" -> searchModel = name
-        }
-        sheetFor = ""
-        AppToast.show("已填入「" + name + "」，点保存后落盘")
-    }
-
-    SecondaryPrefScaffold(
-        metrics = metrics,
-        title = "模型配置",
-        onBack = onBack,
+    // 内部双层 NavDisplay：主页面 + 新建/编辑 HTTP API 页
+    NavDisplay(
+        backStack = subStack,
+        effects = NavDisplayEffects(cornerClipRadius = rememberNavSystemCornerRadius()),
+        onBack = { if (subStack.size > 1) popSub() else onBack() },
     ) {
-        // ① 模型来源独立卡片：三路并存，各自独立开关 + 状态副标题 + 本地额度上限
-        val httpConfigured = api.isNotBlank() && (key.isNotBlank() || keyBroken)
-        val httpStatusSubtitle = if (httpConfigured) {
-            "已配置（${mainModel.trim().ifBlank { "deepseek-chat" }}）"
-        } else {
-            "未配置"
-        }
-        val parsedQuota = (localQuotaLimitPercent.trim().toIntOrNull()
-            ?: BotStore.DEFAULT_LOCAL_QUOTA_LIMIT_PERCENT)
-            .coerceIn(BotStore.MIN_LOCAL_QUOTA_LIMIT_PERCENT, BotStore.MAX_LOCAL_QUOTA_LIMIT_PERCENT)
+        entry<ModelConfigSub.Main>(swipeDismiss = NavSwipeDirection.None) {
+            SecondaryPrefScaffold(
+                metrics = metrics,
+                title = "模型配置",
+                onBack = onBack,
+            ) {
+                // ① 模型来源卡片：三路总开关 + 状态 + 模型拓展入口
+                val readyHttpCount = httpApis.count { item ->
+                    val st = httpKeyStates[item.id]
+                    item.api.isNotBlank() && (st?.plain?.isNotBlank() == true || st?.broken == true)
+                }
+                val httpStatusSubtitle = when {
+                    httpApis.isEmpty() -> "未配置（请先新建 HTTP API）"
+                    readyHttpCount == httpApis.size -> "已配置 ${httpApis.size} 个"
+                    else -> "共 ${httpApis.size} 个（${readyHttpCount} 个可用）"
+                }
 
-        PrefSection(title = "模型来源") {
-            PrefSwitchRow(
-                title = "HTTP API",
-                summary = httpStatusSubtitle,
-                checked = enabledHttp,
-                onCheckedChange = { toggleSource(BotStore.DEFAULT_LLM_PROVIDER, it) },
-            )
-            PrefDivider()
-            PrefSwitchRow(
-                title = "Codex 本地",
-                summary = codexStatusSubtitle,
-                checked = enabledCodexLocal,
-                onCheckedChange = { toggleSource(LocalCliRunner.PROVIDER_CODEX, it) },
-            )
-            PrefDivider()
-            PrefSwitchRow(
-                title = "Antigravity 本地",
-                summary = agyStatusSubtitle,
-                checked = enabledAgyLocal,
-                onCheckedChange = { toggleSource(LocalCliRunner.PROVIDER_AGY, it) },
-            )
-            PrefDivider()
-            PrefArrowRow(
-                title = "模型拓展",
-                summary = "查看安装、登录状态或测试连通",
-                icon = PanelIcons.Layers,
-                onClick = onOpenModelExtensions,
-            )
-            PrefDivider()
-            PrefBasicRow(
-                title = "本地额度上限",
-                summary = if (parsedQuota == 0) "当前不限（0%）"
-                else "5 小时窗口已用 ≥ ${parsedQuota}% 时不再调用",
-                endText = if (parsedQuota == 0) "不限" else "${parsedQuota}%",
-            )
-            PrefCardContent {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    PanelChip(
-                        text = "-10%",
-                        onClick = { adjustQuotaLimit(-10) },
+                PrefSection(title = "模型来源") {
+                    PrefSwitchRow(
+                        title = "HTTP API",
+                        summary = httpStatusSubtitle,
+                        checked = enabledHttp,
+                        onCheckedChange = { toggleSource(BotStore.DEFAULT_LLM_PROVIDER, it) },
                     )
-                    PanelEllipsisField(
-                        value = localQuotaLimitPercent,
-                        onValueChange = { v ->
-                            val digits = v.filter { it.isDigit() }.take(3)
-                            val clamped = digits.toIntOrNull()?.coerceIn(0, 100)?.toString() ?: ""
-                            localQuotaLimitPercent = if (digits.isEmpty()) "" else clamped
-                        },
-                        hint = "0",
-                        label = "上限比例（0~100%）",
-                        mono = false,
-                        modifier = Modifier.weight(1f),
+                    PrefDivider()
+                    PrefSwitchRow(
+                        title = "Codex 本地",
+                        summary = codexStatusSubtitle,
+                        checked = enabledCodexLocal,
+                        onCheckedChange = { toggleSource(LocalCliRunner.PROVIDER_CODEX, it) },
                     )
-                    PanelChip(
-                        text = "+10%",
-                        onClick = { adjustQuotaLimit(10) },
+                    PrefDivider()
+                    PrefSwitchRow(
+                        title = "Antigravity 本地",
+                        summary = agyStatusSubtitle,
+                        checked = enabledAgyLocal,
+                        onCheckedChange = { toggleSource(LocalCliRunner.PROVIDER_AGY, it) },
+                    )
+                    PrefDivider()
+                    PrefArrowRow(
+                        title = "模型拓展",
+                        summary = "查看安装、登录状态或测试连通",
+                        icon = PanelIcons.Layers,
+                        onClick = onOpenModelExtensions,
                     )
                 }
-            }
-            PrefNote(
-                text = "本地 CLI 调用前检查 5 小时窗口；已用超过该比例就不再调用（0 = 不限）",
-            )
-        }
 
-        // ② 来源分配：主回复来源 + 4 个槽位来源（判定 / 摘要 / 搜索-LLM / 识图）+ 本地 CLI 参数
-        val mainSourceLabels = enabledSourceKeys.map { llmProviderLabel(it) }
-        val mainSourceIndex = enabledSourceKeys.indexOf(llmProvider).coerceAtLeast(0)
-
-        val generalSlotKeys = buildList {
-            add(BotStore.SLOT_PROVIDER_INHERIT)
-            addAll(enabledSourceKeys)
-            add(BotStore.SLOT_PROVIDER_OFF)
-        }
-        val generalSlotLabels = generalSlotKeys.map { slotProviderLabel(it) }
-
-        val visionSlotKeys = buildList {
-            add(BotStore.SLOT_PROVIDER_INHERIT)
-            if (enabledHttp) add(BotStore.DEFAULT_LLM_PROVIDER)
-            add(BotStore.SLOT_PROVIDER_OFF)
-        }
-        val visionSlotLabels = visionSlotKeys.map { slotProviderLabel(it) }
-
-        PrefSection(title = "来源分配") {
-            PrefDropdownRow(
-                title = "主回复来源",
-                summary = llmProviderSummary(llmProvider),
-                items = mainSourceLabels,
-                selectedIndex = mainSourceIndex,
-                onSelectedIndexChange = { i ->
-                    val next = enabledSourceKeys[i]
-                    llmProvider = next
-                    AppToast.show("主回复来源已选「" + mainSourceLabels[i] + "」，点保存才落盘")
-                },
-            )
-            PrefDivider()
-            PrefDropdownRow(
-                title = "判定来源",
-                summary = slotProviderSummary(judgeProvider, llmProvider, allowLocal = true),
-                items = generalSlotLabels,
-                selectedIndex = generalSlotKeys.indexOf(judgeProvider).coerceAtLeast(0),
-                onSelectedIndexChange = { i ->
-                    judgeProvider = generalSlotKeys[i]
-                    AppToast.show("判定来源已选「" + generalSlotLabels[i] + "」，点保存才落盘")
-                },
-            )
-            PrefDropdownRow(
-                title = "摘要来源",
-                summary = slotProviderSummary(summaryProvider, llmProvider, allowLocal = true),
-                items = generalSlotLabels,
-                selectedIndex = generalSlotKeys.indexOf(summaryProvider).coerceAtLeast(0),
-                onSelectedIndexChange = { i ->
-                    summaryProvider = generalSlotKeys[i]
-                    AppToast.show("摘要来源已选「" + generalSlotLabels[i] + "」，点保存才落盘")
-                },
-            )
-            PrefDropdownRow(
-                title = "搜索-LLM 来源",
-                summary = slotProviderSummary(searchLlmProvider, llmProvider, allowLocal = true),
-                items = generalSlotLabels,
-                selectedIndex = generalSlotKeys.indexOf(searchLlmProvider).coerceAtLeast(0),
-                onSelectedIndexChange = { i ->
-                    searchLlmProvider = generalSlotKeys[i]
-                    AppToast.show("搜索-LLM 来源已选「" + generalSlotLabels[i] + "」，点保存才落盘")
-                },
-            )
-            PrefDropdownRow(
-                title = "识图来源",
-                summary = slotProviderSummary(visionProvider, llmProvider, allowLocal = false),
-                items = visionSlotLabels,
-                selectedIndex = visionSlotKeys.indexOf(visionProvider).coerceAtLeast(0),
-                onSelectedIndexChange = { i ->
-                    visionProvider = visionSlotKeys[i]
-                    AppToast.show("识图来源已选「" + visionSlotLabels[i] + "」，点保存才落盘")
-                },
-            )
-            if (anyLocalEnabled) {
-                PrefDivider()
-                PrefCardContent {
-                    PanelEllipsisField(
-                        value = localModelCodex,
-                        onValueChange = { localModelCodex = it },
-                        hint = "留空沿用「本地模型」或 CLI 默认",
-                        label = "Codex 本地模型",
-                        mono = false,
-                    )
-                    PanelEllipsisField(
-                        value = localModelAgy,
-                        onValueChange = { localModelAgy = it },
-                        hint = "留空沿用「本地模型」或 CLI 默认",
-                        label = "Antigravity 本地模型",
-                        mono = false,
-                    )
-                    PanelEllipsisField(
-                        value = localModel,
-                        onValueChange = { localModel = it },
-                        hint = "留空使用 CLI 默认",
-                        label = "本地模型（可选）",
-                        mono = false,
-                    )
-                    PanelEllipsisField(
-                        value = localTimeoutSec,
-                        onValueChange = { v -> localTimeoutSec = v.filter { it.isDigit() }.take(3) },
-                        hint = BotStore.DEFAULT_LOCAL_TIMEOUT_SEC.toString(),
-                        label = "本地超时时间（秒）",
-                        mono = false,
-                    )
-                }
-            }
-        }
-
-        // ③ HTTP 主模型（仅启用本地 CLI 且无槽位使用 HTTP 时折叠，不丢已填配置）
-        PrefSection(title = "主模型") {
-            if (!httpActive) {
-                PrefBasicRow(
-                    title = "HTTP 主模型",
-                    summary = "仅启用本地 CLI 时不适用，原有配置会保留",
-                    enabled = false,
-                )
-            } else {
-                if (!mainUsesHttp) {
-                    PrefNote(
-                        text = "当前主回复走「${llmProviderLabel(llmProvider)}」，此处主模型作为 HTTP 槽位留空时的回退值",
-                        color = PanelColors.primary,
-                        modifier = Modifier.padding(top = 12.dp),
-                    )
-                }
-                PrefCardContent {
-                    PanelEllipsisField(
-                        value = mainModel,
-                        onValueChange = { mainModel = it },
-                        hint = "deepseek-chat",
-                        mono = false,
-                    )
-                    PanelPillRow {
-                        PanelPrimaryButton(
-                            text = if (busy == "main") "读取中…" else "读取模型",
-                            modifier = Modifier.fillMaxWidth(),
-                            enabled = busy.isEmpty(),
-                            onClick = { readInto("main") },
+                // ② HTTP API 配置列表 + 新建按钮
+                PrefSection(title = "HTTP API 配置") {
+                    if (httpApis.isEmpty()) {
+                        PrefBasicRow(
+                            title = "还没有 HTTP API 配置",
+                            summary = "点下方「新建」添加一组接口地址、API Key 和模型",
                         )
-                    }
-                }
-            }
-        }
-
-        // ④ 接口：地址 + Key（未启用 HTTP API 且无槽位走 HTTP 时折叠，不丢已填 HTTP 配置）
-        PrefSection(title = "接口") {
-            if (!httpActive) {
-                PrefBasicRow(
-                    title = "接口地址与 API Key",
-                    summary = "仅启用本地 CLI 时不适用，原有配置会保留",
-                    enabled = false,
-                )
-            } else {
-                PrefCardContent {
-                    PanelEllipsisField(
-                        value = api,
-                        onValueChange = { api = it },
-                        hint = "https://api.deepseek.com",
-                        label = "接口地址",
-                    )
-                    PanelEllipsisField(
-                        value = key,
-                        onValueChange = { key = it },
-                        hint = "sk-…",
-                        secret = true,
-                        label = "API Key",
-                    )
-                }
-                if (keyBroken && key.isBlank()) {
-                    PrefNote(text = "原密钥暂时解不开，留空将保留原密文")
-                }
-            }
-        }
-
-        // ⑤ 四个槽位模型：识图 / 判定 / 摘要 / 搜索。兼容主回复本地但部分槽位显式 HTTP 的混合模式。
-        PrefSection(title = "其他模型") {
-            if (!httpActive) {
-                PrefBasicRow(
-                    title = "识图 / 判定 / 摘要 / 搜索模型",
-                    summary = "仅启用本地 CLI 时不适用，原有 HTTP 槽位配置会保留",
-                    enabled = false,
-                )
-            } else {
-                PrefCardContent {
-                    SlotBlock(
-                        title = "识图模型",
-                        help = slotModelHelp("留空则沿用主模型", visionEffProvider),
-                        value = visionModel,
-                        main = mainModel,
-                        busy = busy == "vision",
-                        anyBusy = busy.isNotEmpty(),
-                        onValueChange = { visionModel = it },
-                        onRead = { readInto("vision") },
-                    )
-                }
-                PrefDivider()
-                PrefCardContent {
-                    SlotBlock(
-                        title = "判定模型",
-                        help = slotModelHelp("留空则沿用主模型", judgeEffProvider),
-                        value = judgeModel,
-                        main = mainModel,
-                        busy = busy == "judge",
-                        anyBusy = busy.isNotEmpty(),
-                        onValueChange = { judgeModel = it },
-                        onRead = { readInto("judge") },
-                    )
-                }
-                PrefDivider()
-                PrefCardContent {
-                    SlotBlock(
-                        title = "摘要模型",
-                        help = slotModelHelp("留空则沿用主模型", summaryEffProvider),
-                        value = summaryModel,
-                        main = mainModel,
-                        busy = busy == "summary",
-                        anyBusy = busy.isNotEmpty(),
-                        onValueChange = { summaryModel = it },
-                        onRead = { readInto("summary") },
-                    )
-                }
-                PrefDivider()
-                PrefCardContent {
-                    SlotBlock(
-                        title = "搜索模型",
-                        help = slotModelHelp("留空则沿用主模型，#搜 / #读 转述靠它", searchEffProvider),
-                        value = searchModel,
-                        main = mainModel,
-                        busy = busy == "search",
-                        anyBusy = busy.isNotEmpty(),
-                        onValueChange = { searchModel = it },
-                        onRead = { readInto("search") },
-                    )
-                }
-            }
-        }
-
-        // ⑥ 思考强度：点一行 → 弹列表面板（未启用 HTTP API 时折叠）
-        PrefSection(title = "思考强度") {
-            if (!httpActive) {
-                PrefBasicRow(
-                    title = "思考强度与验证",
-                    summary = "仅启用本地 CLI 时不适用（仅 HTTP 接口支持）",
-                    enabled = false,
-                )
-            } else {
-                PrefDropdownRow(
-                    title = "取值",
-                    // 不指定 = 请求体里不带 reasoning_effort（用平台默认），右侧直接显示选中项
-                    summary = if (effortTrim.isEmpty()) "不带这个字段"
-                    else "发出去的是 " + effortTrim,
-                    items = EFFORT_ITEMS,
-                    selectedIndex = effortIndex,
-                    onSelectedIndexChange = { i ->
-                        verifyDetail = ""
-                        verifyOpen = false
-                        when {
-                            // 「自定义…」只是就地摊开输入框，不改当前值
-                            i == EFFORT_ITEMS.lastIndex -> {
-                                customOpen = true
-                                AppToast.show("各家取值不同，比如 default，填完点确定")
+                    } else {
+                        httpApis.forEachIndexed { index, item ->
+                            if (index > 0) PrefDivider()
+                            val st = httpKeyStates[item.id]
+                            val keySuffix = when {
+                                st?.broken == true -> " · 密钥异常"
+                                st?.plain.isNullOrBlank() -> " · 未填 Key"
+                                else -> ""
                             }
-                            i == 0 -> {
-                                customOpen = false
-                                effort = ""
-                                AppToast.show("选了不指定，请求里不带 reasoning_effort")
-                            }
-                            else -> {
-                                customOpen = false
-                                // 显示大写，存/发小写（协议要的就是小写）
-                                effort = effortWire(EFFORT_DISPLAYS[i - 1])
-                                AppToast.show(
-                                    "已选「" + EFFORT_DISPLAYS[i - 1] +
-                                        "」，发送值 " + effort + "，点保存才落盘"
-                                )
-                            }
+                            val modelPart = item.model.ifBlank { "未填模型" }
+                            val apiPart = item.api.ifBlank { "未填地址" }
+                            PrefArrowRow(
+                                title = item.name,
+                                summary = "$modelPart · $apiPart$keySuffix",
+                                onClick = { openHttpEdit(item.id) },
+                            )
                         }
-                    },
-                )
-                // 大写只用于显示：这里把真正会发出去的值写死给用户看，免得以为发了 Upper
-                PrefNote(
-                    text = if (effortTrim.isEmpty())
-                        "这次不带 reasoning_effort，按平台默认"
-                    else "这次发出去的是 " + effortTrim + "，大写只是显示",
-                    color = PanelColors.primary,
-                )
-                if (customShown) {
+                    }
+                    PrefDivider()
                     PrefCardContent {
-                        PanelEllipsisField(
-                            value = effort,
-                            onValueChange = { effort = it },
-                            hint = "填任意值，例如 default",
-                            label = "自定义思考强度",
-                            mono = false,
-                        )
-                        PanelChip(
-                            text = "确定",
-                            onClick = { customOpen = false },
-                        )
-                    }
-                }
-                PrefNote(
-                    text = "官方 DeepSeek 可选 None / Minimal / Low / Medium / High / " +
-                        "Xhigh / Ultra / Max",
-                )
-                PrefCardContent {
-                    PanelPillRow {
-                        PanelPrimaryButton(
-                            text = if (verifyBusy) "验证中…" else "验证思考强度",
-                            modifier = Modifier.fillMaxWidth(),
-                            enabled = !verifyBusy && busy.isEmpty(),
-                            onClick = { runVerify() },
-                        )
-                    }
-                    if (verifyDetail.isNotBlank()) {
-                        PanelChip(
-                            text = if (verifyOpen) "收起详情" else "展开详情",
-                            onClick = { verifyOpen = !verifyOpen },
-                        )
-                        if (verifyOpen) {
-                            Text(
-                                text = verifyDetail,
-                                fontSize = 12.sp,
-                                fontFamily = FontFamily.Monospace,
-                                color = PanelColors.onSurfaceVariantSummary,
+                        PanelPillRow {
+                            PanelIconPillButton(
+                                text = "新建",
+                                icon = MiuixIcons.Add,
+                                modifier = Modifier.fillMaxWidth(),
+                                onClick = { openHttpEdit(null) },
                             )
                         }
                     }
                 }
-            }
-        }
 
-        // ⑤ 上下文窗口（token）：与思考强度同一套「点一行 → 弹列表」样式
-        val winPreset = WINDOW_PRESETS.indexOfFirst { it.second == contextWindow.trim() }
-        val winCustomShown = windowCustom || winPreset < 0
-        PrefSection(title = "上下文窗口") {
-            PrefDropdownRow(
-                title = "取值",
-                summary = if (winCustomShown)
-                    "自定义 " + contextWindow.trim().ifBlank { BotStore.DEFAULT_CONTEXT_WINDOW }
-                else "现在 " + WINDOW_PRESETS[winPreset].first +
-                    " · " + WINDOW_PRESETS[winPreset].second,
-                items = WINDOW_ITEMS,
-                selectedIndex = if (winCustomShown) WINDOW_ITEMS.lastIndex else winPreset,
-                onSelectedIndexChange = { i ->
-                    if (i == WINDOW_ITEMS.lastIndex) {
-                        windowCustom = true
-                        AppToast.show("各家上限不同，64K~1M 常见，填完点保存")
+                // ③ 来源分配：主回复 + 4 个槽位（HTTP 按各个配置名字列出；识图不给本地选项）
+                val mainSourceLabels = enabledSourceKeys.map { BotStore.sourceDisplayName(it, httpApis) }
+                val mainSourceIndex = enabledSourceKeys.indexOf(llmProvider).coerceAtLeast(0)
+
+                val generalSlotKeys = buildList {
+                    add(BotStore.SLOT_PROVIDER_INHERIT)
+                    addAll(enabledSourceKeys)
+                    add(BotStore.SLOT_PROVIDER_OFF)
+                }
+                val generalSlotLabels = generalSlotKeys.map { slotProviderLabel(it, httpApis) }
+
+                val visionSlotKeys = buildList {
+                    add(BotStore.SLOT_PROVIDER_INHERIT)
+                    if (enabledHttp) {
+                        httpApis.forEach { add(BotStore.httpSourceValue(it.id)) }
+                    }
+                    add(BotStore.SLOT_PROVIDER_OFF)
+                }
+                val visionSlotLabels = visionSlotKeys.map { slotProviderLabel(it, httpApis) }
+
+                PrefSection(title = "来源分配") {
+                    if (enabledSourceKeys.isEmpty()) {
+                        PrefBasicRow(
+                            title = "主回复来源",
+                            summary = "暂无可用来源：请先新建 HTTP API 或启用本地来源",
+                            enabled = false,
+                        )
                     } else {
-                        windowCustom = false
-                        contextWindow = WINDOW_PRESETS[i].second
-                        AppToast.show(
-                            "已选「" + WINDOW_PRESETS[i].first + "」，" +
-                                WINDOW_PRESETS[i].second + " tokens，点保存才落盘"
+                        PrefDropdownRow(
+                            title = "主回复来源",
+                            summary = mainSourceSummary(llmProvider, httpApis),
+                            items = mainSourceLabels,
+                            selectedIndex = mainSourceIndex,
+                            onSelectedIndexChange = { i ->
+                                llmProvider = enabledSourceKeys[i]
+                                AppToast.show("主回复来源已选「${mainSourceLabels[i]}」，点保存才落盘")
+                            },
                         )
                     }
-                },
-            )
-            if (winCustomShown) {
-                PrefCardContent {
-                    PanelEllipsisField(
-                        value = contextWindow,
-                        onValueChange = { contextWindow = it },
-                        hint = BotStore.DEFAULT_CONTEXT_WINDOW,
-                        mono = false,
+                    PrefDivider()
+                    PrefDropdownRow(
+                        title = "判定来源",
+                        summary = slotProviderSummary(judgeProvider, llmProvider, allowLocal = true, httpApis),
+                        items = generalSlotLabels,
+                        selectedIndex = generalSlotKeys.indexOf(judgeProvider).coerceAtLeast(0),
+                        onSelectedIndexChange = { i ->
+                            judgeProvider = generalSlotKeys[i]
+                            AppToast.show("判定来源已选「${generalSlotLabels[i]}」，点保存才落盘")
+                        },
                     )
-                    PanelChip(text = "确定", onClick = { windowCustom = false })
+                    PrefDropdownRow(
+                        title = "摘要来源",
+                        summary = slotProviderSummary(summaryProvider, llmProvider, allowLocal = true, httpApis),
+                        items = generalSlotLabels,
+                        selectedIndex = generalSlotKeys.indexOf(summaryProvider).coerceAtLeast(0),
+                        onSelectedIndexChange = { i ->
+                            summaryProvider = generalSlotKeys[i]
+                            AppToast.show("摘要来源已选「${generalSlotLabels[i]}」，点保存才落盘")
+                        },
+                    )
+                    PrefDropdownRow(
+                        title = "搜索-LLM 来源",
+                        summary = slotProviderSummary(searchLlmProvider, llmProvider, allowLocal = true, httpApis),
+                        items = generalSlotLabels,
+                        selectedIndex = generalSlotKeys.indexOf(searchLlmProvider).coerceAtLeast(0),
+                        onSelectedIndexChange = { i ->
+                            searchLlmProvider = generalSlotKeys[i]
+                            AppToast.show("搜索-LLM 来源已选「${generalSlotLabels[i]}」，点保存才落盘")
+                        },
+                    )
+                    PrefDropdownRow(
+                        title = "识图来源",
+                        summary = slotProviderSummary(visionProvider, llmProvider, allowLocal = false, httpApis),
+                        items = visionSlotLabels,
+                        selectedIndex = visionSlotKeys.indexOf(visionProvider).coerceAtLeast(0),
+                        onSelectedIndexChange = { i ->
+                            visionProvider = visionSlotKeys[i]
+                            AppToast.show("识图来源已选「${visionSlotLabels[i]}」，点保存才落盘")
+                        },
+                    )
                 }
-            }
-            val win = contextWindow.trim().toLongOrNull()
-                ?: BotStore.DEFAULT_CONTEXT_WINDOW.toLong()
-            PrefNote(
-                text = "单位 token，默认 131072（128K）。估到 " + (win * 75 / 100) +
-                    " tokens 才压旧对话，填大了也不多花钱。",
-            )
-        }
 
-        // ⑥ 联网：搜索后端可换（DeepSeek 官方 / SearXNG / 自定义 JSON / 关）
-        PrefSection(title = "联网搜索") {
-            PrefSwitchRow(
-                title = "联网搜索",
-                summary = if (webOn) "开启 · #搜 / #读 和自动搜索都能用"
-                else "关闭就完全不出网",
-                checked = webOn,
-                onCheckedChange = { webOn = it },
-            )
-            // 搜索服务：与「思考强度」同一个弹出列表样式
-            PrefDropdownRow(
-                title = "搜索服务",
-                summary = providerLabel(provider) +
-                    if (provider == "deepseek") " · 用主模型 Key 调 /v1/tools"
-                    else if (provider == "off") "" else " · " +
-                        searchBase.ifBlank { "还未填地址" },
-                items = PROVIDER_LABELS,
-                selectedIndex = PROVIDERS.indexOf(provider).coerceAtLeast(0),
-                onSelectedIndexChange = { i ->
-                    provider = PROVIDERS[i]
-                    AppToast.show("搜索服务已选「" + PROVIDER_LABELS[i] + "」，点保存才落盘")
-                },
-            )
-            if (provider == "searxng" || provider == "custom") {
-                PrefCardContent {
-                    PanelEllipsisField(
-                        value = searchBase,
-                        onValueChange = { searchBase = it },
-                        hint = if (provider == "searxng") "https://searx.example.com"
-                        else "https://api.example.com/search?q={query}",
-                        label = "搜索地址",
-                        mono = true,
+                // ④ 本地模型设置：Codex / Antigravity 专用模型、超时、5 小时额度上限
+                val parsedQuota = (localQuotaLimitPercent.trim().toIntOrNull()
+                    ?: BotStore.DEFAULT_LOCAL_QUOTA_LIMIT_PERCENT)
+                    .coerceIn(BotStore.MIN_LOCAL_QUOTA_LIMIT_PERCENT, BotStore.MAX_LOCAL_QUOTA_LIMIT_PERCENT)
+
+                PrefSection(title = "本地模型设置") {
+                    if (!anyLocalEnabled) {
+                        PrefBasicRow(
+                            title = "本地 CLI 参数",
+                            summary = "未启用 Codex 或 Antigravity 本地来源，启用后可在此配置模型、超时与额度上限",
+                            enabled = false,
+                        )
+                    } else {
+                        PrefCardContent {
+                            PanelEllipsisField(
+                                value = localModelCodex,
+                                onValueChange = { localModelCodex = it },
+                                hint = "留空使用 CLI 默认",
+                                label = "Codex 本地模型",
+                                mono = false,
+                            )
+                            PanelEllipsisField(
+                                value = localModelAgy,
+                                onValueChange = { localModelAgy = it },
+                                hint = "留空使用 CLI 默认",
+                                label = "Antigravity 本地模型",
+                                mono = false,
+                            )
+                            PanelEllipsisField(
+                                value = localTimeoutSec,
+                                onValueChange = { v -> localTimeoutSec = v.filter { it.isDigit() }.take(3) },
+                                hint = BotStore.DEFAULT_LOCAL_TIMEOUT_SEC.toString(),
+                                label = "本地超时时间（秒）",
+                                mono = false,
+                            )
+                        }
+                        PrefDivider()
+                        PrefBasicRow(
+                            title = "本地额度上限",
+                            summary = if (parsedQuota == 0) "当前不限（0%）"
+                            else "5 小时窗口已用 ≥ ${parsedQuota}% 时不再调用",
+                            endText = if (parsedQuota == 0) "不限" else "${parsedQuota}%",
+                        )
+                        PrefCardContent {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                PanelChip(text = "-10%", onClick = { adjustQuotaLimit(-10) })
+                                PanelEllipsisField(
+                                    value = localQuotaLimitPercent,
+                                    onValueChange = { v ->
+                                        val digits = v.filter { it.isDigit() }.take(3)
+                                        val clamped = digits.toIntOrNull()?.coerceIn(0, 100)?.toString() ?: ""
+                                        localQuotaLimitPercent = if (digits.isEmpty()) "" else clamped
+                                    },
+                                    hint = "0",
+                                    label = "上限比例（0~100%）",
+                                    mono = false,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                PanelChip(text = "+10%", onClick = { adjustQuotaLimit(10) })
+                            }
+                        }
+                        PrefNote(
+                            text = "本地 CLI 调用前检查 5 小时窗口；已用超过该比例就不再调用（0 = 不限）",
+                        )
+                    }
+                }
+
+                // ⑤ 上下文窗口（token）
+                val winPreset = WINDOW_PRESETS.indexOfFirst { it.second == contextWindow.trim() }
+                val winCustomShown = windowCustom || winPreset < 0
+                PrefSection(title = "上下文窗口") {
+                    PrefDropdownRow(
+                        title = "取值",
+                        summary = if (winCustomShown)
+                            "自定义 " + contextWindow.trim().ifBlank { BotStore.DEFAULT_CONTEXT_WINDOW }
+                        else "现在 " + WINDOW_PRESETS[winPreset].first +
+                            " · " + WINDOW_PRESETS[winPreset].second,
+                        items = WINDOW_ITEMS,
+                        selectedIndex = if (winCustomShown) WINDOW_ITEMS.lastIndex else winPreset,
+                        onSelectedIndexChange = { i ->
+                            if (i == WINDOW_ITEMS.lastIndex) {
+                                windowCustom = true
+                                AppToast.show("各家上限不同，64K~1M 常见，填完点保存")
+                            } else {
+                                windowCustom = false
+                                contextWindow = WINDOW_PRESETS[i].second
+                                AppToast.show(
+                                    "已选「" + WINDOW_PRESETS[i].first + "」，" +
+                                        WINDOW_PRESETS[i].second + " tokens，点保存才落盘"
+                                )
+                            }
+                        },
+                    )
+                    if (winCustomShown) {
+                        PrefCardContent {
+                            PanelEllipsisField(
+                                value = contextWindow,
+                                onValueChange = { contextWindow = it },
+                                hint = BotStore.DEFAULT_CONTEXT_WINDOW,
+                                mono = false,
+                            )
+                            PanelChip(text = "确定", onClick = { windowCustom = false })
+                        }
+                    }
+                    val win = contextWindow.trim().toLongOrNull()
+                        ?: BotStore.DEFAULT_CONTEXT_WINDOW.toLong()
+                    PrefNote(
+                        text = "单位 token，默认 131072（128K）。估到 " + (win * 75 / 100) +
+                            " tokens 才压旧对话，填大了也不多花钱。",
                     )
                 }
-                PrefDropdownRow(
-                    title = "鉴权",
-                    summary = AUTH_LABELS[AUTH_MODES.indexOf(authModeCoerced(authMode, provider))],
-                    items = AUTH_LABELS,
-                    selectedIndex = AUTH_MODES.indexOf(authModeCoerced(authMode, provider))
-                        .coerceAtLeast(0),
-                    onSelectedIndexChange = { i ->
-                        authMode = AUTH_MODES[i]
-                        AppToast.show("鉴权已选「" + AUTH_LABELS[i] + "」，点保存才落盘")
+
+                // ⑥ 联网搜索
+                PrefSection(title = "联网搜索") {
+                    PrefSwitchRow(
+                        title = "联网搜索",
+                        summary = if (webOn) "开启 · #搜 / #读 和自动搜索都能用"
+                        else "关闭就完全不出网",
+                        checked = webOn,
+                        onCheckedChange = { webOn = it },
+                    )
+                    PrefDropdownRow(
+                        title = "搜索服务",
+                        summary = providerLabel(searchProvider) +
+                            if (searchProvider == "deepseek") " · 用当前 HTTP API Key 调 /v1/tools"
+                            else if (searchProvider == "off") "" else " · " +
+                                searchBase.ifBlank { "还未填地址" },
+                        items = PROVIDER_LABELS,
+                        selectedIndex = PROVIDERS.indexOf(searchProvider).coerceAtLeast(0),
+                        onSelectedIndexChange = { i ->
+                            searchProvider = PROVIDERS[i]
+                            AppToast.show("搜索服务已选「" + PROVIDER_LABELS[i] + "」，点保存才落盘")
+                        },
+                    )
+                    if (searchProvider == "searxng" || searchProvider == "custom") {
+                        PrefCardContent {
+                            PanelEllipsisField(
+                                value = searchBase,
+                                onValueChange = { searchBase = it },
+                                hint = if (searchProvider == "searxng") "https://searx.example.com"
+                                else "https://api.example.com/search?q={query}",
+                                label = "搜索地址",
+                                mono = true,
+                            )
+                        }
+                        PrefDropdownRow(
+                            title = "鉴权",
+                            summary = AUTH_LABELS[AUTH_MODES.indexOf(authModeCoerced(authMode, searchProvider))],
+                            items = AUTH_LABELS,
+                            selectedIndex = AUTH_MODES.indexOf(authModeCoerced(authMode, searchProvider))
+                                .coerceAtLeast(0),
+                            onSelectedIndexChange = { i ->
+                                authMode = AUTH_MODES[i]
+                                AppToast.show("鉴权已选「" + AUTH_LABELS[i] + "」，点保存才落盘")
+                            },
+                        )
+                        if (authModeCoerced(authMode, searchProvider) == "header") {
+                            PrefCardContent {
+                                PanelEllipsisField(
+                                    value = authName, onValueChange = { authName = it },
+                                    hint = "X-API-Key", label = "Header 名", mono = true,
+                                )
+                                PanelEllipsisField(
+                                    value = authValue, onValueChange = { authValue = it },
+                                    hint = "值，不进日志", label = "Header 值", secret = true,
+                                )
+                            }
+                        }
+                    }
+                    if (searchProvider == "custom") {
+                        PrefCardContent {
+                            PanelEllipsisField(
+                                value = searchFields,
+                                onValueChange = { searchFields = it },
+                                hint = "results[].title,url,summary",
+                                label = "结果字段路径",
+                                mono = true,
+                            )
+                        }
+                    }
+                    PrefDivider()
+                    PrefSwitchRow(
+                        title = "模型自己判断是否需要",
+                        summary = if (autoDecide)
+                            "开启 · 拿不准就先搜再答，最多 5 次"
+                        else "关闭 · 只有 #搜 / #读 和几个触发词才联网",
+                        checked = autoDecide,
+                        onCheckedChange = { autoDecide = it },
+                    )
+                    PrefSwitchRow(
+                        title = "搜索结果人设化回答",
+                        summary = if (personaStyle)
+                            "开启 · 搜完按人格说一段，最多带 1 条链接"
+                        else "关闭 · 原始列表，标题摘要加链接逐条贴",
+                        checked = personaStyle,
+                        onCheckedChange = { personaStyle = it },
+                    )
+                    PrefNote(
+                        text = "不用打前缀：拿不准它就自己搜。" +
+                            "#搜 / #读 只有主人能用。" +
+                            "中转站一般没有 /v1/tools，改用 SearXNG 或自定义。" +
+                            "#读 只有 DeepSeek 官方能抓。",
+                    )
+                }
+
+                // ⑦ 保存按钮
+                PanelPrimaryButton(
+                    text = when {
+                        !configLoaded -> "加载中…"
+                        saving -> "保存中…"
+                        else -> "保存"
                     },
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = configLoaded && !saving,
+                    onClick = { save() },
                 )
-                if (authModeCoerced(authMode, provider) == "header") {
-                    PrefCardContent {
-                        PanelEllipsisField(
-                            value = authName, onValueChange = { authName = it },
-                            hint = "X-API-Key", label = "Header 名", mono = true,
-                        )
-                        PanelEllipsisField(
-                            value = authValue, onValueChange = { authValue = it },
-                            hint = "值，不进日志", label = "Header 值", secret = true,
-                        )
-                    }
-                }
+                PrefFooterHint(text = "HTTP API 列表项保存即生效；来源开关与分配改完点保存才生效。")
             }
-            if (provider == "custom") {
-                PrefCardContent {
-                    PanelEllipsisField(
-                        value = searchFields,
-                        onValueChange = { searchFields = it },
-                        hint = "results[].title,url,summary",
-                        label = "结果字段路径",
-                        mono = true,
-                    )
-                }
-            }
-            PrefDivider()
-            PrefSwitchRow(
-                title = "模型自己判断是否需要",
-                summary = if (autoDecide)
-                    "开启 · 拿不准就先搜再答，最多 5 次"
-                else "关闭 · 只有 #搜 / #读 和几个触发词才联网",
-                checked = autoDecide,
-                onCheckedChange = { autoDecide = it },
-            )
-            PrefSwitchRow(
-                title = "搜索结果人设化回答",
-                summary = if (personaStyle)
-                    "开启 · 搜完按人格说一段，最多带 1 条链接"
-                else "关闭 · 原始列表，标题摘要加链接逐条贴",
-                checked = personaStyle,
-                onCheckedChange = { personaStyle = it },
-            )
-            PrefNote(
-                text = "不用打前缀：拿不准它就自己搜。" +
-                    "#搜 / #读 只有主人能用。" +
-                    "中转站一般没有 /v1/tools，改用 SearXNG 或自定义。" +
-                    "#读 只有 DeepSeek 官方能抓。" +
-                    "DeepSeek 官方计费：按 token 计费。",
-            )
         }
 
-        // ⑦ 保存：只在这里落盘（先读取后保存的顺序也成立）。
-        //    按钮自己就有软底，不再给它套一层卡。
-        PanelPrimaryButton(
-            text = when {
-                !configLoaded -> "加载中…"
-                saving -> "保存中…"
-                else -> "保存"
-            },
-            modifier = Modifier.fillMaxWidth(),
-            enabled = configLoaded && !saving,
-            onClick = { save() },
-        )
-        PrefFooterHint(text = "这一页改完点保存才生效，没保存的不算。")
+        // 新建 / 编辑单个 HTTP API 子页（只有：名字 / 接口地址 / API Key / 模型 + 读取模型 → 保存 / 删除）
+        entry<ModelConfigSub.HttpApiEdit>(swipeDismiss = NavSwipeDirection.LeftToRight) { route ->
+            PredictiveBackGate(canPop = subStack.size > 1) { popSub() }
+            HttpApiEditScreen(
+                metrics = metrics,
+                editId = route.editId,
+                draftProvider = llmProvider,
+                draftJudgeProvider = judgeProvider,
+                draftSummaryProvider = summaryProvider,
+                draftSearchLlmProvider = searchLlmProvider,
+                draftVisionProvider = visionProvider,
+                onChanged = {
+                    httpApisRev++
+                    popSub()
+                },
+                onBack = { popSub() },
+            )
+        }
     }
-
-    // 底部选择卡片：miuix 的 WindowBottomSheet（motion = SheetMotion.Glass）+ miuix 的 BasicComponent 行
-    // 常驻组合、靠 show 开关：退出动画要留在组合里才播得完（material3 的 if 包法会直接抽掉）
-    ModelPickSheet(
-        show = httpActive && sheetFor.isNotBlank(),
-        title = when (sheetFor) {
-            "vision" -> "选择识图模型"
-            "judge" -> "选择判定模型"
-            "summary" -> "选择摘要模型"
-            "search" -> "选择搜索模型"
-            else -> "选择主模型"
-        },
-        models = models,
-        current = when (sheetFor) {
-            "vision" -> visionModel
-            "judge" -> judgeModel
-            "summary" -> summaryModel
-            "search" -> searchModel
-            else -> mainModel
-        },
-        onPick = { pick(it) },
-        onDismiss = { sheetFor = "" },
-    )
 }
 
 /**
- * 一个模型槽位（识图 / 判定 / 摘要 / 搜索）在「其他模型」卡里的一段：小标签 + 输入框 +
- * 「当前 → 实际使用」+ 留空说明 + 读取模型。
- *
- * 四个槽位版式完全一致，只有标题与说明不同，所以共用这一个 composable —— 段内**不再套卡**，
- * 段落之间靠 [SlotDivider] 分隔。
- * 「实际使用」那一行就是 Python 侧 _conf_for 的回退结果：留空 → 主模型。
+ * 新建 / 编辑单个 HTTP API 配置界面：
+ * 只有 4 个字段（名字 / 接口地址 / API Key / 模型）+「读取模型」按钮 +「保存」（编辑态另带「删除」）。
  */
 @Composable
-private fun SlotBlock(
-    title: String,
-    help: String,
-    value: String,
-    main: String,
-    busy: Boolean,
-    anyBusy: Boolean,
-    onValueChange: (String) -> Unit,
-    onRead: () -> Unit,
+private fun HttpApiEditScreen(
+    metrics: Metrics,
+    editId: String?,
+    draftProvider: String,
+    draftJudgeProvider: String,
+    draftSummaryProvider: String,
+    draftSearchLlmProvider: String,
+    draftVisionProvider: String,
+    onChanged: () -> Unit,
+    onBack: () -> Unit,
 ) {
-    val cur = value.trim()
-    val actual = cur.ifBlank { main.trim().ifBlank { "deepseek-chat" } }
-    Text(
-        text = title,
-        fontSize = PanelTokens.SummarySize,
-        fontWeight = FontWeight(550),
-        color = PanelColors.onSurfaceVariantSummary,
-        modifier = Modifier.padding(start = 4.dp),
-    )
-    PanelEllipsisField(
-        value = value,
-        onValueChange = onValueChange,
-        hint = "留空跟主模型",
-        mono = false,
-    )
-    Text(
-        text = "填的是 " + cur.ifBlank { "空着" } + " → 实际用 " + actual,
-        fontSize = PanelTokens.SummarySize,
-        color = PanelColors.primary,
-        modifier = Modifier.padding(start = 4.dp),
-    )
-    Text(
-        text = help,
-        fontSize = PanelTokens.SummarySize,
-        color = PanelColors.onSurfaceVariantSummary,
-        modifier = Modifier.padding(start = 4.dp),
-    )
-    PanelPillRow(modifier = Modifier.padding(top = 4.dp)) {
-        PanelPrimaryButton(
-            text = if (busy) "读取中…" else "读取模型",
-            modifier = Modifier.fillMaxWidth(),
-            enabled = !anyBusy,
-            onClick = onRead,
-        )
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val isEdit = editId != null
+
+    var targetId by remember(editId) { mutableStateOf(editId.orEmpty()) }
+    var name by remember(editId) { mutableStateOf("") }
+    var api by remember(editId) { mutableStateOf("") }
+    var key by remember(editId) { mutableStateOf("") }
+    var keyBroken by remember(editId) { mutableStateOf(false) }
+    var model by remember(editId) { mutableStateOf("") }
+    var loaded by remember(editId) { mutableStateOf(false) }
+    var saving by remember(editId) { mutableStateOf(false) }
+
+    var fetchingModels by remember(editId) { mutableStateOf(false) }
+    var models by remember(editId) { mutableStateOf<List<String>>(emptyList()) }
+    var showModelSheet by remember(editId) { mutableStateOf(false) }
+
+    var showDeleteConfirm by remember(editId) { mutableStateOf(false) }
+    var deleteBlockedRefs by remember(editId) { mutableStateOf<List<String>>(emptyList()) }
+
+    LaunchedEffect(editId) {
+        val init = withContext(Dispatchers.IO) {
+            val all = BotStore.loadHttpApis(ctx)
+            if (editId != null) {
+                val hit = all.firstOrNull { it.id == editId }
+                val ks = BotStore.readHttpApiKeyState(ctx, editId)
+                Triple(
+                    hit ?: HttpApiConfig(editId, editId, "", ""),
+                    ks,
+                    true,
+                )
+            } else {
+                val nextId = BotStore.nextHttpApiId(all)
+                val nextName = BotStore.nextHttpApiName(all)
+                Triple(
+                    HttpApiConfig(nextId, nextName, "", ""),
+                    SecureStore.PrefState("", false),
+                    false,
+                )
+            }
+        }
+        targetId = init.first.id
+        name = init.first.name
+        api = init.first.api
+        model = init.first.model
+        key = init.second.plain
+        keyBroken = init.second.broken
+        loaded = true
     }
+
+    fun fetchModels() {
+        if (api.isBlank() || key.isBlank()) {
+            AppToast.show("先填「接口地址」和「API Key」，再读取模型")
+            return
+        }
+        fetchingModels = true
+        scope.launch {
+            val out = withContext(Dispatchers.IO) { ModelCatalog.fetch(api, key) }
+            fetchingModels = false
+            if (out.ok) {
+                models = out.models
+                showModelSheet = true
+            } else {
+                models = emptyList()
+                showModelSheet = false
+                AppToast.show("没读到模型：${out.error}，地址和 Key 再核一遍")
+            }
+        }
+    }
+
+    fun saveItem() {
+        if (!loaded || saving) return
+        val cleanName = name.trim()
+        val cleanApi = api.trim()
+        val cleanKey = key.trim()
+        val cleanModel = model.trim()
+        if (cleanName.isBlank()) {
+            AppToast.show("请填写配置名称")
+            return
+        }
+        if (cleanApi.isBlank()) {
+            AppToast.show("请填写接口地址")
+            return
+        }
+        saving = true
+        scope.launch {
+            try {
+                val (ok, restarted) = withContext(Dispatchers.IO) {
+                    val savedOk = BotStore.upsertHttpApi(
+                        ctx,
+                        HttpApiConfig(
+                            id = targetId,
+                            name = cleanName,
+                            api = cleanApi,
+                            model = cleanModel.ifBlank { "deepseek-chat" },
+                        ),
+                        key = cleanKey,
+                    )
+                    if (!savedOk) {
+                        false to 0
+                    } else {
+                        if (BotHost.pythonReady) {
+                            BotHost.pushRuntimeConfig(ctx)
+                        }
+                        val r = BotRestarts.requestAllEnabled(ctx, "HTTP API 配置保存")
+                        true to r
+                    }
+                }
+                if (!ok) {
+                    AppToast.show("保存失败，请重试")
+                } else {
+                    AppToast.show(
+                        "已保存「$cleanName」" + if (restarted > 0) "，在重启 $restarted 个 bot…" else ""
+                    )
+                    onChanged()
+                }
+            } finally {
+                saving = false
+            }
+        }
+    }
+
+    fun tryDelete() {
+        if (!loaded || saving || !isEdit) return
+        scope.launch {
+            val refs = withContext(Dispatchers.IO) {
+                val saved = BotStore.readEffectiveLocalConfig(ctx)
+                val refsSaved = BotStore.httpApiReferences(ctx, targetId, saved)
+                // 同时检查主页面尚未保存的草稿引用，避免删掉当前正选中的来源
+                val draft = saved.copy(
+                    provider = draftProvider,
+                    judgeProvider = draftJudgeProvider,
+                    summaryProvider = draftSummaryProvider,
+                    searchLlmProvider = draftSearchLlmProvider,
+                    visionProvider = draftVisionProvider,
+                )
+                val refsDraft = BotStore.httpApiReferences(ctx, targetId, draft)
+                (refsSaved + refsDraft).distinct()
+            }
+            if (refs.isNotEmpty()) {
+                deleteBlockedRefs = refs
+            } else {
+                showDeleteConfirm = true
+            }
+        }
+    }
+
+    fun confirmDelete() {
+        showDeleteConfirm = false
+        saving = true
+        scope.launch {
+            try {
+                val ok = withContext(Dispatchers.IO) {
+                    val deleted = BotStore.deleteHttpApi(ctx, targetId)
+                    if (deleted && BotHost.pythonReady) {
+                        BotHost.pushRuntimeConfig(ctx)
+                    }
+                    deleted
+                }
+                if (ok) {
+                    AppToast.show("已删除「${name.ifBlank { targetId }}」")
+                    onChanged()
+                } else {
+                    AppToast.show("删除失败，请重试")
+                }
+            } finally {
+                saving = false
+            }
+        }
+    }
+
+    SecondaryPrefScaffold(
+        metrics = metrics,
+        title = if (isEdit) "编辑 HTTP API" else "新建 HTTP API",
+        subtitle = if (targetId.isNotBlank()) "ID：$targetId" else null,
+        onBack = onBack,
+    ) {
+        PrefSection {
+            PrefCardContent {
+                PanelEllipsisField(
+                    value = name,
+                    onValueChange = { name = it },
+                    hint = "如 HTTP API-1",
+                    label = "名字",
+                    mono = false,
+                )
+                PanelEllipsisField(
+                    value = api,
+                    onValueChange = { api = it },
+                    hint = "https://api.deepseek.com",
+                    label = "接口地址",
+                )
+                PanelEllipsisField(
+                    value = key,
+                    onValueChange = { key = it },
+                    hint = "sk-…",
+                    secret = true,
+                    label = "API Key",
+                )
+                if (keyBroken && key.isBlank()) {
+                    PrefNote(text = "原密钥暂时解不开，留空保存将保留原密文")
+                }
+                PanelEllipsisField(
+                    value = model,
+                    onValueChange = { model = it },
+                    hint = "deepseek-chat",
+                    label = "模型",
+                    mono = false,
+                )
+                PanelPillRow {
+                    PanelSecondaryButton(
+                        text = if (fetchingModels) "读取中…" else "读取模型",
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = loaded && !fetchingModels && !saving,
+                        onClick = { fetchModels() },
+                    )
+                }
+            }
+        }
+
+        PanelPillRow {
+            PanelPrimaryButton(
+                text = when {
+                    !loaded -> "加载中…"
+                    saving -> "保存中…"
+                    else -> "保存"
+                },
+                modifier = Modifier.weight(1f),
+                enabled = loaded && !saving,
+                onClick = { saveItem() },
+            )
+            if (isEdit) {
+                PanelDangerSolidButton(
+                    text = "删除",
+                    modifier = Modifier.weight(1f),
+                    enabled = loaded && !saving,
+                    onClick = { tryDelete() },
+                )
+            }
+        }
+    }
+
+    ModelPickSheet(
+        show = showModelSheet,
+        title = "选择模型",
+        models = models,
+        current = model,
+        onPick = { picked ->
+            model = picked
+            showModelSheet = false
+            AppToast.show("已填入「$picked」，点保存生效")
+        },
+        onDismiss = { showModelSheet = false },
+    )
+
+    PanelConfirmDialog(
+        show = showDeleteConfirm,
+        title = "删除 HTTP API",
+        body = "确定删除「${name.ifBlank { targetId }}」吗？对应的加密 API Key 也会一并删除。",
+        confirmLabel = "删除",
+        danger = true,
+        onConfirm = { confirmDelete() },
+        onDismiss = { showDeleteConfirm = false },
+    )
+
+    PanelConfirmDialog(
+        show = deleteBlockedRefs.isNotEmpty(),
+        title = "无法删除",
+        body = "「${name.ifBlank { targetId }}」正在被以下位置使用，请先切换为其他来源后再删除：\n" +
+            deleteBlockedRefs.joinToString("、"),
+        confirmLabel = "知道了",
+        danger = false,
+        onConfirm = { deleteBlockedRefs = emptyList() },
+        onDismiss = { deleteBlockedRefs = emptyList() },
+    )
 }
 
-/**
- * 从底部弹出的模型选择卡片。
- *
- * 用 miuix 的 WindowBottomSheet + [SheetMotion.Glass]（rc02 起这个参数才有）：进出、拖拽回落、
- * 遮罩淡入淡出全部是库里的预设，这里不自绘卡片形状 / 拖拽 / 遮罩。
- * 里面的候选行仍是 miuix 的 BasicComponent —— 与设置页同一个行样式。
- */
+/** 从底部弹出的模型选择卡片（miuix WindowBottomSheet + BasicComponent）。 */
 @Composable
 private fun ModelPickSheet(
     show: Boolean,
@@ -1250,21 +1216,6 @@ private fun ModelPickSheet(
     }
 }
 
-/**
- * 「思考强度」下拉的候选：第一项是默认（不发送该字段），最后一项是自定义输入。
- *
- * 列表是**显示**用的首字母大写；协议要小写（DeepSeek 官方大小写敏感，实测发 Low 会 422），
- * 所以选中后存的、发的都是小写发送值 —— llm.json 里也是小写，换平台看文件都清楚。
- * 「自定义…」里的字符串原样透传（大小写由用户负责，验证按钮会告诉他平台认不认）。
- */
-private val EFFORT_DISPLAYS = listOf("None", "Minimal", "Low", "Medium", "High", "Xhigh", "Ultra", "Max")
-
-/**
- * 上下文窗口的快捷胶囊：显示名 → 填进输入框的值（token）。
- *
- * 只是「帮用户少打字」，点完仍然可以自由输入 —— 不做区间校验、不锁定，
- * 因为各家模型的真实上限差别很大（64K 到 1M），这里给的是常见档位。
- */
 private val WINDOW_PRESETS = listOf(
     "64K" to "65536",
     "128K" to "131072",
@@ -1274,69 +1225,57 @@ private val WINDOW_PRESETS = listOf(
 )
 private val WINDOW_ITEMS = WINDOW_PRESETS.map { it.first } + listOf("自定义…")
 
-/** 模型来源（与 Python 侧 llm.json 的 provider 键一致）。 */
-private val LLM_PROVIDERS = listOf(
-    BotStore.DEFAULT_LLM_PROVIDER,
-    LocalCliRunner.PROVIDER_CODEX,
-    LocalCliRunner.PROVIDER_AGY,
-)
-private val LLM_PROVIDER_LABELS = listOf("HTTP API", "Codex 本地", "Antigravity 本地")
-
-private fun llmProviderLabel(p: String): String {
-    val i = LLM_PROVIDERS.indexOf(BotStore.normalizeLlmProvider(p))
-    return if (i >= 0) LLM_PROVIDER_LABELS[i] else LLM_PROVIDER_LABELS[0]
+private fun sourceGroupLabel(group: String): String = when (group) {
+    LocalCliRunner.PROVIDER_CODEX -> "Codex 本地"
+    LocalCliRunner.PROVIDER_AGY -> "Antigravity 本地"
+    else -> "HTTP API"
 }
 
-private fun llmProviderSummary(p: String): String = when (BotStore.normalizeLlmProvider(p)) {
-    LocalCliRunner.PROVIDER_CODEX -> "使用手机内本地 Codex CLI"
-    LocalCliRunner.PROVIDER_AGY -> "使用手机内本地 Antigravity CLI"
+private fun mainSourceSummary(source: String, apis: List<HttpApiConfig>): String = when {
+    source == LocalCliRunner.PROVIDER_CODEX -> "使用手机内本地 Codex CLI"
+    source == LocalCliRunner.PROVIDER_AGY -> "使用手机内本地 Antigravity CLI"
+    BotStore.isHttpSource(source) -> {
+        val hit = BotStore.findHttpApi(apis, source)
+        if (hit != null) "${hit.model.ifBlank { "deepseek-chat" }} · ${hit.api.ifBlank { "未填地址" }}"
+        else "使用 OpenAI 兼容 HTTP 接口"
+    }
     else -> "使用 OpenAI 兼容 HTTP 接口"
 }
 
-private fun slotProviderLabel(v: String): String = when (v) {
+private fun slotProviderLabel(v: String, apis: List<HttpApiConfig>): String = when (v) {
     BotStore.SLOT_PROVIDER_INHERIT -> "跟随主来源"
     BotStore.SLOT_PROVIDER_OFF -> "关闭"
-    else -> llmProviderLabel(v)
+    else -> BotStore.sourceDisplayName(v, apis)
 }
 
-private fun resolveEffectiveSlotProvider(slot: String, main: String, allowLocal: Boolean): String {
-    val norm = BotStore.normalizeSlotProvider(slot, allowLocal)
-    return when (norm) {
-        BotStore.SLOT_PROVIDER_INHERIT -> {
-            if (!allowLocal && main != BotStore.DEFAULT_LLM_PROVIDER) {
-                BotStore.SLOT_PROVIDER_OFF
-            } else {
-                main
-            }
-        }
-        else -> norm
-    }
-}
-
-private fun sanitizeSlotForEnabled(slot: String, enabled: Set<String>, allowLocal: Boolean): String {
-    val norm = BotStore.normalizeSlotProvider(slot, allowLocal)
+private fun sanitizeSlotForEnabled(
+    slot: String,
+    enabled: Set<String>,
+    allowLocal: Boolean,
+    apis: List<HttpApiConfig>,
+): String {
+    val norm = BotStore.normalizeSlotProvider(slot, allowLocal, apis)
     return when (norm) {
         BotStore.SLOT_PROVIDER_INHERIT, BotStore.SLOT_PROVIDER_OFF -> norm
         else -> if (norm in enabled) norm else BotStore.SLOT_PROVIDER_INHERIT
     }
 }
 
-private fun slotProviderSummary(slot: String, main: String, allowLocal: Boolean): String = when (slot) {
+private fun slotProviderSummary(
+    slot: String,
+    main: String,
+    allowLocal: Boolean,
+    apis: List<HttpApiConfig>,
+): String = when (slot) {
     BotStore.SLOT_PROVIDER_INHERIT -> {
-        if (!allowLocal && main != BotStore.DEFAULT_LLM_PROVIDER) {
+        if (!allowLocal && !BotStore.isHttpSource(main)) {
             "跟随主来源（本地不支持识图，将视为关闭）"
         } else {
-            "跟随主来源（当前：${llmProviderLabel(main)}）"
+            "跟随主来源（当前：${BotStore.sourceDisplayName(main, apis)}）"
         }
     }
     BotStore.SLOT_PROVIDER_OFF -> "已关闭该槽位"
-    else -> "独立使用 ${llmProviderLabel(slot)}"
-}
-
-private fun slotModelHelp(baseHelp: String, effectiveProvider: String): String = when (effectiveProvider) {
-    BotStore.DEFAULT_LLM_PROVIDER -> baseHelp
-    BotStore.SLOT_PROVIDER_OFF -> "$baseHelp（当前该槽位已关闭）"
-    else -> "$baseHelp（当前该槽位走 ${llmProviderLabel(effectiveProvider)}，此 HTTP 模型名暂不生效）"
+    else -> "独立使用 ${BotStore.sourceDisplayName(slot, apis)}"
 }
 
 /** IO 线程查询单个本地来源的安装与登录态，返回状态副标题。 */
@@ -1352,7 +1291,6 @@ private fun probeLocalSourceStatus(provider: String): String {
     }
 }
 
-/** 搜索后端（与 Python 侧 _SEARCH_PROVIDERS 一致）。 */
 private val PROVIDERS = listOf("deepseek", "searxng", "custom", "off")
 private val PROVIDER_LABELS = listOf(
     "DeepSeek 官方", "SearXNG 自建", "自定义 JSON 接口", "关闭，不联网",
@@ -1363,11 +1301,9 @@ private fun providerLabel(p: String): String {
     return if (i >= 0) PROVIDER_LABELS[i] else PROVIDER_LABELS[0]
 }
 
-/** 鉴权：none / bearer（用主模型 Key）/ header:Name=Value。 */
 private val AUTH_MODES = listOf("none", "bearer", "header")
-private val AUTH_LABELS = listOf("无", "Bearer 用主模型 Key", "自定义 Header…")
+private val AUTH_LABELS = listOf("无", "Bearer 用 HTTP API Key", "自定义 Header…")
 
-/** 空串 = 跟随后端默认：DeepSeek 官方用 bearer，其它用 none。 */
 private fun authModeCoerced(mode: String, provider: String): String = when {
     mode == "none" || mode == "bearer" || mode == "header" -> mode
     provider == "deepseek" -> "bearer"
@@ -1391,34 +1327,23 @@ private fun authValueOf(raw: String): String {
     return raw.removePrefix("header:").substringAfter("=").trim()
 }
 
-/** 存进 llm.json 的 search_auth：header 模式下把名与值拼成 header:Name=Value。 */
 private fun authWire(mode: String, name: String, value: String, provider: String): String {
     val m = authModeCoerced(mode, provider)
     return if (m == "header") "header:" + name.trim() + "=" + value.trim() else m
 }
-private val EFFORT_ITEMS = listOf("不指定，用平台默认") + EFFORT_DISPLAYS + listOf("自定义…")
-
-/** 显示项 → 发送值（小写）。 */
-private fun effortWire(display: String): String = display.lowercase()
-
-/** 发送值在候选里的位置：大小写不敏感地认（老配置存过大写也能对回显示项）。 */
-private fun effortPresetIndex(wire: String): Int =
-    if (wire.isEmpty()) -1 else EFFORT_DISPLAYS.indexOfFirst { it.equals(wire, ignoreCase = true) }
 
 private data class LoadedModelConfig(
     val effectiveLocal: BotStore.EffectiveLocalConfig,
-    val keyState: SecureStore.PrefState,
+    val httpKeyStates: Map<String, SecureStore.PrefState>,
     val searchAuthRaw: String,
 )
 
 private data class SaveModelOutcome(
     val ok: Boolean,
     val pushOk: Boolean,
-    val keyBroken: Boolean,
     val restarted: Int,
 )
 
-/** 模型配置的读写：Key 走 SecureStore（密文落盘），其余字段是普通 prefs。 */
 private object ModelPrefs {
     private const val KEY_PENDING_RUNTIME_SYNC = "llm_pending_runtime_sync"
 
@@ -1437,17 +1362,14 @@ private object ModelPrefs {
         edit.commit()
     }
 
-    /** 保存会写到的那些键：保存前后各取一次，值真变了才自动重启 bot。 */
     private val SAVED_KEYS = listOf(
         "provider", "local_model", "local_model_codex", "local_model_agy", "local_timeout_sec",
         "enabled_http", "enabled_codex_local", "enabled_agy_local",
         "judge_provider", "summary_provider", "search_llm_provider", "vision_provider",
         "local_quota_limit_percent",
-        "llm_api", "llm_key", "llm_model", "llm_vision_model", "llm_judge_model",
-        "llm_summary_model", "llm_search_model",
         "llm_context_window", "web_search_enabled", "search_persona_style",
         "search_auto_decide", "search_provider", "search_base", "search_auth",
-        "search_fields", "llm_reasoning_effort",
+        "search_fields",
     )
 
     fun snapshot(ctx: Context): String {
@@ -1467,7 +1389,7 @@ private object ModelPrefs {
                 "search_llm_provider" -> localCfg.searchLlmProvider
                 "vision_provider" -> localCfg.visionProvider
                 "local_quota_limit_percent" -> localCfg.localQuotaLimitPercent.toString()
-                "llm_key", "search_auth" -> {
+                "search_auth" -> {
                     val st = SecureStore.readPrefState(sp(ctx), k)
                     "${st.plain}|${st.broken}"
                 }
@@ -1476,17 +1398,7 @@ private object ModelPrefs {
         }
     }
 
-    fun readKeyState(ctx: Context): SecureStore.PrefState =
-        SecureStore.readPrefState(sp(ctx), "llm_key")
-
-    fun read(ctx: Context, k: String): String {
-        val v = SecureStore.get(sp(ctx), k)
-        // 老版本把识图模型写在 vision_model 里：新键为空时读旧值顶上，保存时再迁到新键
-        if (k == "llm_vision_model" && v.isBlank()) {
-            return sp(ctx).getString("vision_model", "").orEmpty()
-        }
-        return v
-    }
+    fun read(ctx: Context, k: String): String = SecureStore.get(sp(ctx), k)
 
     fun save(
         ctx: Context,
@@ -1503,24 +1415,17 @@ private object ModelPrefs {
         localModelCodex: String,
         localModelAgy: String,
         localTimeoutSec: Int,
-        api: String,
-        key: String,
-        model: String,
-        vision: String,
-        judge: String,
-        summary: String,
-        search: String,
         window: String,
         web: Boolean,
         personaStyle: Boolean,
         autoDecide: Boolean,
-        effort: String,
         searchProvider: String,
         searchBase: String,
         searchAuth: String,
         searchFields: String,
     ): Boolean {
-        val normProvider = BotStore.normalizeLlmProvider(llmProvider)
+        val apis = BotStore.loadHttpApis(ctx)
+        val normProvider = BotStore.normalizeLlmProvider(llmProvider, apis)
         val normTimeout = localTimeoutSec.coerceIn(
             BotStore.MIN_LOCAL_TIMEOUT_SEC,
             BotStore.MAX_LOCAL_TIMEOUT_SEC,
@@ -1534,40 +1439,24 @@ private object ModelPrefs {
             .putString("enabled_http", if (enabledHttp) "1" else "0")
             .putString("enabled_codex_local", if (enabledCodexLocal) "1" else "0")
             .putString("enabled_agy_local", if (enabledAgyLocal) "1" else "0")
-            .putString("judge_provider", BotStore.normalizeSlotProvider(judgeProvider, allowLocal = true))
-            .putString("summary_provider", BotStore.normalizeSlotProvider(summaryProvider, allowLocal = true))
-            .putString("search_llm_provider", BotStore.normalizeSlotProvider(searchLlmProvider, allowLocal = true))
-            .putString("vision_provider", BotStore.normalizeSlotProvider(visionProvider, allowLocal = false))
+            .putString("judge_provider", BotStore.normalizeSlotProvider(judgeProvider, allowLocal = true, apis))
+            .putString("summary_provider", BotStore.normalizeSlotProvider(summaryProvider, allowLocal = true, apis))
+            .putString("search_llm_provider", BotStore.normalizeSlotProvider(searchLlmProvider, allowLocal = true, apis))
+            .putString("vision_provider", BotStore.normalizeSlotProvider(visionProvider, allowLocal = false, apis))
             .putString("local_quota_limit_percent", normQuota.toString())
             .putString("local_model", localModel.trim())
             .putString("local_model_codex", localModelCodex.trim())
             .putString("local_model_agy", localModelAgy.trim())
             .putString("local_timeout_sec", normTimeout.toString())
-            // 先持久标记待同步：若后续写 llm.json 或推送运行时失败，下次原样重试仍会强制同步与重启
             .putString(KEY_PENDING_RUNTIME_SYNC, "1")
-            .putString("llm_api", api.trim())
-            .putString("llm_model", model.trim())
-            // 四个槽位留空就存空串：Python 侧按「空 = 用主模型」回退
-            .putString("llm_vision_model", vision.trim())
-            .putString("llm_judge_model", judge.trim())
-            .putString("llm_summary_model", summary.trim())
-            .putString("llm_search_model", search.trim())
-            // 上下文窗口：留空就写默认 131072（Python 侧同一口径；老配置里的值不动）
             .putString("llm_context_window", window.trim().ifBlank { BotStore.DEFAULT_CONTEXT_WINDOW })
             .putString("web_search_enabled", if (web) "1" else "0")
             .putString("search_persona_style", if (personaStyle) "1" else "0")
             .putString("search_auto_decide", if (autoDecide) "1" else "0")
-            // 搜索后端：换后端不动上层（统一 [{title,url,summary}]）；search_auth 走 SecureStore 加密写入口
             .putString("search_provider", searchProvider.trim().ifBlank { "deepseek" })
             .putString("search_base", searchBase.trim())
-            .putString("search_fields", searchFields.trim()
-                .ifBlank { "results[].title,url,summary" })
-            // 思考强度留空也存空串：Python 侧按「空 = 请求体不带 reasoning_effort」
-            .putString("llm_reasoning_effort", effort.trim())
-            // 老键读完就删：只保留一个识图模型键
-            .remove("vision_model")
+            .putString("search_fields", searchFields.trim().ifBlank { "results[].title,url,summary" })
             .commit()
-        SecureStore.writePref(sp(ctx), "llm_key", key.trim())
         SecureStore.writePref(sp(ctx), "search_auth", searchAuth.trim())
         val fileOk = BotStore.writeLlmJson(ctx)
         return prefsOk && fileOk

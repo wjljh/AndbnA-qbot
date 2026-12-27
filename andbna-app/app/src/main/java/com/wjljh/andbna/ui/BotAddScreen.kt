@@ -12,9 +12,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.wjljh.andbna.local.BotHost
 import com.wjljh.andbna.local.BotStore
-import com.wjljh.andbna.local.BotStore.llmApi
-import com.wjljh.andbna.local.BotStore.llmKey
-import com.wjljh.andbna.local.BotStore.llmModel
 import com.wjljh.andbna.local.LocalBot
 import com.wjljh.andbna.local.PersonaAssets
 import com.wjljh.andbna.ui.component.AppToast
@@ -22,6 +19,8 @@ import com.wjljh.andbna.ui.component.BotFormField
 import com.wjljh.andbna.ui.component.BotFormModelSection
 import com.wjljh.andbna.ui.component.BotFormPersonaSection
 import com.wjljh.andbna.ui.component.BotFormSecretSection
+import com.wjljh.andbna.ui.component.BotModelOptionsState
+import com.wjljh.andbna.ui.component.loadBotModelOptions
 import com.wjljh.andbna.ui.component.PanelPillRow
 import com.wjljh.andbna.ui.component.PanelPrimaryButton
 import com.wjljh.andbna.ui.component.PanelSecondaryButton
@@ -56,27 +55,19 @@ fun BotAddScreen(metrics: Metrics, onBack: () -> Unit, onCreated: (String) -> Un
     var enabled by remember { mutableStateOf(true) }
     var persona by remember { mutableStateOf("") }
     var inherit by remember { mutableStateOf(true) }
-    // 模型三件套 + 人格清单也不在组合期读（prefs / assets 都是 IO）
-    var llmK by remember { mutableStateOf("") }
-    var llmA by remember { mutableStateOf("") }
-    var llmM by remember { mutableStateOf("") }
-    var globalModel by remember { mutableStateOf("") }
+    var llmSource by remember { mutableStateOf(BotStore.SLOT_PROVIDER_INHERIT) }
+    var modelOptions by remember { mutableStateOf(BotModelOptionsState()) }
 
     var personas by remember { mutableStateOf<List<String>>(emptyList()) }
     var loaded by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         val plist = withContext(Dispatchers.IO) { PersonaAssets.listWithNone(ctx) }
-        val k = withContext(Dispatchers.IO) { ctx.llmKey }
-        val a = withContext(Dispatchers.IO) { ctx.llmApi }
-        val m = withContext(Dispatchers.IO) { ctx.llmModel }
+        val opts = withContext(Dispatchers.IO) { loadBotModelOptions(ctx) }
         personas = plist
         // 默认选中第一个内置人格（没有则回退首项），避免新建时默认无语料
         persona = plist.firstOrNull { !PersonaAssets.isNone(it) } ?: plist.firstOrNull().orEmpty()
-        llmK = k
-        llmA = a
-        llmM = m
-        globalModel = m
+        modelOptions = opts
         loaded = true
     }
     val customNames = personas.filter { PersonaAssets.isCustom(it) }
@@ -104,6 +95,8 @@ fun BotAddScreen(metrics: Metrics, onBack: () -> Unit, onCreated: (String) -> Un
             withContext(Dispatchers.IO) {
                 val old = BotStore.load(ctx).firstOrNull { it.appid == id }
                 val newSecret = secret.trim()
+                val resolvedSource = if (inherit) BotStore.SLOT_PROVIDER_INHERIT
+                else BotStore.normalizeBotLlmSource(llmSource, modelOptions.httpApis)
                 val nextBot = if (old != null) {
                     // 覆盖已有 bot 时用 old.copy 保留延迟/判定覆盖与损坏密文兜底，避免静默抹掉高级配置
                     old.copy(
@@ -113,7 +106,8 @@ fun BotAddScreen(metrics: Metrics, onBack: () -> Unit, onCreated: (String) -> Un
                         persona = persona,
                         enabled = enabled,
                         name = name.trim().ifBlank { old.name },
-                        useGlobalLlm = inherit,
+                        useGlobalLlm = resolvedSource == BotStore.SLOT_PROVIDER_INHERIT,
+                        llmSource = resolvedSource,
                     )
                 } else {
                     LocalBot(
@@ -122,7 +116,8 @@ fun BotAddScreen(metrics: Metrics, onBack: () -> Unit, onCreated: (String) -> Un
                         persona = persona,
                         enabled = enabled,
                         name = name.trim(),
-                        useGlobalLlm = inherit,
+                        useGlobalLlm = resolvedSource == BotStore.SLOT_PROVIDER_INHERIT,
+                        llmSource = resolvedSource,
                     )
                 }
                 BotStore.upsert(ctx, nextBot)
@@ -131,13 +126,6 @@ fun BotAddScreen(metrics: Metrics, onBack: () -> Unit, onCreated: (String) -> Un
                 // 导入的同名人格（也叫「鲸鱼娘」）会被当成内置档
                 if (persona.isNotBlank()) {
                     PersonaAssets.writeTo(ctx, persona, java.io.File(BotHost.dataDir(ctx), id))
-                }
-                if (!inherit) {
-                    // 没有 per-bot 模型存储：沿用全局三件套（与 Bot 页「模型配置」同一份接口）
-                    ctx.llmKey = llmK.trim()
-                    ctx.llmApi = llmA.trim()
-                    ctx.llmModel = llmM.trim()
-                    BotStore.writeLlmJson(ctx)
                 }
             }
             AppToast.show("已创建：" + id)
@@ -205,17 +193,13 @@ fun BotAddScreen(metrics: Metrics, onBack: () -> Unit, onCreated: (String) -> Un
             bottomGap = 0.dp,
         )
 
-        // ④ 模型：继承开关 / 接口地址 / API Key / 模型下拉
+        // ④ 模型：继承开关 / 按 bot 独立选择模型来源卡片
         BotFormModelSection(
             inherit = inherit,
             onInheritChange = { inherit = it },
-            globalModel = globalModel,
-            api = llmA,
-            key = llmK,
-            model = llmM,
-            onApi = { llmA = it },
-            onKey = { llmK = it },
-            onModel = { llmM = it },
+            selectedSource = llmSource,
+            onSelectSource = { llmSource = it },
+            options = modelOptions,
             bottomGap = 0.dp,
         )
 

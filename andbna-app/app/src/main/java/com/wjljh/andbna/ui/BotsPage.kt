@@ -32,6 +32,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.wjljh.andbna.local.BotHost
 import com.wjljh.andbna.local.BotService
 import com.wjljh.andbna.local.BotStore
+import com.wjljh.andbna.local.HttpApiConfig
 import com.wjljh.andbna.local.LocalBot
 import com.wjljh.andbna.ui.component.AppToast
 import com.wjljh.andbna.ui.component.PanelDangerSolidButton
@@ -85,6 +86,7 @@ fun BotsPage(
     // （原来是 remember { mutableStateOf(BotStore.load(ctx)) }：切页那一帧同步读 localbots.json
     //   + 解密 + 解析 JSON，全压在组合期，实测 p99 直接上百毫秒。）
     var bots by remember { mutableStateOf<List<LocalBot>>(emptyList()) }
+    var httpApis by remember { mutableStateOf<List<HttpApiConfig>>(emptyList()) }
     // 第一次装完之前显示骨架行，别闪一下「还没有配置 bot」
     var loading by remember { mutableStateOf(true) }
     // 运行状态：Python 快照原文进 state，解析结果按原文缓存（原文没变就不解析、不重组）
@@ -104,7 +106,11 @@ fun BotsPage(
     LaunchedEffect(visible, revision, lifecycleOwner) {
         if (!visible) return@LaunchedEffect
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            bots = withContext(Dispatchers.IO) { BotStore.load(ctx) }
+            val (loadedBots, loadedApis) = withContext(Dispatchers.IO) {
+                BotStore.load(ctx) to BotStore.loadHttpApis(ctx)
+            }
+            bots = loadedBots
+            httpApis = loadedApis
             loading = false
             // 进页面先拉一次：否则前 5 秒一直显示「已启用，待启动」（而 bot 其实早就上线了）
             delay(120)
@@ -197,6 +203,7 @@ fun BotsPage(
                     BotCard(
                         modifier = source,
                         bot = b,
+                        modelLabel = BotStore.sourceDisplayName(b.llmSource, httpApis),
                         status = runtime[b.appid].orEmpty(),
                         onToggle = onToggle,
                         onEdit = onEdit,
@@ -290,6 +297,7 @@ fun BotsPage(
 private fun BotCard(
     modifier: Modifier = Modifier,
     bot: LocalBot,
+    modelLabel: String,
     status: String,
     onToggle: (Boolean) -> Unit,
     onEdit: () -> Unit,
@@ -338,7 +346,7 @@ private fun BotCard(
                     )
                     Text(
                         text = "人格：" + bot.persona.ifBlank { "未设置" } +
-                            " · 模型：" + if (bot.useGlobalLlm) "继承" else "独立",
+                            " · 模型：" + modelLabel,
                         fontSize = 12.sp,
                         fontWeight = FontWeight(550),
                         color = summaryColor,

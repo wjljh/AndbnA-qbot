@@ -40,3 +40,4 @@ gallery/
 *.jks
 *.keystore
 keystore.properties
+.agent-chat/

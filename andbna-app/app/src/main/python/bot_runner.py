@@ -1220,12 +1220,54 @@ _llm = {"key": "", "api": "", "model": "", "vision_model": "",
         "enabled_http": None, "enabled_codex_local": None, "enabled_agy_local": None,
         "local_model_codex": None, "local_model_agy": None,
         "judge_provider": None, "summary_provider": None, "search_llm_provider": None,
-        "vision_provider": None, "local_quota_limit_percent": None}
+        "vision_provider": None, "local_quota_limit_percent": None,
+        "http_apis": None}
 
 # 上下文窗口的默认值（token）。128K 是现在主流模型的入门档；用户可在模型配置页改。
 # 注意：这是**估算阈值基数**（压缩阈值 = 它的 75%），不是硬上限 —— 真正发出去的只有
 # system + 摘要 + 最近 12 条原文（见 _build_messages）。
 _DEFAULT_WINDOW = 131072
+_HTTP_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+
+
+def _norm_chat_api(api):
+    s = str(api or "").strip()
+    if s and not s.endswith("/chat/completions"):
+        s = s.rstrip("/") + "/chat/completions"
+    return s
+
+
+def _parse_http_apis(raw):
+    """解析多 HTTP API 列表（支持 JSON 字符串或 dict 列表），去重并规范化 id/api/model/key。"""
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return []
+        try:
+            raw = json.loads(s)
+        except Exception:
+            return []
+    if not isinstance(raw, list):
+        return []
+    seen = set()
+    out = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        hid = str(item.get("id") or "").strip().lower()
+        if not hid or not _HTTP_ID_RE.match(hid) or hid in seen:
+            continue
+        seen.add(hid)
+        out.append({
+            "id": hid,
+            "name": str(item.get("name") or "").strip() or hid,
+            "api": _norm_chat_api(item.get("api")),
+            "model": str(item.get("model") or "").strip() or "deepseek-chat",
+            "key": str(item.get("key") or "").strip(),
+        })
+    return out
 
 
 def set_llm(key, api, model, vision_model="", judge_model="", summary_model="",
@@ -1233,11 +1275,13 @@ def set_llm(key, api, model, vision_model="", judge_model="", summary_model="",
             judge_provider=None, summary_provider=None, search_llm_provider=None,
             vision_provider=None, local_quota_limit_percent=None,
             enabled_http=None, enabled_codex_local=None, enabled_agy_local=None,
-            local_model_codex=None, local_model_agy=None):
+            local_model_codex=None, local_model_agy=None, http_apis=None):
     """由 BotService.pushRuntimeConfig 推送，兼容原有 7、10、15 参调用。
 
     五个槽位的模型名都可以留空：留空 = 该槽位沿用主模型（槽位取值见 _conf_for）。
+    http_apis 为多 HTTP API 列表（JSON 串或 list，含 id/name/api/model/key，仅存内存不落盘）。
     """
+    parsed_apis = _parse_http_apis(http_apis) if http_apis is not None else None
     _llm.update(
         key=str(key or "").strip(), api=str(api or "").strip(), model=str(model or "").strip(),
         vision_model=str(vision_model or "").strip(), judge_model=str(judge_model or "").strip(),
@@ -1249,6 +1293,7 @@ def set_llm(key, api, model, vision_model="", judge_model="", summary_model="",
         enabled_http=enabled_http, enabled_codex_local=enabled_codex_local,
         enabled_agy_local=enabled_agy_local,
         local_model_codex=local_model_codex, local_model_agy=local_model_agy,
+        http_apis=parsed_apis,
         _runtime_version=_llm.get("_runtime_version", 0) + 1,
     )
     return "OK"
@@ -1285,60 +1330,168 @@ _SLOT_PROVIDERS = {"judge": "judge_provider", "summary": "summary_provider",
                    "search": "search_llm_provider", "vision": "vision_provider"}
 
 
+def _is_http_provider(provider):
+    p = str(provider or "").strip().lower()
+    if p == "http":
+        return True
+    if p.startswith("http:"):
+        return bool(_HTTP_ID_RE.match(p[5:].strip()))
+    return False
+
+
+def _is_known_provider(provider):
+    p = str(provider or "").strip().lower()
+    return p in _LOCAL_PROVIDERS or _is_http_provider(p)
+
+
 def _provider_enabled(conf, provider):
-    value = conf.get(_PROVIDER_FLAGS[provider])
+    p = str(provider or "").strip().lower()
+    if _is_http_provider(p):
+        flag = "enabled_http"
+        default_on = True
+    elif p in _PROVIDER_FLAGS:
+        flag = _PROVIDER_FLAGS[p]
+        default_on = False
+    else:
+        return False
+    value = conf.get(flag)
     if value is None:
-        return provider == "http"
+        return default_on
     if isinstance(value, bool):
         return value
     return str(value).strip().lower() in ("1", "true")
 
 
+def _resolve_http_entry(conf, provider):
+    """按统一来源语法解析 HTTP API 条目：
+    - http:<id> → 在 http_apis 里按 id 精确查找，找不到返回 (None, None)；
+    - http（兼容旧值）→ 若 http_apis 非空取第一个，否则退回旧单条 api/key/model。
+    """
+    p = str(provider or "http").strip().lower()
+    apis = conf.get("http_apis") or []
+    if p.startswith("http:"):
+        hid = p[5:].strip()
+        for item in apis:
+            if item.get("id") == hid:
+                return item, "http:" + hid
+        return None, None
+    if p == "http":
+        if apis:
+            first = apis[0]
+            return first, "http:" + first["id"]
+        return ({
+            "id": "",
+            "name": "",
+            "api": _norm_chat_api(conf.get("api")),
+            "model": str(conf.get("model") or "").strip() or "deepseek-chat",
+            "key": str(conf.get("key") or "").strip(),
+        }, "http")
+    return None, None
+
+
 def _provider_for(conf, kind):
-    main = conf.get("provider") or "http"
+    main = str(conf.get("provider") or "http").strip().lower() or "http"
     field = _SLOT_PROVIDERS.get(kind)
-    choice = conf.get(field) if field else None
+    choice = str(conf.get(field) or "").strip().lower() if field else ""
     if not choice or choice == "inherit":
         # 旧配置的未知主来源沿用 HTTP；显式指定的未知槽位不回退。
-        choice = main if main in _PROVIDER_FLAGS or main == "off" else "http"
-    if choice not in _PROVIDER_FLAGS or not _provider_enabled(conf, choice):
+        choice = main if (_is_known_provider(main) or main == "off") else "http"
+    if not _is_known_provider(choice) or not _provider_enabled(conf, choice):
         return "off"
+    if _is_http_provider(choice):
+        entry, resolved = _resolve_http_entry(conf, choice)
+        if entry is None:
+            return "off"
+        return resolved
     return choice
 
 
 def _has_http_credentials(conf):
-    return bool(conf and _provider_enabled(conf, "http")
-                and str(conf.get("api") or "").strip() and str(conf.get("key") or "").strip())
+    if not conf or not _provider_enabled(conf, "http"):
+        return False
+    p = str(conf.get("provider") or "http").strip().lower()
+    if _is_http_provider(p):
+        entry, _ = _resolve_http_entry(conf, p)
+        return bool(entry and entry.get("api") and entry.get("key"))
+    apis = conf.get("http_apis") or []
+    if apis:
+        return bool(apis[0].get("api") and apis[0].get("key"))
+    return bool(str(conf.get("api") or "").strip() and str(conf.get("key") or "").strip())
 
 
 def _can_use_vision(conf):
-    return _has_http_credentials(conf) and _provider_for(conf, "vision") == "http"
+    if not conf:
+        return False
+    vp = _provider_for(conf, "vision")
+    if not _is_http_provider(vp):
+        return False
+    entry, _ = _resolve_http_entry(conf, vp)
+    return bool(entry and entry.get("api") and entry.get("key"))
 
 
-def _llm_conf(base_dir):
+def _bot_llm_source(appid, base_dir=""):
+    """读取单只 bot 的模型来源覆盖（localbots.json 的 llm_source），缺项或 inherit 表示跟随全局。"""
+    aid = str(appid or "").strip()
+    if not aid:
+        return "inherit"
+    try:
+        entry = _my_entry(aid, _roster(base_dir or _base_dir))
+    except Exception:
+        entry = None
+    if not entry:
+        return "inherit"
+    raw = str(entry.get("llm_source") or "").strip().lower()
+    if not raw or raw == "inherit":
+        return "inherit"
+    if _is_known_provider(raw) or raw == "off":
+        return raw
+    return "inherit"
+
+
+def _llm_conf(base_dir, appid=""):
     """主回复配置。其他槽位单独校验凭据，主 HTTP 缺 key 不影响本地槽位。"""
-    return _slot_conf(_llm_settings(base_dir), "reply")
+    return _slot_conf(_llm_settings(base_dir, appid=appid), "reply")
 
 
-def _llm_settings(base_dir):
-    """{key, api, model, vision_model, judge_model, summary_model, reasoning_effort, ...}。
+def _llm_settings(base_dir, appid=""):
+    """{key, api, model, http_apis, vision_model, judge_model, summary_model, reasoning_effort, ...}。
 
-    api / model / 四个槽位模型 / reasoning_effort 都可能来自落盘的 llm.json；key 只在内存里
-    （BotHost 推过来的）。槽位模型空串 = 沿用主模型（不复制 model，调用时由 _conf_for 回退）。
-    reasoning_effort 空串 = 请求体里不带这个字段（用平台默认），见 _req_body。
-    另带几个开关：context_window（压缩阈值基数，默认 131072）、web_search_enabled（联网，
-    默认开）与 search_persona_style（#搜/#读 结果用人设口吻转述，默认开）。
+    api / model / http_apis（不含 key）/ 四个槽位模型 / reasoning_effort 都可能来自落盘的 llm.json；
+    key 及 http_apis 各条 key 只在内存里（BotHost 推过来的）。
+    若当前上下文存在 bot 的 llm_source 覆盖（非 inherit），则覆盖本轮的主 provider。
     """
     c = dict(_load_json_cached(os.path.join(base_dir, "llm.json"), {}) or {})
-    # 旧字段空串沿用文件，新字段允许显式清空本地模型、用 0 取消额度限制。
+    # 旧字段空串沿用文件，新字段允许显式清空本地模型、用 0 取消额度限制，http_apis 允许显式空表。
     runtime = _llm.copy()
     local_models = ("local_model", "local_model_codex", "local_model_agy")
     c.update({k: v for k, v in runtime.items()
-              if v is not None and (v != "" or k in local_models)})
+              if v is not None and (v != "" or k in local_models or k == "http_apis")})
+    http_apis = _parse_http_apis(c.get("http_apis")) or []
     llm_provider = str(c.get("provider") or "http").strip().lower()
+    # 单 bot 模型来源覆盖：优先级高于全局 provider
+    aid = str(appid or _usage_appid.get() or "").strip()
+    if aid:
+        bot_src = _bot_llm_source(aid, base_dir)
+        if bot_src and bot_src != "inherit":
+            llm_provider = bot_src
     key = str(c.get("key") or "").strip()
-    api = str(c.get("api") or "").strip()
+    api = _norm_chat_api(c.get("api"))
     model = str(c.get("model") or "").strip() or "deepseek-chat"
+    if _is_http_provider(llm_provider) and http_apis:
+        entry, resolved = _resolve_http_entry(
+            {"http_apis": http_apis, "api": api, "key": key, "model": model}, llm_provider
+        )
+        if entry is not None:
+            api = entry["api"]
+            key = entry["key"]
+            model = entry["model"]
+            llm_provider = resolved
+        else:
+            api = ""
+            key = ""
+    elif http_apis and _provider_enabled(c, "http") and not (api and key):
+        api = http_apis[0]["api"]
+        key = http_apis[0]["key"]
     vision_model = str(c.get("vision_model") or "").strip()
     judge_model = str(c.get("judge_model") or "").strip()
     summary_model = str(c.get("summary_model") or "").strip()
@@ -1384,9 +1537,8 @@ def _llm_settings(base_dir):
     action_enabled = bool(ae) if isinstance(ae, bool) else False
     providers = {field: str(c.get(field) or "").strip().lower() or "inherit"
                  for field in _SLOT_PROVIDERS.values()}
-    if api and not api.endswith("/chat/completions"):
-        api = api.rstrip("/") + "/chat/completions"
     return {"provider": llm_provider, **providers,
+            "http_apis": http_apis,
             "_runtime_version": runtime.get("_runtime_version", 0),
             **{flag: _provider_enabled(c, name) for name, flag in _PROVIDER_FLAGS.items()},
             **{field: str(c.get(field) or "").strip() for field in local_models},
@@ -1411,14 +1563,14 @@ _SLOTS = {"reply": "", "judge": "judge_model", "vision": "vision_model",
           "summary": "summary_model", "search": "search_model"}
 
 
-def _conf_for(kind, base_dir=""):
+def _conf_for(kind, base_dir="", appid=""):
     """按槽位取一份配置：conf["model"] 已经是该槽位**实际会用**的模型名。
 
     kind ∈ reply/judge/vision/summary/search（未知或空串 = reply）。槽位模型留空就回落主模型，
     所以调用方只看 conf["model"] 即可，别自己去挑 vision_model 那一类字段。
     HTTP 配置不全（缺 api/key）返回 None，本地 CLI 不依赖这两项。
     """
-    return _slot_conf(_llm_settings(base_dir or _base_dir), kind)
+    return _slot_conf(_llm_settings(base_dir or _base_dir, appid=appid), kind)
 
 
 def _slot_conf(conf, kind):
@@ -1427,16 +1579,29 @@ def _slot_conf(conf, kind):
         return None
     kind = str(kind or "reply").strip().lower() or "reply"
     provider = _provider_for(conf, kind)
-    if provider == "off" or (kind == "vision" and provider != "http"):
+    if provider == "off" or (kind == "vision" and not _is_http_provider(provider)):
         return None
-    if provider not in _LOCAL_PROVIDERS and not _has_http_credentials(conf):
+    main_p = conf.get("main_provider", conf.get("provider", "http"))
+    if provider in _LOCAL_PROVIDERS:
+        out = dict(conf, main_provider=main_p, provider=provider, slot=kind)
+        field = _SLOTS.get(kind)
+        if field:
+            out["model"] = (conf.get(field) or "").strip() or conf["model"]
+        return out
+    entry, resolved_provider = _resolve_http_entry(conf, provider)
+    if entry is None or not _provider_enabled(conf, "http"):
         return None
-    # 槽位可以单独选 HTTP，余额查询仍需知道主来源。
-    out = dict(conf, main_provider=conf.get("main_provider", conf.get("provider", "http")),
-               provider=provider, slot=kind)
-    field = _SLOTS.get(kind)
-    if field:
-        out["model"] = (conf.get(field) or "").strip() or conf["model"]
+    if not entry.get("api") or not entry.get("key"):
+        return None
+    out = dict(conf, main_provider=main_p, provider=resolved_provider, slot=kind,
+               api=entry["api"], key=entry["key"], model=entry["model"])
+    if entry.get("id"):
+        out["http_api_id"] = entry["id"]
+        out["http_api_name"] = entry.get("name") or entry["id"]
+    else:
+        field = _SLOTS.get(kind)
+        if field:
+            out["model"] = (conf.get(field) or "").strip() or entry["model"]
     return out
 
 
@@ -1571,7 +1736,7 @@ def _usage_add(botdir, slot, usage, conf=None):
         % (slot, pin, pout, today_calls), _usage_appid.get(), cat="系统", lv="detail")
     # 请求期间可能切换了来源，既检查本次调用，也让 tick 检查当前配置。
     if conf is None or _balance_allowed(conf, slot):
-        _balance_tick(botdir, slot=slot)
+        _balance_tick(botdir, slot=slot, appid=_usage_appid.get())
 
 
 def _usage_search(botdir):
@@ -1603,9 +1768,9 @@ def _usage_from_response(conf, d):
 
 def _balance_allowed(conf, slot=None):
     """主来源和触发记账的槽位都必须是 HTTP。旧配置未指定来源时默认 HTTP。"""
-    return bool(conf and conf.get("main_provider", "http") == "http"
-                and conf.get("provider", "http") == "http"
-                and _provider_for(conf, slot or conf.get("slot")) == "http")
+    return bool(conf and _is_http_provider(conf.get("main_provider", "http"))
+                and _is_http_provider(conf.get("provider", "http"))
+                and _is_http_provider(_provider_for(conf, slot or conf.get("slot"))))
 
 
 def _balance_origin(parts):
@@ -1695,7 +1860,7 @@ def _balance_store(botdir, val):
     return new
 
 
-def _balance_tick(botdir, conf=None, slot=None, base_dir=""):
+def _balance_tick(botdir, conf=None, slot=None, base_dir="", appid=""):
     """余额刷新：10 分钟最多一次，查询放后台线程（界面轮询调它不会卡）。"""
     if not botdir:
         return
@@ -1709,8 +1874,9 @@ def _balance_tick(botdir, conf=None, slot=None, base_dir=""):
     base = base_dir or _base_dir
     if not base:
         return
+    aid = str(appid or _usage_appid.get() or "").strip()
     if conf is None:
-        conf = _llm_conf(base)
+        conf = _llm_conf(base, appid=aid)
     if not _balance_allowed(conf, slot):
         return
     slot = slot or conf.get("slot")
@@ -1720,12 +1886,12 @@ def _balance_tick(botdir, conf=None, slot=None, base_dir=""):
         _balance_running.add(botdir)
 
     def _current():
-        # 运行时版本也能识别切走后又切回的情况；文件或字典直接改动另核对凭据和地址。
-        current = _llm_conf(base)
+        # 运行时版本也能识别切走后又切回的情况；文件或字典直接改动另核对凭据、来源和地址。
+        current = _llm_conf(base, appid=aid)
         if not _balance_allowed(current, slot):
             return None
         if any(current.get(k) != conf.get(k)
-               for k in ("_runtime_version", "key", "api", "balance_api")):
+               for k in ("_runtime_version", "provider", "key", "api", "balance_api")):
             return None
         return current
 
@@ -1791,7 +1957,7 @@ def cost_snapshot(appid, base_dir=""):
            "today_cost_yuan": _cost_money(botdir),
            "search_calls": int(sc.get(day) or 0)}
     try:
-        _balance_tick(botdir, base_dir=base_dir)
+        _balance_tick(botdir, base_dir=base_dir, appid=appid)
     except Exception:
         pass
     return json.dumps(out, ensure_ascii=False)
@@ -4773,7 +4939,12 @@ async def _maybe_compress(botdir, key, appid=""):
             end += 1
         if not lines:
             return False
-        sconf = _conf_for("summary")
+        _tok_cmp = _usage_appid.set(appid) if appid else None
+        try:
+            sconf = _conf_for("summary")
+        finally:
+            if _tok_cmp is not None:
+                _usage_appid.reset(_tok_cmp)
         if not sconf:
             log("上下文压缩跳过：摘要槽位已关闭或配置不全", appid, cat="系统", lv="detail")
             return False
@@ -7535,7 +7706,12 @@ def _video_points(appid, chunks):
     """每段字幕 → 一句要点（摘要槽位；没配 / 失败只跳过这一段，不影响回复）。"""
     if not chunks:
         return []
-    conf = _conf_for("summary")
+    _tok_vp = _usage_appid.set(appid) if appid else None
+    try:
+        conf = _conf_for("summary")
+    finally:
+        if _tok_vp is not None:
+            _usage_appid.reset(_tok_vp)
     if not conf:
         log("视频：字幕太长但摘要槽位已关闭或配置不全 → 只给前 %d 字"
             % _VIDEO_HEAD, appid, cat="判定")
@@ -9740,7 +9916,13 @@ def persona_summary_sync(botdir, appid="", force=False):
         cached = ""
     if cached and have == want and not force:
         return cached
-    conf = _conf_for("summary") if _base_dir else None
+    _sum_aid = str(appid or _usage_appid.get() or (os.path.basename(os.path.normpath(botdir)) if botdir else "")).strip()
+    _tok_ps = _usage_appid.set(_sum_aid) if _sum_aid else None
+    try:
+        conf = _conf_for("summary") if _base_dir else None
+    finally:
+        if _tok_ps is not None:
+            _usage_appid.reset(_tok_ps)
     if conf is None:
         log("人格摘要跳过生成：摘要槽位已关闭或配置不全 → 先用原文兜底", appid, cat="系统")
         return cached or text[:_SUMMARY_FALLBACK]
@@ -9904,11 +10086,19 @@ def _roster(base=""):
         nm = str(e.get("name") or "").strip()
         if not nm or nm == appid:
             nm = (_persona_name(botdir) if botdir else "") or (appid[:8] or "未命名")
+        raw_src = str(e.get("llm_source") or "").strip().lower()
+        if not raw_src or raw_src == "inherit":
+            bot_src = "inherit"
+        elif _is_known_provider(raw_src) or raw_src == "off":
+            bot_src = raw_src
+        else:
+            bot_src = "inherit"
         out.append({
             "appid": appid,
             "name": nm,
             "botdir": botdir,
             "enabled": bool(e.get("enabled", True)),
+            "llm_source": bot_src,
             "judge_level_override": str(e.get("judge_level_override") or "").strip().lower(),
             "dmin": _int_or(e.get("reply_delay_min_ms"), 0, 0, 600000),
             "dmax": _int_or(e.get("reply_delay_max_ms"), 0, 0, 600000),
@@ -12390,7 +12580,12 @@ def _gm_parse_yes(raw):
 
 async def _gm_model_ask(appid, botdir, gid, hit, text):
     """复核一次（判定模型）→ ("yes"/"no"/"", 原始输出)；单测直接替换这个函数。"""
-    conf = _conf_for("judge")
+    _tok_gm = _usage_appid.set(appid) if appid else None
+    try:
+        conf = _conf_for("judge")
+    finally:
+        if _tok_gm is not None:
+            _usage_appid.reset(_tok_gm)
     if not conf:
         log("群管理：没有判定模型配置 → 按未违规处理（不误伤）", appid, cat="系统")
         return "", ""
@@ -16334,6 +16529,7 @@ async def _handle_group(appid, botdir, message, tag):
     1.0.8：启用中的 bot ≥2 且 gate_enabled=true 时，先由「总模型」决定这一轮谁说
     （一条消息只点一个人）；总模型没生效 / 失败才退回各 bot 自判（1.0.7 的老逻辑）。
     """
+    _usage_appid.set(appid)
     if _dedupe_message(appid, message, "群"):
         return
     trusted_at = (tag == "群@")

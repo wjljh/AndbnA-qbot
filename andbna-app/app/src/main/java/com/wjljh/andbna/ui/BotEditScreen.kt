@@ -33,10 +33,7 @@ import com.wjljh.andbna.local.BotStore
 import com.wjljh.andbna.local.BotStore.actionEnabled
 import com.wjljh.andbna.local.BotStore.groupAutochatOverride
 import com.wjljh.andbna.local.BotStore.setGroupAutochatOverride
-import com.wjljh.andbna.local.BotStore.llmApi
 import com.wjljh.andbna.local.BotStore.llmJudgeLevel
-import com.wjljh.andbna.local.BotStore.llmKey
-import com.wjljh.andbna.local.BotStore.llmModel
 import com.wjljh.andbna.local.BotStore.replyDelayMaxMs
 import com.wjljh.andbna.local.BotStore.replyDelayMinMs
 import com.wjljh.andbna.local.BotStore.videoWatch
@@ -48,6 +45,8 @@ import com.wjljh.andbna.ui.component.BotFormField
 import com.wjljh.andbna.ui.component.BotFormModelSection
 import com.wjljh.andbna.ui.component.BotFormPersonaSection
 import com.wjljh.andbna.ui.component.BotFormSecretSection
+import com.wjljh.andbna.ui.component.BotModelOptionsState
+import com.wjljh.andbna.ui.component.loadBotModelOptions
 import com.wjljh.andbna.ui.component.AppToast
 import com.wjljh.andbna.ui.component.rememberPersonaImporter
 import com.wjljh.andbna.ui.component.PanelIconPillButton
@@ -149,16 +148,12 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
     var persona by remember(appid) { mutableStateOf("") }
     var enabled by remember(appid) { mutableStateOf(false) }
     var inherit by remember(appid) { mutableStateOf(true) }
+    var llmSource by remember(appid) { mutableStateOf(BotStore.SLOT_PROVIDER_INHERIT) }
+    var modelOptions by remember(appid) { mutableStateOf(BotModelOptionsState()) }
     // 人格下拉的数据源：assets/personas 的内置档 + files/personas 的自定义档（导入 / 删除后重算）
     var personas by remember { mutableStateOf<List<String>>(emptyList()) }
     val customNames = personas.filter { PersonaAssets.isCustom(it) }
         .map { it.removePrefix(PersonaAssets.CUSTOM_PREFIX) }
-
-    var llmK by remember { mutableStateOf("") }
-    var llmA by remember { mutableStateOf("") }
-    var llmM by remember { mutableStateOf("") }
-    /** 继承开关打开时显示的全局模型名（也是模型区块的参数，别在组合期读 prefs） */
-    var globalModel by remember { mutableStateOf("") }
 
     // 「自动获取」：本 bot 运行期落下的 openid（来源只有 files/localbot/<appid>/memory.json）
     var owner by remember(appid) { mutableStateOf("") }
@@ -271,18 +266,19 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
     }
 
     LaunchedEffect(appid) {
-        // ① 详情 / 模型三件套 / 人格档：一次 IO 读回来
+        // ① 详情 / 可选模型来源 / 人格档：一次 IO 读回来
         val loaded = withContext(Dispatchers.IO) { BotStore.load(ctx).firstOrNull { it.appid == appid } }
-        val k = withContext(Dispatchers.IO) { ctx.llmKey }
-        val a = withContext(Dispatchers.IO) { ctx.llmApi }
-        val m = withContext(Dispatchers.IO) { ctx.llmModel }
+        val opts = withContext(Dispatchers.IO) { loadBotModelOptions(ctx) }
         val plist = withContext(Dispatchers.IO) { PersonaAssets.listWithNone(ctx) }
         bot = loaded
         title = loaded?.title ?: appid
         name = loaded?.name.orEmpty()
         persona = loaded?.persona.orEmpty()
         enabled = loaded?.enabled ?: false
-        inherit = loaded?.useGlobalLlm ?: true
+        val normSource = BotStore.normalizeBotLlmSource(loaded?.llmSource, opts.httpApis)
+        llmSource = normSource
+        inherit = normSource == BotStore.SLOT_PROVIDER_INHERIT
+        modelOptions = opts
         personas = plist
         // 迁移：老 bot 没有 persona_meta.json 的，打开时就地按「当前人格来源」补一份
         // （Python 侧对缺文件是「回退按名字」，导入的同名人格会被误判成内置，所以才要补）
@@ -291,10 +287,6 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
             val d = java.io.File(BotHost.dataDir(ctx), appid)
             withContext(Dispatchers.IO) { PersonaAssets.ensurePersonaMeta(ctx, curPersona, d) }
         }
-        llmK = k
-        llmA = a
-        llmM = m
-        globalModel = m
         // 群里自动接话：本 bot 的三态覆盖（设置页那一行是全局默认，两者不再共用同一个值）
         autochatOverride = withContext(Dispatchers.IO) { ctx.groupAutochatOverride(appid) }
         // 回复判定 / 回复延迟：本 bot 的覆盖（"" 与 0/0 = 跟随全局）+ 全局实际值
@@ -365,12 +357,10 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
             try {
             val saved = withContext(Dispatchers.IO) {
                 val old = BotStore.load(ctx).firstOrNull { it.appid == appid }
-                // 保存前的现值：真变了才重启（并走 1.5 秒合并窗口），每次点保存都断线没人受得了
-                val prevKey = ctx.llmKey
-                val prevApi = ctx.llmApi
-                val prevModel = ctx.llmModel
                 val prevWords = WordsStore.loadBot(ctx, appid)
                 val newSecret = secret.trim()
+                val resolvedSource = if (inherit) BotStore.SLOT_PROVIDER_INHERIT
+                else BotStore.normalizeBotLlmSource(llmSource, modelOptions.httpApis)
                 if (old != null) {
                     BotStore.upsert(
                         ctx,
@@ -382,7 +372,8 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                             persona = persona,
                             enabled = enabled,
                             name = name.trim(),
-                            useGlobalLlm = inherit,
+                            useGlobalLlm = resolvedSource == BotStore.SLOT_PROVIDER_INHERIT,
+                            llmSource = resolvedSource,
                             // Bot 互聊：判定三档 + 延迟区间（"" / 0,0 = 跟随全局）
                             judgeLevelOverride = judgeOverride,
                             replyDelayMinMs = delayMinMs,
@@ -391,13 +382,6 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                     )
                 }
                 val refreshedBot = BotStore.load(ctx).firstOrNull { it.appid == appid }
-                if (!inherit) {
-                    // 没有 per-bot 模型存储：沿用现有的全局三件套（与 Bot 页「模型配置」同一份接口）
-                    ctx.llmKey = llmK
-                    ctx.llmApi = llmA
-                    ctx.llmModel = llmM
-                    BotStore.writeLlmJson(ctx)
-                }
                 // 保存即落地：Python 每次回复读的都是 <botdir>/persona.txt，
                 // 只写 localbots.json 的话运行中的 bot 要等下次 startAll 才换人格。
                 if (persona.isNotBlank()) {
@@ -455,10 +439,8 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                 val changed = slotChanged || old != null && old.let { o ->
                     o.persona != persona ||
                         o.name.trim() != name.trim() ||
-                        o.useGlobalLlm != inherit ||
+                        o.llmSource != resolvedSource ||
                         o.secret != secret.trim().ifBlank { o.secret } ||
-                        (!inherit && (prevKey != llmK.trim() || prevApi != llmA.trim() ||
-                            prevModel != llmM.trim())) ||
                         o.judgeLevelOverride != judgeOverride ||
                         o.replyDelayMinMs != delayMinMs ||
                         o.replyDelayMaxMs != delayMaxMs ||
@@ -892,17 +874,13 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                     )
                 }
 
-                // ⑨ 模型：继承开关 / 接口地址 / API Key / 模型下拉（与「添加 bot」页同一份共享组件）
+                // ⑨ 模型：继承开关 / 按 bot 独立选择模型来源卡片（与「添加 bot」页同一份共享组件）
                 BotFormModelSection(
                     inherit = inherit,
                     onInheritChange = { inherit = it },
-                    globalModel = globalModel,
-                    api = llmA,
-                    key = llmK,
-                    model = llmM,
-                    onApi = { llmA = it },
-                    onKey = { llmK = it },
-                    onModel = { llmM = it },
+                    selectedSource = llmSource,
+                    onSelectSource = { llmSource = it },
+                    options = modelOptions,
                     bottomGap = 0.dp,
                 )
 

@@ -1391,11 +1391,30 @@ private object OnboardModelPrefs {
     fun read(ctx: Context, k: String): String = SecureStore.get(sp(ctx), k)
 
     fun save(ctx: Context, api: String, key: String, model: String) {
+        val cleanApi = api.trim()
+        val cleanKey = key.trim()
+        val cleanModel = model.trim()
         sp(ctx).edit()
-            .putString("llm_api", api.trim())
-            .putString("llm_model", model.trim())
+            .putString("llm_api", cleanApi)
+            .putString("llm_model", cleanModel)
             .apply()
-        SecureStore.writePref(sp(ctx), "llm_key", key.trim())
-        BotStore.writeLlmJson(ctx)
+        SecureStore.writePref(sp(ctx), "llm_key", cleanKey)
+        if (cleanApi.isNotBlank() || cleanKey.isNotBlank()) {
+            val existing = BotStore.loadHttpApis(ctx).firstOrNull()
+            val id = existing?.id ?: "http-1"
+            val name = existing?.name ?: "HTTP API-1"
+            BotStore.upsertHttpApi(
+                ctx,
+                com.wjljh.andbna.local.HttpApiConfig(
+                    id = id,
+                    name = name,
+                    api = cleanApi,
+                    model = cleanModel.ifBlank { "deepseek-chat" },
+                ),
+                key = cleanKey,
+            )
+        } else {
+            BotStore.writeLlmJson(ctx)
+        }
     }
 }

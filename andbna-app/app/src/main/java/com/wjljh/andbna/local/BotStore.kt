@@ -5,6 +5,26 @@ import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.Locale
+
+/**
+ * 一组 HTTP OpenAI 兼容 API 配置（全局多套并存）。
+ *
+ * 元数据（id / name / api / model）存 prefs("http_apis") 与 localbot/llm.json("http_apis")；
+ * API Key **绝不落 llm.json**，按 id 存 SecureStore/prefs 加密键 "http_api_key_<id>"。
+ */
+data class HttpApiConfig(
+    val id: String,
+    val name: String,
+    val api: String,
+    val model: String,
+) {
+    fun toPublicJson(): JSONObject = JSONObject()
+        .put("id", id)
+        .put("name", name)
+        .put("api", api)
+        .put("model", model)
+}
 
 /**
  * 本机模式的 bot 清单。
@@ -20,8 +40,10 @@ data class LocalBot(
     val enabled: Boolean = false,
     /** 显示名：给这个 bot 起个好记的名字，空则回落到 AppID */
     val name: String = "",
-    /** 是否沿用全局的模型配置（Key / 地址 / 模型名） */
+    /** 是否沿用全局的模型配置（与 [llmSource] 同步：llmSource=="inherit" 时为 true） */
     val useGlobalLlm: Boolean = true,
+    /** 本 bot 独立选择的模型来源：inherit | http:<id> | codex-local | agy-local */
+    val llmSource: String = BotStore.SLOT_PROVIDER_INHERIT,
     /** 回复判定三档覆盖："" = 跟随全局 / conservative / normal / eager（键名 judge_level_override） */
     val judgeLevelOverride: String = "",
     /** 本 bot 的回复延迟（毫秒）：0 = 用全局（键名 reply_delay_min_ms / reply_delay_max_ms） */
@@ -58,7 +80,8 @@ data class LocalBot(
             .put("persona", persona)
             .put("enabled", enabled)
             .put("name", name)
-            .put("use_global_llm", useGlobalLlm)
+            .put("use_global_llm", llmSource == BotStore.SLOT_PROVIDER_INHERIT)
+            .put("llm_source", llmSource)
             // Bot 互聊：每 bot 的判定覆盖 + 延迟覆盖（0 = 用全局）
             .put("judge_level_override", judgeLevelOverride)
             .put("reply_delay_min_ms", replyDelayMinMs)
@@ -71,6 +94,7 @@ data class LocalBot(
             val encrypted = SecureStore.isEncrypted(raw)
             val decrypted = if (encrypted) SecureStore.decryptOrNull(raw) else raw
             val broken = encrypted && decrypted == null
+            val normSource = BotStore.normalizeBotLlmSource(j.optString("llm_source", ""))
             return LocalBot(
                 appid = j.optString("appid"),
                 // 旧明文没有前缀，原样读出；BotStore.load 负责在密钥库可用时加密写回
@@ -78,7 +102,8 @@ data class LocalBot(
                 persona = j.optString("persona"),
                 enabled = j.optBoolean("enabled"),
                 name = j.optString("name"),
-                useGlobalLlm = j.optBoolean("use_global_llm", true),
+                useGlobalLlm = normSource == BotStore.SLOT_PROVIDER_INHERIT,
+                llmSource = normSource,
                 judgeLevelOverride = normJudge(j.optString("judge_level_override")),
                 replyDelayMinMs = j.optInt("reply_delay_min_ms", 0).coerceAtLeast(0),
                 replyDelayMaxMs = j.optInt("reply_delay_max_ms", 0).coerceAtLeast(0),
@@ -407,7 +432,8 @@ object BotStore {
                     .put("persona", b.persona)
                     .put("enabled", b.enabled)
                     .put("name", b.name)
-                    .put("use_global_llm", b.useGlobalLlm)
+                    .put("use_global_llm", b.llmSource == SLOT_PROVIDER_INHERIT)
+                    .put("llm_source", b.llmSource)
                     // 每 bot 的判定 / 延迟覆盖（"" 与 0 = 用全局），Python 侧按 bot 现读
                     .put("judge_level_override", b.judgeLevelOverride)
                     .put("reply_delay_min_ms", b.replyDelayMinMs)
@@ -442,12 +468,49 @@ object BotStore {
             sp(this).edit().putString("llm_api", v.trim()).apply()
         }
 
-    /** 模型来源默认值：HTTP OpenAI 兼容接口。 */
+    /** 模型来源默认值：HTTP OpenAI 兼容接口（旧值，兼容解析时视作第一个 HTTP 配置）。 */
     const val DEFAULT_LLM_PROVIDER = "http"
+
+    /** 多 HTTP API 来源统一前缀（如 http:http-1）。 */
+    const val HTTP_SOURCE_PREFIX = "http:"
 
     /** 槽位来源特殊值：跟随主来源 / 关闭。 */
     const val SLOT_PROVIDER_INHERIT = "inherit"
     const val SLOT_PROVIDER_OFF = "off"
+
+    /** prefs 里保存 HTTP API 配置数组的键名（不含 key）。 */
+    const val KEY_HTTP_APIS = "http_apis"
+
+    /** HTTP API id 合法格式（如 http-1、http-2）。 */
+    private val VALID_HTTP_ID_RE = Regex("^[a-z0-9][a-z0-9_-]{0,63}$")
+    private val HTTP_NUM_RE = Regex("^http-(\\d+)$")
+
+    /** 判断来源值是否为 HTTP（含旧值 "http" 与新值 "http:<id>"）。 */
+    fun isHttpSource(raw: String?): Boolean {
+        val norm = raw?.trim()?.lowercase(Locale.US).orEmpty()
+        return norm == DEFAULT_LLM_PROVIDER ||
+            (norm.startsWith(HTTP_SOURCE_PREFIX) && isValidHttpApiId(norm.removePrefix(HTTP_SOURCE_PREFIX)))
+    }
+
+    /** 校验 HTTP API id 是否合法。 */
+    fun isValidHttpApiId(id: String?): Boolean {
+        val clean = id?.trim()?.lowercase(Locale.US).orEmpty()
+        return clean.isNotEmpty() && VALID_HTTP_ID_RE.matches(clean)
+    }
+
+    /** 提取 "http:<id>" 中的 id；旧值 "http" 或非 HTTP 返回 null。 */
+    fun httpIdOf(raw: String?): String? {
+        val norm = raw?.trim()?.lowercase(Locale.US).orEmpty()
+        if (!norm.startsWith(HTTP_SOURCE_PREFIX)) return null
+        val id = norm.removePrefix(HTTP_SOURCE_PREFIX).trim()
+        return id.takeIf { isValidHttpApiId(it) }
+    }
+
+    /** 构造标准 HTTP 来源值 "http:<id>"。 */
+    fun httpSourceValue(id: String): String = HTTP_SOURCE_PREFIX + id.trim().lowercase(Locale.US)
+
+    /** 某条 HTTP API 的加密密钥在 SharedPreferences 中的键名。 */
+    fun httpKeyPrefName(id: String): String = "http_api_key_" + id.trim().lowercase(Locale.US)
 
     /** 本地 CLI 默认超时与合法区间（秒），与 LocalCliRunner 同一口径。 */
     const val DEFAULT_LOCAL_TIMEOUT_SEC = 60
@@ -459,31 +522,366 @@ object BotStore {
     const val MIN_LOCAL_QUOTA_LIMIT_PERCENT = 0
     const val MAX_LOCAL_QUOTA_LIMIT_PERCENT = 100
 
-    /** 归一化模型来源值：仅认 http / codex-local / agy-local，其余回落 http。 */
-    fun normalizeLlmProvider(raw: String?): String = when (raw?.trim()?.lowercase()) {
-        LocalCliRunner.PROVIDER_CODEX -> LocalCliRunner.PROVIDER_CODEX
-        LocalCliRunner.PROVIDER_AGY -> LocalCliRunner.PROVIDER_AGY
-        else -> DEFAULT_LLM_PROVIDER
+    /** 归一化模型来源值：支持 http:<id> / http（映射为首个 HTTP 配置） / codex-local / agy-local。 */
+    fun normalizeLlmProvider(raw: String?, httpApis: List<HttpApiConfig> = emptyList()): String {
+        val norm = raw?.trim()?.lowercase(Locale.US).orEmpty()
+        val firstHttp = httpApis.firstOrNull()?.let { httpSourceValue(it.id) } ?: DEFAULT_LLM_PROVIDER
+        return when {
+            norm == LocalCliRunner.PROVIDER_CODEX -> LocalCliRunner.PROVIDER_CODEX
+            norm == LocalCliRunner.PROVIDER_AGY -> LocalCliRunner.PROVIDER_AGY
+            norm.startsWith(HTTP_SOURCE_PREFIX) -> {
+                val id = norm.removePrefix(HTTP_SOURCE_PREFIX).trim()
+                if (isValidHttpApiId(id)) httpSourceValue(id) else firstHttp
+            }
+            norm == DEFAULT_LLM_PROVIDER -> firstHttp
+            else -> firstHttp
+        }
     }
 
     /**
-     * 归一化槽位来源值：支持 inherit / http / codex-local / agy-local / off。
+     * 归一化槽位来源值：支持 inherit / http:<id> / http / codex-local / agy-local / off。
      * 与 Python 侧 _provider_for 同一口径：
      * - 仅 null（缺键）/ 空串 / 显式 "inherit" 允许继承；
      * - [allowLocal] 为 false（识图槽位）时，本地来源统一视为 off；
      * - 其余未知值一律按 "off" 处理（绝不回落成 inherit）。
      */
-    fun normalizeSlotProvider(raw: String?, allowLocal: Boolean = true): String {
-        val norm = raw?.trim()?.lowercase(java.util.Locale.US)
+    fun normalizeSlotProvider(
+        raw: String?,
+        allowLocal: Boolean = true,
+        httpApis: List<HttpApiConfig> = emptyList(),
+    ): String {
+        val norm = raw?.trim()?.lowercase(Locale.US)
+        val firstHttp = httpApis.firstOrNull()?.let { httpSourceValue(it.id) } ?: DEFAULT_LLM_PROVIDER
         return when {
             norm.isNullOrEmpty() || norm == SLOT_PROVIDER_INHERIT -> SLOT_PROVIDER_INHERIT
-            norm == DEFAULT_LLM_PROVIDER -> DEFAULT_LLM_PROVIDER
+            norm == DEFAULT_LLM_PROVIDER -> firstHttp
+            norm.startsWith(HTTP_SOURCE_PREFIX) -> {
+                val id = norm.removePrefix(HTTP_SOURCE_PREFIX).trim()
+                if (isValidHttpApiId(id)) httpSourceValue(id) else SLOT_PROVIDER_OFF
+            }
             norm == SLOT_PROVIDER_OFF -> SLOT_PROVIDER_OFF
             norm == LocalCliRunner.PROVIDER_CODEX ->
                 if (allowLocal) LocalCliRunner.PROVIDER_CODEX else SLOT_PROVIDER_OFF
             norm == LocalCliRunner.PROVIDER_AGY ->
                 if (allowLocal) LocalCliRunner.PROVIDER_AGY else SLOT_PROVIDER_OFF
             else -> SLOT_PROVIDER_OFF
+        }
+    }
+
+    /** 归一化每 bot 的 llm_source：inherit | http:<id> | http | codex-local | agy-local。 */
+    fun normalizeBotLlmSource(raw: String?, httpApis: List<HttpApiConfig> = emptyList()): String {
+        val norm = raw?.trim()?.lowercase(Locale.US)
+        val firstHttp = httpApis.firstOrNull()?.let { httpSourceValue(it.id) } ?: DEFAULT_LLM_PROVIDER
+        return when {
+            norm.isNullOrEmpty() || norm == SLOT_PROVIDER_INHERIT -> SLOT_PROVIDER_INHERIT
+            norm == DEFAULT_LLM_PROVIDER -> firstHttp
+            norm.startsWith(HTTP_SOURCE_PREFIX) -> {
+                val id = norm.removePrefix(HTTP_SOURCE_PREFIX).trim()
+                if (isValidHttpApiId(id)) httpSourceValue(id) else SLOT_PROVIDER_INHERIT
+            }
+            norm == LocalCliRunner.PROVIDER_CODEX -> LocalCliRunner.PROVIDER_CODEX
+            norm == LocalCliRunner.PROVIDER_AGY -> LocalCliRunner.PROVIDER_AGY
+            else -> SLOT_PROVIDER_INHERIT
+        }
+    }
+
+    /** 解析 JSONArray 或 JSON 文本为去重、合法的 [HttpApiConfig] 列表（绝不读取/保留 key）。 */
+    fun parseHttpApisJson(raw: Any?): List<HttpApiConfig> {
+        val arr = when (raw) {
+            is JSONArray -> raw
+            is String -> runCatching {
+                val t = raw.trim()
+                if (t.isEmpty()) null else JSONArray(t)
+            }.getOrNull()
+            else -> null
+        } ?: return emptyList()
+        val seen = HashSet<String>()
+        val out = ArrayList<HttpApiConfig>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val id = o.optString("id", "").trim().lowercase(Locale.US)
+            if (!isValidHttpApiId(id) || !seen.add(id)) continue
+            val name = o.optString("name", "").trim().ifBlank { defaultHttpApiName(id) }
+            val api = o.optString("api", "").trim()
+            val model = o.optString("model", "").trim()
+            out.add(HttpApiConfig(id = id, name = name, api = api, model = model))
+        }
+        return out
+    }
+
+    private fun defaultHttpApiName(id: String): String {
+        val m = HTTP_NUM_RE.matchEntire(id.trim().lowercase(Locale.US))
+        return if (m != null) "HTTP API-${m.groupValues[1]}" else id
+    }
+
+    /** 将 [HttpApiConfig] 列表序列化为公开 JSONArray（不含 key）。 */
+    fun httpApisToJsonArray(apis: List<HttpApiConfig>): JSONArray {
+        val arr = JSONArray()
+        apis.forEach { arr.put(it.toPublicJson()) }
+        return arr
+    }
+
+    /** 计算下一个自增 HTTP API id（http-1, http-2, ...）。 */
+    fun nextHttpApiId(apis: List<HttpApiConfig>): String {
+        var maxNum = 0
+        val used = HashSet<String>()
+        apis.forEach { item ->
+            val low = item.id.trim().lowercase(Locale.US)
+            used.add(low)
+            val m = HTTP_NUM_RE.matchEntire(low)
+            if (m != null) {
+                val n = m.groupValues[1].toIntOrNull() ?: 0
+                if (n > maxNum) maxNum = n
+            }
+        }
+        var next = maxNum + 1
+        while ("http-$next" in used) next++
+        return "http-$next"
+    }
+
+    /** 根据下一个 id 生成默认名字（如 HTTP API-1），如撞名则继续递增。 */
+    fun nextHttpApiName(apis: List<HttpApiConfig>): String {
+        val id = nextHttpApiId(apis)
+        val existingNames = apis.map { it.name.trim() }.toSet()
+        var candidate = defaultHttpApiName(id)
+        if (candidate !in existingNames) return candidate
+        var n = (HTTP_NUM_RE.matchEntire(id)?.groupValues?.get(1)?.toIntOrNull() ?: 1) + 1
+        while ("HTTP API-$n" in existingNames) n++
+        return "HTTP API-$n"
+    }
+
+    /** 读取指定 HTTP API 的加密密钥状态（区分「为空」与「原密文暂解不开」）。 */
+    fun readHttpApiKeyState(ctx: Context, id: String): SecureStore.PrefState {
+        val clean = id.trim().lowercase(Locale.US)
+        if (!isValidHttpApiId(clean)) return SecureStore.PrefState("", false)
+        val prefs = sp(ctx)
+        val prefKey = httpKeyPrefName(clean)
+        if (prefs.contains(prefKey)) {
+            return SecureStore.readPrefState(prefs, prefKey)
+        }
+        // 兼容升级兜底：尚未复制密钥时，http-1 允许回退读旧全局 llm_key
+        if (clean == "http-1" && prefs.contains("llm_key")) {
+            return SecureStore.readPrefState(prefs, "llm_key")
+        }
+        return SecureStore.PrefState("", false)
+    }
+
+    fun readHttpApiKey(ctx: Context, id: String): String = readHttpApiKeyState(ctx, id).plain
+
+    fun writeHttpApiKey(
+        ctx: Context,
+        id: String,
+        key: String,
+        allowClearBroken: Boolean = false,
+    ) {
+        val clean = id.trim().lowercase(Locale.US)
+        if (!isValidHttpApiId(clean)) return
+        SecureStore.writePref(sp(ctx), httpKeyPrefName(clean), key, allowClearBroken = allowClearBroken)
+    }
+
+    fun deleteHttpApiKey(ctx: Context, id: String) {
+        val clean = id.trim().lowercase(Locale.US)
+        if (!isValidHttpApiId(clean)) return
+        sp(ctx).edit().remove(httpKeyPrefName(clean)).commit()
+    }
+
+    /**
+     * 读取或迁移 HTTP API 配置列表（仅在 [llmJsonLock] 下调用）。
+     *
+     * 若 prefs 与 llm.json 均未含 http_apis，且旧全局 api / key 有值，则自动迁移建 http-1（「HTTP API-1」），
+     * 并把旧 llm_key 密文/明文安全迁移到 http_api_key_http-1。
+     */
+    private fun resolveHttpApisFrom(
+        prefs: android.content.SharedPreferences,
+        existing: JSONObject?,
+    ): List<HttpApiConfig> {
+        if (prefs.contains(KEY_HTTP_APIS)) {
+            return parseHttpApisJson(prefs.getString(KEY_HTTP_APIS, ""))
+        }
+        if (existing != null && existing.has(KEY_HTTP_APIS) && !existing.isNull(KEY_HTTP_APIS)) {
+            val fromFile = parseHttpApisJson(existing.opt(KEY_HTTP_APIS))
+            return fromFile
+        }
+        // 旧配置升级迁移：存在全局 api 或 key 时自动建 http-1（「HTTP API-1」）
+        val legacyApi = prefs.getString("llm_api", "").orEmpty().trim()
+            .ifBlank { (existing?.opt("api") as? String)?.trim().orEmpty() }
+        val legacyModel = prefs.getString("llm_model", "").orEmpty().trim()
+            .ifBlank { (existing?.opt("model") as? String)?.trim().orEmpty() }
+        val legacyKeyRaw = prefs.getString("llm_key", "").orEmpty().trim()
+        if (legacyApi.isBlank() && legacyKeyRaw.isBlank()) {
+            return emptyList()
+        }
+        val migrated = listOf(
+            HttpApiConfig(
+                id = "http-1",
+                name = "HTTP API-1",
+                api = legacyApi,
+                model = legacyModel.ifBlank { "deepseek-chat" },
+            )
+        )
+        val edit = prefs.edit().putString(KEY_HTTP_APIS, httpApisToJsonArray(migrated).toString())
+        val targetKeyPref = httpKeyPrefName("http-1")
+        if (!prefs.contains(targetKeyPref) && legacyKeyRaw.isNotEmpty()) {
+            if (SecureStore.isEncrypted(legacyKeyRaw)) {
+                edit.putString(targetKeyPref, legacyKeyRaw)
+            } else {
+                val enc = SecureStore.encryptOrNull(legacyKeyRaw)
+                if (enc != null) edit.putString(targetKeyPref, enc)
+            }
+        }
+        // 旧值 "http" 顺手迁到 "http:http-1"
+        if (prefs.contains("provider") && prefs.getString("provider", "").orEmpty().trim().equals("http", true)) {
+            edit.putString("provider", httpSourceValue("http-1"))
+        }
+        for (slotKey in listOf("judge_provider", "summary_provider", "search_llm_provider", "vision_provider")) {
+            if (prefs.contains(slotKey) && prefs.getString(slotKey, "").orEmpty().trim().equals("http", true)) {
+                edit.putString(slotKey, httpSourceValue("http-1"))
+            }
+        }
+        edit.commit()
+        return migrated
+    }
+
+    /** 线程安全读取全局 HTTP API 列表（含自动旧配置迁移）。 */
+    fun loadHttpApis(ctx: Context): List<HttpApiConfig> = synchronized(llmJsonLock) {
+        val prefs = sp(ctx)
+        val existing = if (!prefs.contains(KEY_HTTP_APIS)) readLlmJsonFile(ctx) else null
+        resolveHttpApisFrom(prefs, existing)
+    }
+
+    /** 保存 HTTP API 列表到 prefs + llm.json（不含 key）。 */
+    fun saveHttpApis(ctx: Context, apis: List<HttpApiConfig>): Boolean = synchronized(llmJsonLock) {
+        val clean = apis.mapNotNull { item ->
+            val id = item.id.trim().lowercase(Locale.US)
+            if (!isValidHttpApiId(id)) return@mapNotNull null
+            HttpApiConfig(
+                id = id,
+                name = item.name.trim().ifBlank { defaultHttpApiName(id) },
+                api = item.api.trim(),
+                model = item.model.trim(),
+            )
+        }
+        val first = clean.firstOrNull()
+        val edit = sp(ctx).edit()
+            .putString(KEY_HTTP_APIS, httpApisToJsonArray(clean).toString())
+        if (first != null) {
+            edit.putString("llm_api", first.api)
+            edit.putString("llm_model", first.model)
+        }
+        val prefsOk = edit.commit()
+        prefsOk && writeLlmJson(ctx)
+    }
+
+    /** 新增或更新单个 HTTP API（含其加密 key）并原子写入 llm.json。 */
+    fun upsertHttpApi(
+        ctx: Context,
+        item: HttpApiConfig,
+        key: String,
+        allowClearBroken: Boolean = false,
+    ): Boolean = synchronized(llmJsonLock) {
+        val id = item.id.trim().lowercase(Locale.US)
+        if (!isValidHttpApiId(id)) return@synchronized false
+        val current = resolveHttpApisFrom(sp(ctx), readLlmJsonFile(ctx)).toMutableList()
+        val cleanItem = HttpApiConfig(
+            id = id,
+            name = item.name.trim().ifBlank { defaultHttpApiName(id) },
+            api = item.api.trim(),
+            model = item.model.trim(),
+        )
+        val idx = current.indexOfFirst { it.id == id }
+        if (idx >= 0) current[idx] = cleanItem else current.add(cleanItem)
+        writeHttpApiKey(ctx, id, key, allowClearBroken = allowClearBroken)
+        // 如果这是第一个 HTTP API 且原主来源是空/旧值 "http"，顺手绑定到它
+        val prefs = sp(ctx)
+        val rawProvider = prefs.getString("provider", "").orEmpty().trim().lowercase(Locale.US)
+        if (current.size == 1 && (rawProvider.isEmpty() || rawProvider == DEFAULT_LLM_PROVIDER)) {
+            prefs.edit().putString("provider", httpSourceValue(id)).commit()
+        }
+        if (id == current.firstOrNull()?.id) {
+            SecureStore.writePref(prefs, "llm_key", key, allowClearBroken = allowClearBroken)
+        }
+        saveHttpApis(ctx, current)
+    }
+
+    /** 删除单个 HTTP API 及其加密密钥，并原子更新 llm.json。调用前应先检查 [httpApiReferences]。 */
+    fun deleteHttpApi(ctx: Context, id: String): Boolean = synchronized(llmJsonLock) {
+        val cleanId = id.trim().lowercase(Locale.US)
+        val current = resolveHttpApisFrom(sp(ctx), readLlmJsonFile(ctx))
+        val next = current.filter { it.id != cleanId }
+        deleteHttpApiKey(ctx, cleanId)
+        saveHttpApis(ctx, next)
+    }
+
+    /**
+     * 检查指定 HTTP API 是否被全局主来源、四个槽位或任意 bot 引用。
+     * 返回引用方名称列表；空列表表示可安全删除。
+     */
+    fun httpApiReferences(
+        ctx: Context,
+        id: String,
+        effectiveLocal: EffectiveLocalConfig? = null,
+    ): List<String> {
+        val cleanId = id.trim().lowercase(Locale.US)
+        val target = httpSourceValue(cleanId)
+        val cfg = effectiveLocal ?: readEffectiveLocalConfig(ctx)
+        val firstId = cfg.httpApis.firstOrNull()?.id
+        fun matches(src: String): Boolean {
+            val norm = src.trim().lowercase(Locale.US)
+            return norm == target || (norm == DEFAULT_LLM_PROVIDER && firstId == cleanId)
+        }
+        val refs = ArrayList<String>()
+        if (matches(cfg.provider)) refs.add("主回复来源")
+        if (matches(cfg.judgeProvider)) refs.add("判定来源")
+        if (matches(cfg.summaryProvider)) refs.add("摘要来源")
+        if (matches(cfg.searchLlmProvider)) refs.add("搜索-LLM 来源")
+        if (matches(cfg.visionProvider)) refs.add("识图来源")
+        load(ctx).forEach { b ->
+            if (matches(b.llmSource)) {
+                refs.add("Bot「${b.title}」")
+            }
+        }
+        return refs
+    }
+
+    /**
+     * 构造包含明文 key 的 HTTP API JSON 串，**仅用于进程内推给 Python 内存（set_llm）**，绝不落盘。
+     */
+    fun httpApisWithKeysJson(ctx: Context): String {
+        val apis = loadHttpApis(ctx)
+        val arr = JSONArray()
+        apis.forEach { item ->
+            arr.put(
+                JSONObject()
+                    .put("id", item.id)
+                    .put("name", item.name)
+                    .put("api", item.api)
+                    .put("model", item.model)
+                    .put("key", readHttpApiKey(ctx, item.id))
+            )
+        }
+        return arr.toString()
+    }
+
+    /** 按来源值解析当前对应的 HTTP API 配置（支持 http:<id> 与旧值 http）。 */
+    fun findHttpApi(apis: List<HttpApiConfig>, source: String?): HttpApiConfig? {
+        val norm = source?.trim()?.lowercase(Locale.US).orEmpty()
+        if (norm == DEFAULT_LLM_PROVIDER) return apis.firstOrNull()
+        val id = httpIdOf(norm) ?: return null
+        return apis.firstOrNull { it.id == id }
+    }
+
+    /** 把来源值翻译成给人看的短名（如「HTTP API-1」/「Codex 本地」/「Antigravity 本地」）。 */
+    fun sourceDisplayName(source: String?, apis: List<HttpApiConfig>): String {
+        val norm = source?.trim()?.lowercase(Locale.US).orEmpty()
+        return when {
+            norm.isEmpty() || norm == SLOT_PROVIDER_INHERIT -> "跟随全局"
+            norm == SLOT_PROVIDER_OFF -> "关闭"
+            norm == LocalCliRunner.PROVIDER_CODEX -> "Codex 本地"
+            norm == LocalCliRunner.PROVIDER_AGY -> "Antigravity 本地"
+            isHttpSource(norm) -> findHttpApi(apis, norm)?.name
+                ?: httpIdOf(norm)?.let { "HTTP（已删除：$it）" }
+                ?: "HTTP API"
+            else -> norm
         }
     }
 
@@ -583,6 +981,7 @@ object BotStore {
         val localQuotaLimitPercent: Int = DEFAULT_LOCAL_QUOTA_LIMIT_PERCENT,
         val localModelCodex: String = "",
         val localModelAgy: String = "",
+        val httpApis: List<HttpApiConfig> = emptyList(),
     ) {
         /** 按本地来源解析最终生效的模型名：优先专用键，留空回落通用 local_model。 */
         fun effectiveLocalModelFor(targetProvider: String): String = when (targetProvider) {
@@ -603,19 +1002,20 @@ object BotStore {
         existing: JSONObject?,
         key: String,
         allowLocal: Boolean = true,
+        httpApis: List<HttpApiConfig> = emptyList(),
     ): String = if (prefs.contains(key)) {
         val raw = runCatching { prefs.getString(key, null) }.getOrNull()
         // 仅 null / 空串 / "inherit" 允许继承；prefs 里存在非字符串脏值时按未知值处理为 off
         if (raw == null && runCatching { prefs.all[key] }.getOrNull() != null) {
             SLOT_PROVIDER_OFF
         } else {
-            normalizeSlotProvider(raw, allowLocal)
+            normalizeSlotProvider(raw, allowLocal, httpApis)
         }
     } else if (existing == null || !existing.has(key) || existing.isNull(key)) {
         SLOT_PROVIDER_INHERIT
     } else {
         when (val raw = existing.opt(key)) {
-            is String -> normalizeSlotProvider(raw, allowLocal)
+            is String -> normalizeSlotProvider(raw, allowLocal, httpApis)
             else -> SLOT_PROVIDER_OFF
         }
     }
@@ -635,11 +1035,13 @@ object BotStore {
     }
 
     private fun resolveLocalConfigFrom(prefs: android.content.SharedPreferences, existing: JSONObject?): EffectiveLocalConfig {
+        val httpApis = resolveHttpApisFrom(prefs, existing)
         val resolvedProvider = if (prefs.contains("provider")) {
-            normalizeLlmProvider(prefs.getString("provider", DEFAULT_LLM_PROVIDER))
+            normalizeLlmProvider(prefs.getString("provider", DEFAULT_LLM_PROVIDER), httpApis)
         } else {
             val raw = existing?.opt("provider")
-            if (raw is String) normalizeLlmProvider(raw) else DEFAULT_LLM_PROVIDER
+            if (raw is String) normalizeLlmProvider(raw, httpApis)
+            else normalizeLlmProvider(DEFAULT_LLM_PROVIDER, httpApis)
         }
         val resolvedLocalModel = if (prefs.contains("local_model")) {
             prefs.getString("local_model", "").orEmpty().trim()
@@ -669,10 +1071,10 @@ object BotStore {
                     ?.takeIf { it in MIN_LOCAL_TIMEOUT_SEC..MAX_LOCAL_TIMEOUT_SEC }
                 ?: DEFAULT_LOCAL_TIMEOUT_SEC
         }
-        val resolvedJudge = resolveSlotFrom(prefs, existing, "judge_provider", allowLocal = true)
-        val resolvedSummary = resolveSlotFrom(prefs, existing, "summary_provider", allowLocal = true)
-        val resolvedSearch = resolveSlotFrom(prefs, existing, "search_llm_provider", allowLocal = true)
-        val resolvedVision = resolveSlotFrom(prefs, existing, "vision_provider", allowLocal = false)
+        val resolvedJudge = resolveSlotFrom(prefs, existing, "judge_provider", allowLocal = true, httpApis = httpApis)
+        val resolvedSummary = resolveSlotFrom(prefs, existing, "summary_provider", allowLocal = true, httpApis = httpApis)
+        val resolvedSearch = resolveSlotFrom(prefs, existing, "search_llm_provider", allowLocal = true, httpApis = httpApis)
+        val resolvedVision = resolveSlotFrom(prefs, existing, "vision_provider", allowLocal = false, httpApis = httpApis)
 
         // 迁移逻辑：缺键时 enabled_http 默认 true；enabled_codex_local / enabled_agy_local 默认 false，
         // 但若现有主来源或槽位已是 codex-local / agy-local 则自动迁移为 true
@@ -715,10 +1117,12 @@ object BotStore {
             localQuotaLimitPercent = resolvedQuotaLimit,
             localModelCodex = resolvedLocalModelCodex,
             localModelAgy = resolvedLocalModelAgy,
+            httpApis = httpApis,
         )
     }
 
     private val LOCAL_CONFIG_PREF_KEYS = arrayOf(
+        KEY_HTTP_APIS,
         "provider", "local_model", "local_model_codex", "local_model_agy", "local_timeout_sec",
         "enabled_http", "enabled_codex_local", "enabled_agy_local",
         "judge_provider", "summary_provider", "search_llm_provider", "vision_provider",
@@ -1352,10 +1756,16 @@ object BotStore {
         val existing = readLlmJsonFile(ctx)
         val prefs = sp(ctx)
         val localCfg = resolveLocalConfigFrom(prefs, existing)
-        val api = ctx.llmApi
+        val primaryHttp = findHttpApi(localCfg.httpApis, localCfg.provider)
+            ?: localCfg.httpApis.firstOrNull()
+        val api = primaryHttp?.api ?: ctx.llmApi
+        val model = primaryHttp?.model?.ifBlank { "deepseek-chat" }
+            ?: ctx.llmModel.ifBlank { "deepseek-chat" }
 
         val o = mergeLlmJsonBase(existing, api = api, provider = localCfg.provider)
-            // 模型来源与本地 CLI 参数（http | codex-local | agy-local）
+            // 多 HTTP API 配置（不含 key，key 仅走 SecureStore + 内存 pushRuntimeConfig）
+            .put("http_apis", httpApisToJsonArray(localCfg.httpApis))
+            // 模型来源与本地 CLI 参数（http:<id> | codex-local | agy-local）
             .put("provider", localCfg.provider)
             .put("local_model", localCfg.localModel)
             .put("local_model_codex", localCfg.localModelCodex)
@@ -1371,7 +1781,7 @@ object BotStore {
             .put("vision_provider", localCfg.visionProvider)
             .put("local_quota_limit_percent", localCfg.localQuotaLimitPercent)
             .put("api", api)
-            .put("model", ctx.llmModel.ifBlank { "deepseek-chat" })
+            .put("model", model)
             // 四个槽位模型：空串就是「沿用主模型」，Python 侧按空回退（这里不复制主模型）
             .put("vision_model", ctx.llmVisionModel)
             .put("judge_model", ctx.llmJudgeModel)
@@ -1436,8 +1846,14 @@ object BotStore {
         }
         copy.remove("key")
         copy.remove("search_auth")
+        // 清理 http_apis 中可能被外部写入的任何 key 字段
+        copy.optJSONArray("http_apis")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                arr.optJSONObject(i)?.remove("key")
+            }
+        }
         val rawBalance = copy.opt("balance_api")
-        val keepBalance = provider == DEFAULT_LLM_PROVIDER &&
+        val keepBalance = isHttpSource(provider) &&
             rawBalance is String &&
             rawBalance.isNotBlank() &&
             sameOrigin(rawBalance, api)

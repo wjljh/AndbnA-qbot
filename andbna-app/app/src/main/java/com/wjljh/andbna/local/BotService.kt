@@ -491,14 +491,24 @@ object BotHost {
                 return false
             }
             val localCfg = BotStore.readEffectiveLocalConfig(c)
+            val httpApisJson = BotStore.httpApisWithKeysJson(c)
+            val primaryHttp = BotStore.findHttpApi(localCfg.httpApis, localCfg.provider)
+                ?: localCfg.httpApis.firstOrNull()
+            val primaryKey = primaryHttp?.let { BotStore.readHttpApiKey(c, it.id) } ?: c.llmKey
+            val primaryApi = primaryHttp?.api ?: c.llmApi
+            val primaryModel = primaryHttp?.model ?: c.llmModel
             // Key / search_auth / B 站 Cookie 均不明文落盘，仅经内存接口推入 Python 进程
             // 四个槽位（识图/判定/摘要/搜索）留空 = 沿用主模型，由 Python 侧 _conf_for 回退
-            // 若 Python 侧 set_llm 已扩展槽位/额度参数则传 15 参，否则兼容 10 参或 7 参调用并同步到 _llm 内存字典
+            // 若 Python 侧 set_llm 已扩展多 HTTP API / 槽位 / 额度参数则按签名传参，兼容旧 7/10/15 参调用
             val setLlmParams = runCatching {
                 val fn = m["set_llm"]
                 val inspect = Python.getInstance().getModule("inspect")
                 inspect.callAttr("signature", fn)["parameters"]
             }.getOrNull()
+            val setLlmSupportsHttpApis = runCatching {
+                setLlmParams != null &&
+                    setLlmParams.callAttr("__contains__", "http_apis").toBoolean()
+            }.getOrDefault(false)
             val setLlmSupportsLocalModels = runCatching {
                 setLlmParams != null &&
                     setLlmParams.callAttr("__contains__", "local_model_codex").toBoolean() &&
@@ -519,9 +529,25 @@ object BotHost {
                 setLlmParams != null && setLlmParams.callAttr("__contains__", "provider").toBoolean()
             }.getOrDefault(false)
             when {
+                setLlmSupportsSlots && setLlmSupportsLocalModels && setLlmSupportsEnabledFlags && setLlmSupportsHttpApis -> {
+                    m.callAttr(
+                        "set_llm", primaryKey, primaryApi, primaryModel, c.llmVisionModel,
+                        c.llmJudgeModel, c.llmSummaryModel, c.llmSearchModel,
+                        localCfg.provider, localCfg.localModel, localCfg.localTimeoutSec,
+                        localCfg.judgeProvider, localCfg.summaryProvider,
+                        localCfg.searchLlmProvider, localCfg.visionProvider,
+                        localCfg.localQuotaLimitPercent,
+                        Kwarg("enabled_http", localCfg.enabledHttp),
+                        Kwarg("enabled_codex_local", localCfg.enabledCodexLocal),
+                        Kwarg("enabled_agy_local", localCfg.enabledAgyLocal),
+                        Kwarg("local_model_codex", localCfg.localModelCodex),
+                        Kwarg("local_model_agy", localCfg.localModelAgy),
+                        Kwarg("http_apis", httpApisJson),
+                    )
+                }
                 setLlmSupportsSlots && setLlmSupportsLocalModels && setLlmSupportsEnabledFlags -> {
                     m.callAttr(
-                        "set_llm", c.llmKey, c.llmApi, c.llmModel, c.llmVisionModel,
+                        "set_llm", primaryKey, primaryApi, primaryModel, c.llmVisionModel,
                         c.llmJudgeModel, c.llmSummaryModel, c.llmSearchModel,
                         localCfg.provider, localCfg.localModel, localCfg.localTimeoutSec,
                         localCfg.judgeProvider, localCfg.summaryProvider,
@@ -533,10 +559,17 @@ object BotHost {
                         Kwarg("local_model_codex", localCfg.localModelCodex),
                         Kwarg("local_model_agy", localCfg.localModelAgy),
                     )
+                    runCatching {
+                        val llmDict = m["_llm"]
+                        if (llmDict != null) {
+                            val jsonMod = Python.getInstance().getModule("json")
+                            llmDict.callAttr("__setitem__", "http_apis", jsonMod.callAttr("loads", httpApisJson))
+                        }
+                    }
                 }
                 setLlmSupportsSlots && setLlmSupportsLocalModels -> {
                     m.callAttr(
-                        "set_llm", c.llmKey, c.llmApi, c.llmModel, c.llmVisionModel,
+                        "set_llm", primaryKey, primaryApi, primaryModel, c.llmVisionModel,
                         c.llmJudgeModel, c.llmSummaryModel, c.llmSearchModel,
                         localCfg.provider, localCfg.localModel, localCfg.localTimeoutSec,
                         localCfg.judgeProvider, localCfg.summaryProvider,
@@ -548,7 +581,7 @@ object BotHost {
                 }
                 setLlmSupportsSlots -> {
                     m.callAttr(
-                        "set_llm", c.llmKey, c.llmApi, c.llmModel, c.llmVisionModel,
+                        "set_llm", primaryKey, primaryApi, primaryModel, c.llmVisionModel,
                         c.llmJudgeModel, c.llmSummaryModel, c.llmSearchModel,
                         localCfg.provider, localCfg.localModel, localCfg.localTimeoutSec,
                         localCfg.judgeProvider, localCfg.summaryProvider,
@@ -568,7 +601,7 @@ object BotHost {
                 }
                 setLlmSupportsLocal -> {
                     m.callAttr(
-                        "set_llm", c.llmKey, c.llmApi, c.llmModel, c.llmVisionModel,
+                        "set_llm", primaryKey, primaryApi, primaryModel, c.llmVisionModel,
                         c.llmJudgeModel, c.llmSummaryModel, c.llmSearchModel,
                         localCfg.provider, localCfg.localModel, localCfg.localTimeoutSec,
                     )
@@ -587,7 +620,7 @@ object BotHost {
                 }
                 else -> {
                     m.callAttr(
-                        "set_llm", c.llmKey, c.llmApi, c.llmModel, c.llmVisionModel,
+                        "set_llm", primaryKey, primaryApi, primaryModel, c.llmVisionModel,
                         c.llmJudgeModel, c.llmSummaryModel, c.llmSearchModel,
                     )
                     runCatching {

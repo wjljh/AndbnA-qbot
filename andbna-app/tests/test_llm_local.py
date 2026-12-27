@@ -571,5 +571,149 @@ class DispatchTests(unittest.TestCase):
                 self.assert_error("BAD_OUTPUT")
 
 
+class MultiHttpAndPerBotTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.base = self.root / "localbot"
+        self.bot1 = self.base / "bot1"
+        self.bot2 = self.base / "bot2"
+        self.bot3 = self.base / "bot3"
+        for d in (self.bot1, self.bot2, self.bot3):
+            d.mkdir(parents=True)
+        for context in (patch.object(br, "_base_dir", str(self.base)), patch.dict(br._llm, clear=True)):
+            context.start()
+            self.addCleanup(context.stop)
+
+    def write_llm(self, data):
+        tmp = self.base / "llm.tmp"
+        tmp.write_text(json.dumps(data), encoding="utf-8")
+        tmp.replace(self.base / "llm.json")
+
+    def write_bots(self, bots):
+        tmp = self.root / "localbots.tmp"
+        tmp.write_text(json.dumps(bots), encoding="utf-8")
+        tmp.replace(self.root / "localbots.json")
+
+    def test_multi_http_apis_slot_dispatch_and_keys_in_memory(self):
+        # llm.json 中不含 key，只存 id/name/api/model；key 仅经 set_llm(http_apis=...) 推入内存
+        self.write_llm({
+            "provider": "http:http-1",
+            "judge_provider": "http:http-2",
+            "summary_provider": "inherit",
+            "vision_provider": "http:http-2",
+            "enabled_http": True,
+            "http_apis": [
+                {"id": "http-1", "name": "主站", "api": "https://a.example.org/v1", "model": "m-a"},
+                {"id": "http-2", "name": "副站", "api": "https://b.example.org/v1", "model": "m-b"},
+            ],
+        })
+        # 仅磁盘（无 key）时 HTTP 凭据不全
+        self.assertIsNone(br._conf_for("reply"))
+        self.assertIsNone(br._conf_for("judge"))
+
+        mem_apis = json.dumps([
+            {"id": "http-1", "name": "主站", "api": "https://a.example.org/v1", "model": "m-a", "key": "sk-aaa"},
+            {"id": "http-2", "name": "副站", "api": "https://b.example.org/v1", "model": "m-b", "key": "sk-bbb"},
+        ])
+        self.assertIn("http_apis", inspect.signature(br.set_llm).parameters)
+        br.set_llm("sk-aaa", "https://a.example.org/v1", "m-a", http_apis=mem_apis)
+
+        reply = br._conf_for("reply")
+        judge = br._conf_for("judge")
+        summary = br._conf_for("summary")
+        vision = br._conf_for("vision")
+        self.assertEqual((reply["provider"], reply["api"], reply["model"], reply["key"]),
+                         ("http:http-1", "https://a.example.org/v1/chat/completions", "m-a", "sk-aaa"))
+        self.assertEqual((judge["provider"], judge["api"], judge["model"], judge["key"]),
+                         ("http:http-2", "https://b.example.org/v1/chat/completions", "m-b", "sk-bbb"))
+        self.assertEqual((summary["provider"], summary["model"], summary["key"]),
+                         ("http:http-1", "m-a", "sk-aaa"))
+        self.assertEqual((vision["provider"], vision["model"], vision["key"]),
+                         ("http:http-2", "m-b", "sk-bbb"))
+
+        # 关闭 enabled_http 后所有 http:<id> 均失效
+        br.set_llm("sk-aaa", "https://a.example.org/v1", "m-a", enabled_http=False, http_apis=mem_apis)
+        for slot in ("reply", "judge", "summary", "vision"):
+            self.assertIsNone(br._conf_for(slot))
+
+    def test_legacy_http_value_resolves_to_first_http_api_and_missing_id_fails_closed(self):
+        self.write_llm({
+            "provider": "http",
+            "judge_provider": "http:http-999",
+            "vision_provider": "http",
+            "enabled_http": True,
+        })
+        mem_apis = [
+            {"id": "http-1", "name": "第一套", "api": "https://one.example.org", "model": "m1", "key": "k1"},
+            {"id": "http-2", "name": "第二套", "api": "https://two.example.org", "model": "m2", "key": "k2"},
+        ]
+        br.set_llm("k1", "https://one.example.org", "m1", http_apis=mem_apis)
+        reply = br._conf_for("reply")
+        vision = br._conf_for("vision")
+        self.assertEqual((reply["provider"], reply["model"], reply["key"]), ("http:http-1", "m1", "k1"))
+        self.assertEqual((vision["provider"], vision["model"], vision["key"]), ("http:http-1", "m1", "k1"))
+        # 指向不存在的 id 不静默回退到其他 HTTP 配置
+        self.assertIsNone(br._conf_for("judge"))
+
+    def test_per_bot_llm_source_override_and_reply_dispatch(self):
+        self.write_llm({
+            "provider": "http:http-1",
+            "vision_provider": "inherit",
+            "summary_provider": "inherit",
+            "enabled_http": True,
+            "enabled_codex_local": True,
+            "enabled_agy_local": False,
+        })
+        mem_apis = [
+            {"id": "http-1", "name": "A", "api": "https://a.example.org", "model": "m-a", "key": "key-a"},
+            {"id": "http-2", "name": "B", "api": "https://b.example.org", "model": "m-b", "key": "key-b"},
+        ]
+        br.set_llm("key-a", "https://a.example.org", "m-a", http_apis=mem_apis)
+        self.write_bots([
+            {"appid": "bot1", "name": "一号", "enabled": True, "llm_source": "inherit"},
+            {"appid": "bot2", "name": "二号", "enabled": True, "llm_source": "http:http-2"},
+            {"appid": "bot3", "name": "三号", "enabled": True, "llm_source": "codex-local"},
+        ])
+
+        c1 = br._conf_for("reply", appid="bot1")
+        c2 = br._conf_for("reply", appid="bot2")
+        c3 = br._conf_for("reply", appid="bot3")
+        self.assertEqual((c1["provider"], c1["model"], c1["key"]), ("http:http-1", "m-a", "key-a"))
+        self.assertEqual((c2["provider"], c2["model"], c2["key"]), ("http:http-2", "m-b", "key-b"))
+        self.assertEqual(c3["provider"], "codex-local")
+        # bot3 走本地且 vision=inherit → 识图不可用；bot2 走 http:http-2 且 vision=inherit → 识图走 http-2
+        self.assertIsNone(br._conf_for("vision", appid="bot3"))
+        v2 = br._conf_for("vision", appid="bot2")
+        self.assertEqual((v2["provider"], v2["model"], v2["key"]), ("http:http-2", "m-b", "key-b"))
+
+        # _reply 真实派发：bot2 走 http-2（带 key-b），bot3 走 codex-local 桥
+        with patch.object(br, "_call_http_sync", return_value="来自B") as http_call, \
+                patch.object(llm_local, "_bridge_call", return_value={"ok": True, "text": "来自Codex"}) as bridge:
+            r2 = asyncio.run(br._reply("bot2", str(self.bot2), "p1", "", "你好"))
+            r3 = asyncio.run(br._reply("bot3", str(self.bot3), "p1", "", "你好"))
+        self.assertEqual(r2, "来自B")
+        self.assertEqual(r3, "来自Codex")
+        http_call.assert_called_once()
+        self.assertEqual((http_call.call_args.args[0]["api"], http_call.call_args.args[0]["key"],
+                          http_call.call_args.args[0]["model"]),
+                         ("https://b.example.org/chat/completions", "key-b", "m-b"))
+        bridge.assert_called_once()
+        self.assertEqual(bridge.call_args.args[0]["provider"], "codex-local")
+
+        # 余额查询也按 bot 各自的来源：bot3（本地）不查余额，bot2（http-2）查 b.example.org
+        with patch.object(br.threading, "Thread") as thread, patch.object(br, "_http_open") as http:
+            br._balance_tick(str(self.bot3), appid="bot3")
+            thread.assert_not_called()
+            br._balance_tick(str(self.bot2), appid="bot2")
+            thread.return_value.start.assert_called_once()
+            http.return_value.__enter__.return_value.read.return_value = b'{"balance_infos":[]}'
+            thread.call_args.kwargs["target"]()
+            req = http.call_args.args[0]
+            self.assertEqual(req.full_url, "https://b.example.org/user/balance")
+            self.assertEqual(req.get_header("Authorization"), "Bearer key-b")
+
+
 if __name__ == "__main__":
     unittest.main()

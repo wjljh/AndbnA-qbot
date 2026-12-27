@@ -295,8 +295,9 @@ private class SettingsVm(val ctx: Context, val scope: CoroutineScope) {
     // 不在组合期直接读 llm.json 或触发 Keystore/TEE 解密，改由 refreshModelSummary 在 IO 线程刷新有效配置
     var curProvider by mutableStateOf(BotStore.DEFAULT_LLM_PROVIDER)
     var curLocalModel by mutableStateOf("")
+    var curHttpName by mutableStateOf("")
     var curModel by mutableStateOf(SettingsPrefs.ui(ctx, "llm_model").ifBlank { "deepseek-chat" })
-    var curVision by mutableStateOf(SettingsPrefs.ui(ctx, "llm_vision_model"))
+    var curHttpCount by mutableStateOf(0)
     var keyConfigured by mutableStateOf(false)
     private var chatProbJob: Job? = null
     private var dailyLimitJob: Job? = null
@@ -305,19 +306,30 @@ private class SettingsVm(val ctx: Context, val scope: CoroutineScope) {
         scope.launch {
             val snap = withContext(Dispatchers.IO) {
                 val localCfg = BotStore.readEffectiveLocalConfig(ctx)
+                val activeHttp = BotStore.findHttpApi(localCfg.httpApis, localCfg.provider)
+                    ?: localCfg.httpApis.firstOrNull()
+                val hasKey = if (activeHttp != null) {
+                    val ks = BotStore.readHttpApiKeyState(ctx, activeHttp.id)
+                    ks.plain.isNotBlank() || ks.broken
+                } else {
+                    SettingsPrefs.ui(ctx, "llm_key").isNotBlank()
+                }
                 arrayOf(
                     localCfg.provider,
                     localCfg.effectiveLocalModelFor(localCfg.provider),
-                    SettingsPrefs.ui(ctx, "llm_model").ifBlank { "deepseek-chat" },
-                    SettingsPrefs.ui(ctx, "llm_vision_model"),
-                    if (SettingsPrefs.ui(ctx, "llm_key").isNotBlank()) "1" else "0",
+                    activeHttp?.name.orEmpty(),
+                    activeHttp?.model?.ifBlank { "deepseek-chat" }
+                        ?: SettingsPrefs.ui(ctx, "llm_model").ifBlank { "deepseek-chat" },
+                    localCfg.httpApis.size.toString(),
+                    if (hasKey) "1" else "0",
                 )
             }
             curProvider = snap[0]
             curLocalModel = snap[1]
-            curModel = snap[2]
-            curVision = snap[3]
-            keyConfigured = snap[4] == "1"
+            curHttpName = snap[2]
+            curModel = snap[3]
+            curHttpCount = snap[4].toIntOrNull() ?: 0
+            keyConfigured = snap[5] == "1"
         }
     }
 
@@ -344,17 +356,18 @@ private class SettingsVm(val ctx: Context, val scope: CoroutineScope) {
         }
     }
 
-    /** 入口行的小字：本地 CLI 显示对应来源；HTTP 显示当前主模型 + 识图模型（留空就写「同主模型」） */
+    /** 入口行的小字：本地 CLI 显示对应来源；HTTP 显示当前 HTTP API 名字 + 模型 */
     val llmSummary: String
         get() = when (curProvider) {
             LocalCliRunner.PROVIDER_CODEX ->
                 "本地 CLI · Codex" + if (curLocalModel.isNotBlank()) " · $curLocalModel" else ""
             LocalCliRunner.PROVIDER_AGY ->
                 "本地 CLI · Antigravity" + if (curLocalModel.isNotBlank()) " · $curLocalModel" else ""
-            else -> if (!keyConfigured) {
-                "没配 Key：只跑连通测试"
-            } else {
-                "在用 " + curModel + " · 识图 " + curVision.ifBlank { "同主模型" }
+            else -> when {
+                curHttpCount == 0 && !keyConfigured -> "未配置 HTTP API：只跑连通测试"
+                !keyConfigured -> (if (curHttpName.isNotBlank()) "$curHttpName · " else "") + "未填 Key"
+                curHttpName.isNotBlank() -> "在用 $curHttpName · $curModel"
+                else -> "在用 $curModel"
             }
         }
 

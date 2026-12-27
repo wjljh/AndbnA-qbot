@@ -1,5 +1,6 @@
 package com.wjljh.andbna.ui.component
 
+import android.content.Context
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
@@ -29,12 +30,16 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.wjljh.andbna.ModelCatalog
+import com.wjljh.andbna.local.BotStore
+import com.wjljh.andbna.local.HttpApiConfig
+import com.wjljh.andbna.local.LocalCliRunner
 import com.wjljh.andbna.local.PersonaAssets
+import com.wjljh.andbna.local.RuntimeInstaller
 import com.wjljh.andbna.ui.PanelColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.basic.Switch
@@ -290,28 +295,117 @@ fun BotFormPersonaSection(
     }
 }
 
+/** Bot 模型来源选择卡中的一条候选。 */
+data class BotModelChoice(
+    val value: String,
+    val title: String,
+    val summary: String,
+    val enabled: Boolean,
+)
+
+/** Bot 表单模型区块所需的可选来源快照（在 IO 线程组装）。 */
+data class BotModelOptionsState(
+    val globalLabel: String = "全局默认",
+    val choices: List<BotModelChoice> = emptyList(),
+    val httpApis: List<HttpApiConfig> = emptyList(),
+)
+
+/** 在 IO 线程加载全局模型来源、各 HTTP API 可用状态与本地 CLI 安装状态。 */
+fun loadBotModelOptions(ctx: Context): BotModelOptionsState {
+    val cfg = BotStore.readEffectiveLocalConfig(ctx)
+    val apis = cfg.httpApis
+    val globalLabel = BotStore.sourceDisplayName(cfg.provider, apis)
+    val rtObj = runCatching { JSONObject(RuntimeInstaller.status(ctx)) }.getOrNull()
+    val codexInstalled = rtObj?.optBoolean("codexInstalled", false) ?: false
+    val agyInstalled = rtObj?.optBoolean("agyInstalled", false) ?: false
+
+    val choices = ArrayList<BotModelChoice>()
+    choices.add(
+        BotModelChoice(
+            value = BotStore.SLOT_PROVIDER_INHERIT,
+            title = "跟随全局",
+            summary = "使用模型配置的主回复来源（当前：$globalLabel）",
+            enabled = true,
+        )
+    )
+    apis.forEach { item ->
+        val ks = BotStore.readHttpApiKeyState(ctx, item.id)
+        val hasKey = ks.plain.isNotBlank() || ks.broken
+        val hasApi = item.api.isNotBlank()
+        val usable = cfg.enabledHttp && hasApi && hasKey
+        val summary = when {
+            !cfg.enabledHttp -> "HTTP API 未在模型配置中启用"
+            !hasApi && !hasKey -> "未填接口地址和 API Key"
+            !hasApi -> "未填接口地址"
+            !hasKey -> "未填 API Key"
+            else -> "${item.model.ifBlank { "deepseek-chat" }} · ${item.api}"
+        }
+        choices.add(
+            BotModelChoice(
+                value = BotStore.httpSourceValue(item.id),
+                title = item.name,
+                summary = summary,
+                enabled = usable,
+            )
+        )
+    }
+    val codexUsable = cfg.enabledCodexLocal && codexInstalled
+    val codexModel = cfg.effectiveLocalModelFor(LocalCliRunner.PROVIDER_CODEX)
+    choices.add(
+        BotModelChoice(
+            value = LocalCliRunner.PROVIDER_CODEX,
+            title = "Codex 本地",
+            summary = when {
+                !cfg.enabledCodexLocal -> "未在模型配置中启用"
+                !codexInstalled -> "未安装（前往模型拓展安装）"
+                codexModel.isNotBlank() -> "本地 CLI · $codexModel"
+                else -> "使用手机内本地 Codex CLI"
+            },
+            enabled = codexUsable,
+        )
+    )
+    val agyUsable = cfg.enabledAgyLocal && agyInstalled
+    val agyModel = cfg.effectiveLocalModelFor(LocalCliRunner.PROVIDER_AGY)
+    choices.add(
+        BotModelChoice(
+            value = LocalCliRunner.PROVIDER_AGY,
+            title = "Antigravity 本地",
+            summary = when {
+                !cfg.enabledAgyLocal -> "未在模型配置中启用"
+                !agyInstalled -> "未安装（前往模型拓展安装）"
+                agyModel.isNotBlank() -> "本地 CLI · $agyModel"
+                else -> "使用手机内本地 Antigravity CLI"
+            },
+            enabled = agyUsable,
+        )
+    )
+    return BotModelOptionsState(
+        globalLabel = globalLabel,
+        choices = choices,
+        httpApis = apis,
+    )
+}
+
 /**
- * 模型区块：继承开关；关掉才显示「接口地址 / API Key / 模型」三件套 +「获取模型」。
- * 取模型走 [ModelCatalog]（GET {base}/v1/models），结果再进一个下拉里选。
- *
- * 组件自己持有「拉取中 / 候选模型」两个临时态 —— 两页都不需要重复这段。
+ * 模型区块：
+ *  · 继承 ON = 跟随全局（模型配置的主回复来源）；
+ *  · 继承 OFF = 显示「选择卡片」：跟随全局 + 各 HTTP API 配置（按名字）+ Codex 本地 + Antigravity 本地
+ *    （未启用 / 未安装 / 缺凭据的来源灰掉不可选）。
+ *  · 仅写入本 bot 的 localbots.json（llm_source），不再修改全局模型配置。
  */
 @Composable
 fun BotFormModelSection(
     inherit: Boolean,
     onInheritChange: (Boolean) -> Unit,
-    globalModel: String,
-    api: String,
-    key: String,
-    model: String,
-    onApi: (String) -> Unit,
-    onKey: (String) -> Unit,
-    onModel: (String) -> Unit,
+    selectedSource: String,
+    onSelectSource: (String) -> Unit,
+    options: BotModelOptionsState,
     bottomGap: Dp = PanelTokens.CardSpacing,
 ) {
-    val scope = rememberCoroutineScope()
-    var models by remember { mutableStateOf<List<String>>(emptyList()) }
-    var fetching by remember { mutableStateOf(false) }
+    val activeLabel = BotStore.sourceDisplayName(selectedSource, options.httpApis)
+    val missingSelected = !inherit &&
+        selectedSource != BotStore.SLOT_PROVIDER_INHERIT &&
+        options.choices.none { it.value == selectedSource }
 
     PrefSection(
         title = "模型",
@@ -319,65 +413,35 @@ fun BotFormModelSection(
     ) {
         PrefSwitchRow(
             title = "继承模型配置",
-            summary = if (inherit) "用全局模型：" + globalModel.ifBlank { "deepseek-chat" }
-            else "本 bot 单独填，写入全局模型配置",
+            summary = if (inherit) {
+                "跟随全局（${options.globalLabel}）"
+            } else {
+                "独立选择：$activeLabel（仅影响本 bot）"
+            },
             checked = inherit,
-            onCheckedChange = onInheritChange,
+            onCheckedChange = { on ->
+                onInheritChange(on)
+                if (on) onSelectSource(BotStore.SLOT_PROVIDER_INHERIT)
+            },
         )
         if (!inherit) {
-            PrefDivider()
-            PrefCardContent(gap = 6.dp) {
-                BotFormField(
-                    label = "接口地址",
-                    value = api,
-                    onValueChange = onApi,
-                    hint = "OpenAI 兼容的 base url",
-                    ellipsis = true,
-                )
-                BotFormField(
-                    label = "API Key",
-                    value = key,
-                    onValueChange = onKey,
-                    hint = "sk-… 开头的密钥",
-                    secret = true,
-                    ellipsis = true,
-                )
-                BotFormField(
-                    label = "模型",
-                    value = model,
-                    onValueChange = onModel,
-                    hint = "如 deepseek-flash",
-                )
-                PanelPillRow {
-                    PanelSecondaryButton(
-                        text = if (fetching) "获取中…" else "获取模型",
-                        enabled = !fetching && api.isNotBlank() && key.isNotBlank(),
-                        onClick = {
-                            fetching = true
-                            scope.launch {
-                                val out = withContext(Dispatchers.IO) { ModelCatalog.fetch(api, key) }
-                                fetching = false
-                                models = out.models
-                                if (out.error.isNotBlank()) AppToast.show(out.error)
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-            }
-            if (api.isBlank() || key.isBlank()) {
-                PrefNote(text = "填好「接口地址 + API Key」才能获取模型")
-            }
-            if (models.isNotEmpty()) {
+            options.choices.forEach { choice ->
                 PrefDivider()
-                PrefDropdownRow(
-                    title = "从列表选模型",
-                    summary = "共 " + models.size + " 个（" +
-                        (if (models.indexOf(model) >= 0) "当前已选中" else "还没选") + "）",
-                    items = models,
-                    selectedIndex = models.indexOf(model).coerceAtLeast(0),
-                    onSelectedIndexChange = { i -> onModel(models.getOrElse(i) { model }) },
+                PrefChoiceRow(
+                    title = choice.title,
+                    summary = choice.summary,
+                    selected = selectedSource == choice.value,
+                    enabled = choice.enabled,
+                    onClick = { onSelectSource(choice.value) },
                 )
+            }
+            if (missingSelected) {
+                PrefNote(
+                    text = "原选来源（$activeLabel）已不存在，请重新选择",
+                    color = PanelTokens.ErrorColor,
+                )
+            } else {
+                PrefNote(text = "不可用的来源已灰显，可前往「设置 → 模型配置」启用或新建 HTTP API。")
             }
         }
     }

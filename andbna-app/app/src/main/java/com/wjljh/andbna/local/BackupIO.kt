@@ -60,21 +60,21 @@ object BackupIO {
     /** 备份格式版本：以后结构变了靠它分流 */
     const val VERSION = 1
 
-    /** 导入允许的 provider 白名单（严格字符串校验，防止非法值静默覆写现有配置） */
-    private val VALID_IMPORT_PROVIDERS = setOf(
-        BotStore.DEFAULT_LLM_PROVIDER,
-        LocalCliRunner.PROVIDER_CODEX,
-        LocalCliRunner.PROVIDER_AGY,
-    )
+    /** 校验导入的 provider 值是否合法（支持 http / http:<id> / codex-local / agy-local）。 */
+    private fun isValidImportProvider(raw: String?): Boolean {
+        val clean = raw?.trim()?.lowercase(Locale.US).orEmpty()
+        return clean == LocalCliRunner.PROVIDER_CODEX ||
+            clean == LocalCliRunner.PROVIDER_AGY ||
+            BotStore.isHttpSource(clean)
+    }
 
-    /** 导入允许的槽位来源白名单 */
-    private val VALID_IMPORT_SLOT_PROVIDERS = setOf(
-        BotStore.SLOT_PROVIDER_INHERIT,
-        BotStore.DEFAULT_LLM_PROVIDER,
-        LocalCliRunner.PROVIDER_CODEX,
-        LocalCliRunner.PROVIDER_AGY,
-        BotStore.SLOT_PROVIDER_OFF,
-    )
+    /** 校验导入的槽位来源值是否合法。 */
+    private fun isValidImportSlotProvider(raw: String?): Boolean {
+        val clean = raw?.trim()?.lowercase(Locale.US).orEmpty()
+        return clean == BotStore.SLOT_PROVIDER_INHERIT ||
+            clean == BotStore.SLOT_PROVIDER_OFF ||
+            isValidImportProvider(clean)
+    }
 
     /** 密钥占位符：导出写这个，导入时忽略（绝不把占位符当成真密钥落盘） */
     const val PLACEHOLDER = "<需重新填写>"
@@ -161,6 +161,7 @@ object BackupIO {
         // 全局：模型三件套（不含 Key）+ 通知 / 自动拉回 / 运行模式（本地与多来源键取有效配置，覆盖仅存在于 llm.json 的情况）
         val localCfg = BotStore.readEffectiveLocalConfig(ctx)
         val llm = JSONObject()
+            .put("http_apis", BotStore.httpApisToJsonArray(localCfg.httpApis))
             .put("provider", localCfg.provider)
             .put("local_model", localCfg.localModel)
             .put("local_model_codex", localCfg.localModelCodex)
@@ -205,7 +206,8 @@ object BackupIO {
                 .put("name", b.name)
                 .put("enabled", b.enabled)
                 .put("persona", b.persona)
-                .put("use_global_llm", b.useGlobalLlm)
+                .put("use_global_llm", b.llmSource == BotStore.SLOT_PROVIDER_INHERIT)
+                .put("llm_source", b.llmSource)
                 .put("judge_level_override", b.judgeLevelOverride)
                 .put("reply_delay_min_ms", b.replyDelayMinMs)
                 .put("reply_delay_max_ms", b.replyDelayMaxMs)
@@ -553,41 +555,67 @@ object BackupIO {
         }
     }
 
-    private fun importBot(p: JSONObject, old: LocalBot?): LocalBot = LocalBot(
-        appid = p.optString("appid").trim(),
-        // 密钥不在备份里：同一个 AppID 沿用本机已有的（含原密文损坏状态）；新 bot 只能是空（用户自己填）
-        secret = old?.secret.orEmpty(),
-        persona = p.optString("persona", ""),
-        enabled = p.optBoolean("enabled", false),
-        name = p.optString("name", ""),
-        useGlobalLlm = p.optBoolean("use_global_llm", true),
-        judgeLevelOverride = if (p.has("judge_level_override")) {
-            LocalBot.normJudge(p.optString("judge_level_override", ""))
+    private fun importBot(p: JSONObject, old: LocalBot?): LocalBot {
+        val llmSource = if (p.has("llm_source")) {
+            BotStore.normalizeBotLlmSource(p.optString("llm_source", ""))
         } else {
-            old?.judgeLevelOverride.orEmpty()
-        },
-        replyDelayMinMs = if (p.has("reply_delay_min_ms")) {
-            p.optInt("reply_delay_min_ms", 0).coerceAtLeast(0)
-        } else {
-            old?.replyDelayMinMs ?: 0
-        },
-        replyDelayMaxMs = if (p.has("reply_delay_max_ms")) {
-            p.optInt("reply_delay_max_ms", 0).coerceAtLeast(0)
-        } else {
-            old?.replyDelayMaxMs ?: 0
-        },
-        secretBroken = old?.secretBroken ?: false,
-        secretRaw = old?.secretRaw.orEmpty(),
-    )
+            old?.llmSource ?: BotStore.SLOT_PROVIDER_INHERIT
+        }
+        return LocalBot(
+            appid = p.optString("appid").trim(),
+            // 密钥不在备份里：同一个 AppID 沿用本机已有的（含原密文损坏状态）；新 bot 只能是空（用户自己填）
+            secret = old?.secret.orEmpty(),
+            persona = p.optString("persona", ""),
+            enabled = p.optBoolean("enabled", false),
+            name = p.optString("name", ""),
+            useGlobalLlm = llmSource == BotStore.SLOT_PROVIDER_INHERIT,
+            llmSource = llmSource,
+            judgeLevelOverride = if (p.has("judge_level_override")) {
+                LocalBot.normJudge(p.optString("judge_level_override", ""))
+            } else {
+                old?.judgeLevelOverride.orEmpty()
+            },
+            replyDelayMinMs = if (p.has("reply_delay_min_ms")) {
+                p.optInt("reply_delay_min_ms", 0).coerceAtLeast(0)
+            } else {
+                old?.replyDelayMinMs ?: 0
+            },
+            replyDelayMaxMs = if (p.has("reply_delay_max_ms")) {
+                p.optInt("reply_delay_max_ms", 0).coerceAtLeast(0)
+            } else {
+                old?.replyDelayMaxMs ?: 0
+            },
+            secretBroken = old?.secretBroken ?: false,
+            secretRaw = old?.secretRaw.orEmpty(),
+        )
+    }
 
     private fun applyGlobal(ctx: Context, g: JSONObject) {
         g.optJSONObject("llm")?.let { l ->
             var keyUnbound = false
+            if (l.has("http_apis")) {
+                val rawApis = l.opt("http_apis")
+                if (rawApis is JSONArray) {
+                    val prevById = BotStore.loadHttpApis(ctx).associateBy { it.id }
+                    val importedApis = BotStore.parseHttpApisJson(rawApis)
+                    // 同 id 且接口域名变化时解绑该 id 的本机加密 Key，防止密钥发往新域名
+                    importedApis.forEach { next ->
+                        val prev = prevById[next.id]
+                        if (prev != null && next.api.isNotEmpty() && !BotStore.sameOrigin(prev.api, next.api)) {
+                            BotStore.writeHttpApiKey(ctx, next.id, "", allowClearBroken = true)
+                            keyUnbound = true
+                        }
+                    }
+                    BotStore.saveHttpApis(ctx, importedApis)
+                } else {
+                    log("导入忽略非法 http_apis 字段（保留现有值）")
+                }
+            }
             // provider / local_model / local_timeout_sec 严格类型与范围校验，非法值不覆盖现有配置
             if (l.has("provider")) {
                 val rawProvider = l.opt("provider")
                 val cleanProvider = (rawProvider as? String)?.trim()?.lowercase(Locale.US)
-                if (cleanProvider in VALID_IMPORT_PROVIDERS) {
+                if (isValidImportProvider(cleanProvider)) {
                     ctx.llmProvider = cleanProvider!!
                 } else {
                     log("导入忽略非法 provider 字段（保留现有值）")
@@ -661,7 +689,7 @@ object BackupIO {
             }
             if (l.has("judge_provider")) {
                 val clean = (l.opt("judge_provider") as? String)?.trim()?.lowercase(Locale.US)
-                if (clean in VALID_IMPORT_SLOT_PROVIDERS) {
+                if (isValidImportSlotProvider(clean)) {
                     ctx.judgeProvider = clean!!
                 } else {
                     log("导入忽略非法 judge_provider 字段（保留现有值）")
@@ -669,7 +697,7 @@ object BackupIO {
             }
             if (l.has("summary_provider")) {
                 val clean = (l.opt("summary_provider") as? String)?.trim()?.lowercase(Locale.US)
-                if (clean in VALID_IMPORT_SLOT_PROVIDERS) {
+                if (isValidImportSlotProvider(clean)) {
                     ctx.summaryProvider = clean!!
                 } else {
                     log("导入忽略非法 summary_provider 字段（保留现有值）")
@@ -677,7 +705,7 @@ object BackupIO {
             }
             if (l.has("search_llm_provider")) {
                 val clean = (l.opt("search_llm_provider") as? String)?.trim()?.lowercase(Locale.US)
-                if (clean in VALID_IMPORT_SLOT_PROVIDERS) {
+                if (isValidImportSlotProvider(clean)) {
                     ctx.searchLlmProvider = clean!!
                 } else {
                     log("导入忽略非法 search_llm_provider 字段（保留现有值）")
@@ -685,7 +713,7 @@ object BackupIO {
             }
             if (l.has("vision_provider")) {
                 val clean = (l.opt("vision_provider") as? String)?.trim()?.lowercase(Locale.US)
-                if (clean in VALID_IMPORT_SLOT_PROVIDERS) {
+                if (isValidImportSlotProvider(clean)) {
                     ctx.visionProvider = BotStore.normalizeSlotProvider(clean, allowLocal = false)
                 } else {
                     log("导入忽略非法 vision_provider 字段（保留现有值）")
@@ -820,6 +848,7 @@ object BackupIO {
         val sp = ctx.getSharedPreferences("andbna_local", Context.MODE_PRIVATE)
         val prefsSnap = JSONObject()
             // 精确保留 prefs 中本地与多来源键的缺键态（JSONObject.NULL 表示原 prefs 无此键），避免回滚误写入默认值覆盖 llm.json
+            .put(BotStore.KEY_HTTP_APIS, if (sp.contains(BotStore.KEY_HTTP_APIS)) sp.getString(BotStore.KEY_HTTP_APIS, "[]") else JSONObject.NULL)
             .put("provider", if (sp.contains("provider")) sp.getString("provider", BotStore.DEFAULT_LLM_PROVIDER) else JSONObject.NULL)
             .put("local_model", if (sp.contains("local_model")) sp.getString("local_model", "") else JSONObject.NULL)
             .put("local_model_codex", if (sp.contains("local_model_codex")) sp.getString("local_model_codex", "") else JSONObject.NULL)
@@ -914,6 +943,14 @@ object BackupIO {
                 val ps = JSONObject(prefsFile.readText(Charsets.UTF_8))
                 val sp = ctx.getSharedPreferences("andbna_local", Context.MODE_PRIVATE)
                 val edit = sp.edit()
+                if (ps.has(BotStore.KEY_HTTP_APIS)) {
+                    if (ps.isNull(BotStore.KEY_HTTP_APIS)) {
+                        edit.remove(BotStore.KEY_HTTP_APIS)
+                    } else {
+                        val v = ps.opt(BotStore.KEY_HTTP_APIS)
+                        if (v is String) edit.putString(BotStore.KEY_HTTP_APIS, v)
+                    }
+                }
                 // 精确保留原 prefs 的缺键状态：快照中为 null 表示原 prefs 无此键，回滚时移除而非写默认值
                 if (ps.has("provider")) {
                     if (ps.isNull("provider")) {

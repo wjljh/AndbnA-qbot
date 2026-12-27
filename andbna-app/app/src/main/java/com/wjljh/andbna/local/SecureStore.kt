@@ -35,6 +35,9 @@ object SecureStore {
     /** 这些 SharedPreferences 键是密钥类字段，读写都走本对象 */
     val SECRET_PREF_KEYS = setOf("llm_key", "local_secret", "token", "search_auth")
 
+    /** 判断键名是否属于加密密钥类偏好键（含按 id 存的多 HTTP API 密钥 http_api_key_<id>）。 */
+    fun isSecretPrefKey(k: String): Boolean = k in SECRET_PREF_KEYS || k.startsWith("http_api_key_")
+
     private val REDACT_SK = Regex("sk-[A-Za-z0-9_-]{12,}")
     private val REDACT_BEARER = Regex("(?i)(bearer\\s+)[A-Za-z0-9._~+/=-]{8,}")
     private val REDACT_COOKIE = Regex("(?i)((?:SESSDATA|bili_jct|DedeUserID)\\s*=\\s*)[^;\\s,\"']+")
@@ -277,10 +280,10 @@ object SecureStore {
     }
 
     fun get(sp: SharedPreferences, k: String): String =
-        if (k in SECRET_PREF_KEYS) readPref(sp, k) else sp.getString(k, "").orEmpty()
+        if (isSecretPrefKey(k)) readPref(sp, k) else sp.getString(k, "").orEmpty()
 
     fun put(sp: SharedPreferences, k: String, v: String) {
-        if (k in SECRET_PREF_KEYS) writePref(sp, k, v)
+        if (isSecretPrefKey(k)) writePref(sp, k, v)
         else sp.edit().putString(k, v.trim()).apply()
     }
 }
