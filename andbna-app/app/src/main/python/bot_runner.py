@@ -18662,6 +18662,9 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
         _gn_pending.set(None)
         _gs_pending.set(None)
         log("调模型失败：%r" % e, appid, cat="错误")
+        # 额度拦截单独给具体文案（用户能看到是被额度上限拦了，而不是泛泛的失败）
+        if str(getattr(e, "code", "") or "") == "QUOTA_EXCEEDED":
+            return "（本地模型额度已达到上限，已被拦截）"
         # 异常文本可能带 URL query / 响应体回显的 Key：对外只给固定文案
         return "（模型调用失败，请稍后再试）"
     finally:
