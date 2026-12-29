@@ -96,11 +96,10 @@ object LocalCliRunner {
 
     private const val CODEX_LEGACY_MIGRATED_MARKER = ".legacy_migrated"
 
-    /** codex exec 默认禁用的 22 个本机/桌面/子代理/MCP 特性（0.179 实测均支持；不认识时预检过滤或降级）。 */
+    /** codex exec 默认禁用的 21 个本机/桌面/子代理/MCP 特性（0.179 实测均支持；不认识时预检过滤或降级）。 */
     internal val CODEX_DISABLE_FEATURES = listOf(
         "shell_tool",
         "unified_exec",
-        "code_mode_host",
         "apps",
         "hooks",
         "plugins",
@@ -931,7 +930,7 @@ object LocalCliRunner {
             val env = environment()
             // P1-2：清空继承自 Android app 进程的全部环境变量，仅传最小白名单
             env.clear()
-            env["PATH"] = "/usr/local/bin:/usr/bin:/bin"
+            env["PATH"] = "/opt:/usr/local/bin:/usr/bin:/bin"
             env["HOME"] = guestHome
             if (provider == PROVIDER_CODEX) {
                 env["CODEX_HOME"] = CODEX_GUEST_CODEX_HOME
