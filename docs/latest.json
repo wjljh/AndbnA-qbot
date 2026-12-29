@@ -1,14 +1,1 @@
-{
-  "tag_name": "v3.0.1",
-  "name": "AndbnA 3.0.1",
-  "body": "# AndbnA 3.0.1\n\n> 这一版修复了 Codex 本地模型的联网搜索，并补上了 Antigravity 登录失败的诊断信息。\n\n## 修复\n\n### 模型拓展\n- 修复 Codex 本地模型无法联网搜索的问题；\n- 修复 Antigravity 登录失败时只显示「exit=1」、看不出原因的问题：现在会显示失败阶段、错误类型与退出码；\n- Antigravity 登录失败时新增「复制诊断信息」按钮，方便反馈问题。\n\n### 运行环境\n- 更新运行环境（在「设置 → 模型拓展」重新安装一次即可，不会清除登录态）：Codex 补上 codex-code-mode-host，Antigravity CLI 1.5.32 → 1.6.3。\n",
-  "assets": [
-    {
-      "name": "AndbnA-3.0.1-release.apk",
-      "size": 17470039,
-      "browser_download_url": "https://github.com/wjljh/AndbnA-qbot/releases/download/v3.0.1/AndbnA-3.0.1-release.apk",
-      "sha256": "f0bcc5f1d1d9777018d35fe89791d3ea235446527a043fe4cf89a75dc12be3cf"
-    }
-  ],
-  "published_at": "2026-12-29T09:40:27Z"
-}
+{"assets":[{"browser_download_url":"https://github.com/wjljh/AndbnA-qbot/releases/download/v3.0.1/AndbnA-3.0.1-release.apk","name":"AndbnA-3.0.1-release.apk","size":17470039,"sha256":"f0bcc5f1d1d9777018d35fe89791d3ea235446527a043fe4cf89a75dc12be3cf"}],"body":"# AndbnA 3.0.1\n\n> 这一版修复了 Codex 本地模型的联网搜索，并补上了 Antigravity 登录失败的诊断信息。\n\n## 修复\n\n### 模型拓展\n- 修复 Codex 本地模型无法联网搜索的问题；\n- 修复 Antigravity 登录失败时只显示「exit=1」、看不出原因的问题：现在会显示失败阶段、错误类型与退出码；\n- Antigravity 登录失败时新增「复制诊断信息」按钮，方便反馈问题。\n\n### 运行环境\n- 更新运行环境（在「设置 → 模型拓展」重新安装一次即可，不会清除登录态）：Codex 补上 codex-code-mode-host，Antigravity CLI 1.5.32 → 1.6.3。\n","name":"AndbnA 3.0.1","published_at":"2026-12-29T09:40:27Z","tag_name":"v3.0.1"}
