@@ -28,6 +28,19 @@ import top.yukonga.miuix.kmp.window.WindowDialog
  * 高度上限是屏高的 55%（与旧 WebView 版同一视口），超出部分**滚动**看，不做截断。
  */
 private val WHATS_NEW: Map<String, String> = mapOf(
+    "3.0.1" to """
+> 这一版修复了 Codex 本地模型的联网搜索，并补上了 Antigravity 登录失败的诊断信息。
+
+## 修复
+
+### 模型拓展
+- 修复 Codex 本地模型无法联网搜索的问题；
+- 修复 Antigravity 登录失败时只显示「exit=1」、看不出原因的问题：现在会显示失败阶段、错误类型与退出码；
+- Antigravity 登录失败时新增「复制诊断信息」按钮，方便反馈问题。
+
+### 运行环境
+- 更新运行环境（在「设置 → 模型拓展」重新安装一次即可，不会清除登录态）：Codex 补上 codex-code-mode-host，Antigravity CLI 1.5.32 → 1.6.3。
+""",
     "3.0.0" to """
 > 这一版新增「模型拓展」：可以把 Codex 或 Antigravity 账号当作模型，模型配置支持多个 HTTP API 与按 Bot 分配来源。
 
@@ -623,7 +636,7 @@ Bot 编辑页「群配置」下面多了一张 `群管理` 卡片，点进去是
 )
 
 /** 兜底正文：版本号没登记时用最新一条。 */
-private const val LATEST_VERSION = "3.0.0"
+private const val LATEST_VERSION = "3.0.1"
 
 @Composable
 fun WhatsNewScreen(onDismiss: () -> Unit) {

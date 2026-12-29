@@ -311,24 +311,18 @@ object Updater {
     private val PRE_NUM_RE = Regex("[0-9]+")
 
     /**
-     * 版本名 → 6 位单调整型 versionCode（与 app/build.gradle.kts 同一口径）：
+     * 版本名 → 单调整型 versionCode（与 app/build.gradle.kts 同一口径）：
      *
-     *  · 正式版：major * 100_000 + minor * 10_000 + patch * 1_000
-     *      例：2.7.0 → 270000、2.7.1 → 271000、2.8.0 → 280000
-     *  · 预发布：对应正式版基值 - (10 - n)，其中 n 为预发布序号（1..9，缺省按 1）
-     *      例：2.7.1-pre1 → 270991、2.8.0-pre1 → 279991、2.8.0-pre9 → 279999
-     *
-     * 对应关系保证单调递增：2.7.1 (271000) < 2.8.0-pre1 (279991) < 2.8.0-pre9 (279999) < 2.8.0 (280000)。
+     *  · major * 100_000 + minor * 100 + patch（patch 占 2 位、minor 占 3 位、major 为前导位）
+     *      例：3.0.1 → 300001、10.10.10 → 1001010
+     *  · 预发布后缀（-preN）在新方案里没有预留空间：按同号正式版处理（请勿用 -pre 发版）
      */
     fun versionCodeOf(versionName: String): Int {
         val pv = parseVersion(versionName)
-        val major = pv.core.getOrElse(0) { 0 }.coerceIn(0, 9999)
-        val minor = pv.core.getOrElse(1) { 0 }.coerceIn(0, 9)
-        val patch = pv.core.getOrElse(2) { 0 }.coerceIn(0, 9)
-        val base = major * 100_000 + minor * 10_000 + patch * 1_000
-        if (pv.pre.isEmpty()) return base
-        val n = PRE_NUM_RE.find(pv.pre)?.value?.toIntOrNull()?.coerceIn(1, 9) ?: 1
-        return (base - (10 - n)).coerceAtLeast(0)
+        val major = pv.core.getOrElse(0) { 0 }.coerceIn(0, 99_999)
+        val minor = pv.core.getOrElse(1) { 0 }.coerceIn(0, 999)
+        val patch = pv.core.getOrElse(2) { 0 }.coerceIn(0, 99)
+        return major * 100_000 + minor * 100 + patch
     }
 
     fun dueForCheck(ctx: Context): Boolean =
