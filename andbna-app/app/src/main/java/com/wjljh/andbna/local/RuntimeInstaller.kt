@@ -149,7 +149,7 @@ object RuntimeInstaller {
 
     /**
      * 查询当前运行环境安装状态。
-     * 返回 JSON：{"installed":bool,"installedSizeBytes":long,"version":"...","codexInstalled":bool,"agyInstalled":bool}
+     * 返回 JSON：{"installed":bool,"installedSizeBytes":long,"version":"...","componentVersions":{"agy":"..."},"codexInstalled":bool,"agyInstalled":bool}
      */
     @Keep
     @JvmStatic
@@ -167,14 +167,58 @@ object RuntimeInstaller {
 
         val meta = readInstalledMeta(rtDir)
         val version = meta?.optString("version", "").orEmpty().trim()
+        val componentVersionsObj = JSONObject().apply {
+            for ((id, ver) in extractInstalledComponentVersions(meta)) {
+                put(id, ver)
+            }
+        }
 
         return JSONObject()
             .put("installed", installed)
             .put("installedSizeBytes", sizeBytes)
             .put("version", version)
+            .put("componentVersions", componentVersionsObj)
             .put("codexInstalled", codexOk)
             .put("agyInstalled", agyOk)
             .toString()
+    }
+
+    /** 读取 installed.json 中记录的运行环境总版本号；无记录返回空串。 */
+    @Keep
+    @JvmStatic
+    fun installedEnvVersion(ctx: Context): String {
+        val rtDir = LocalCliRunner.runtimeDir(ctx.applicationContext)
+        return readInstalledMeta(rtDir)?.optString("version", "").orEmpty().trim()
+    }
+
+    /** 读取 installed.json 中记录的各已安装组件版本号映射（如 base / glibc / codex / agy）。 */
+    fun installedComponentVersions(ctx: Context): Map<String, String> {
+        val rtDir = LocalCliRunner.runtimeDir(ctx.applicationContext)
+        return extractInstalledComponentVersions(readInstalledMeta(rtDir))
+    }
+
+    /** 读取 installed.json 中指定组件的版本号；无记录返回空串。 */
+    @Keep
+    @JvmStatic
+    fun installedComponentVersion(ctx: Context, componentId: String): String {
+        val id = componentId.trim()
+        if (id.isEmpty()) return ""
+        return installedComponentVersions(ctx)[id].orEmpty()
+    }
+
+    private fun extractInstalledComponentVersions(meta: JSONObject?): Map<String, String> {
+        val comps = meta?.optJSONObject("components") ?: return emptyMap()
+        val out = LinkedHashMap<String, String>()
+        val keys = comps.keys()
+        while (keys.hasNext()) {
+            val id = keys.next().trim()
+            if (id.isEmpty()) continue
+            val ver = comps.optJSONObject(id)?.optString("version", "").orEmpty().trim()
+            if (ver.isNotEmpty()) {
+                out[id] = ver
+            }
+        }
+        return out
     }
 
     /**

@@ -340,7 +340,23 @@ class MainActivity : ComponentActivity() {
         val parsed = runCatching { JSONObject(rawJson) }.getOrNull()
             ?: return JSONObject().put("parseOk", false)
         val out = JSONObject()
-        val safeKeys = listOf("ok", "code", "message", "installed", "loggedIn", "authState", "state", "detail", "cancelled")
+        val safeKeys = listOf(
+            "ok",
+            "code",
+            "message",
+            "installed",
+            "loggedIn",
+            "authState",
+            "state",
+            "detail",
+            "cancelled",
+            "stage",
+            "reasonCode",
+            "exitCode",
+            "elapsedMs",
+            "stderrCaptured",
+            "outputDrained",
+        )
         for (k in safeKeys) {
             if (parsed.has(k) && !parsed.isNull(k)) {
                 out.put(k, parsed.opt(k))

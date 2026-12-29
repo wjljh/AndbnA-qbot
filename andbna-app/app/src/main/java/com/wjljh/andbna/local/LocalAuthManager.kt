@@ -56,6 +56,8 @@ object LocalAuthManager {
     private const val ACCOUNT_READ_TIMEOUT_MS = 15L * 1000L
     private const val CANCEL_RPC_GRACE_MS = 200L
     private const val AGY_URL_SETTLE_MS = 250L
+    private const val OUTPUT_DRAIN_TIMEOUT_MS = 1500L
+    private const val CLI_VERSION_TIMEOUT_SEC = 5L
 
     private const val MAX_STDOUT_BYTES = 256 * 1024
     private const val MAX_STDERR_BYTES = 128 * 1024
@@ -64,6 +66,8 @@ object LocalAuthManager {
     private const val MAX_AGY_SCAN_BUFFER_CHARS = 16 * 1024
     private const val MAX_PENDING_NOTIFICATIONS = 16
     private const val MAX_URL_LENGTH = 4096
+    private const val HEAD_CAPTURE_LIMIT = 2048
+    private const val TAIL_CAPTURE_LIMIT = 6144
 
     const val AUTH_STATE_LOGGED_IN = "loggedIn"
     const val AUTH_STATE_NOT_LOGGED_IN = "notLoggedIn"
@@ -72,6 +76,31 @@ object LocalAuthManager {
     private const val STATE_PENDING = "pending"
     private const val STATE_LOGGED_IN = "loggedIn"
     private const val STATE_FAILED = "failed"
+
+    private const val STAGE_START = "START"
+    private const val STAGE_URL = "URL"
+    private const val STAGE_WAIT_CODE = "WAIT_CODE"
+    private const val STAGE_SUBMIT_CODE = "SUBMIT_CODE"
+    private const val STAGE_VERIFY = "VERIFY"
+    private const val STAGE_POLL = "POLL"
+
+    private const val REASON_CREDENTIAL_OWNER_CONFLICT = "CREDENTIAL_OWNER_CONFLICT"
+    private const val REASON_PROOT_ERROR = "PROOT_ERROR"
+    private const val REASON_ACCOUNT_INELIGIBLE = "ACCOUNT_INELIGIBLE"
+    private const val REASON_VERIFICATION_REQUIRED = "VERIFICATION_REQUIRED"
+    private const val REASON_UNSUPPORTED_REGION = "UNSUPPORTED_REGION"
+    private const val REASON_VERSION_UNSUPPORTED = "VERSION_UNSUPPORTED"
+    private const val REASON_INVALID_GRANT = "INVALID_GRANT"
+    private const val REASON_NETWORK_TLS_ERROR = "NETWORK_TLS_ERROR"
+    private const val REASON_TOKEN_EXCHANGE_FAILED = "TOKEN_EXCHANGE_FAILED"
+    private const val REASON_CREDENTIAL_STORAGE_ERROR = "CREDENTIAL_STORAGE_ERROR"
+    private const val REASON_PERMISSION_DENIED = "PERMISSION_DENIED"
+    private const val REASON_AUTH_EXPIRED = "AUTH_EXPIRED"
+    private const val REASON_RATE_LIMITED = "RATE_LIMITED"
+    private const val REASON_TIMEOUT = "TIMEOUT"
+    private const val REASON_NETWORK_ERROR = "NETWORK_ERROR"
+    private const val REASON_NOT_LOGGED_IN = "NOT_LOGGED_IN"
+    private const val REASON_UNCLASSIFIED = "UNCLASSIFIED"
 
     private const val CODE_UNSUPPORTED_PROVIDER = "UNSUPPORTED_PROVIDER"
     private const val CODE_NOT_INSTALLED = LocalCliRunner.CODE_NOT_INSTALLED
@@ -88,6 +117,12 @@ object LocalAuthManager {
     private val ANSI_ESCAPE_REGEX =
         Regex("""\u001B(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001B]*(?:\u0007|\u001B\\)|[@-Z\\-_])""")
     private val URL_CANDIDATE_REGEX = Regex("""https://[^\s"'<>)\]}]+""")
+    private val URL_QUERY_OR_FRAG_REGEX =
+        Regex("""(https?://[^\s"'<>)\]}?#]+)[?#][^\s"'<>)\]}]*""", RegexOption.IGNORE_CASE)
+    private val HTTP_401_REGEX = Regex("""(?<![0-9a-zA-Z])401(?![0-9a-zA-Z])""")
+    private val HTTP_429_REGEX = Regex("""(?<![0-9a-zA-Z])429(?![0-9a-zA-Z])""")
+    private val CLI_VERSION_TOKEN_REGEX = Regex("""\b(?:v)?\d+(?:\.\d+){1,3}(?:-[A-Za-z0-9._-]+)?\b""")
+    private val SAFE_VERSION_STR_REGEX = Regex("""^[A-Za-z0-9._+-]{1,48}$""")
     private val SAFE_ACCOUNT_TOKEN_REGEX = Regex("""^[A-Za-z0-9._-]{1,32}$""")
     private val SIMPLE_EMAIL_REGEX = Regex("""^[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,128}$""")
 
@@ -95,6 +130,82 @@ object LocalAuthManager {
     private val stateLock = Any()
     private val generationSeq = AtomicLong(0L)
     private val sessions = mutableMapOf<String, LoginSession>()
+
+    private data class CliVersionCacheEntry(
+        val fileSize: Long,
+        val lastModified: Long,
+        val version: String,
+    )
+
+    private val cliVersionCacheLock = Any()
+    private val cliVersionCache = mutableMapOf<String, CliVersionCacheEntry>()
+
+    internal data class CliErrorClassification(
+        val reasonCode: String,
+        val message: String,
+        val matched: Boolean,
+    )
+
+    internal class HeadTailBuffer(
+        private val headLimit: Int = HEAD_CAPTURE_LIMIT,
+        private val tailLimit: Int = TAIL_CAPTURE_LIMIT,
+    ) {
+        private val head = StringBuilder()
+        private val tail = StringBuilder()
+        private var hasNonBlank = false
+
+        @Synchronized
+        fun append(chunk: String, addLineSeparator: Boolean = false) {
+            if (chunk.isEmpty()) return
+            if (!hasNonBlank && chunk.any { !it.isWhitespace() }) {
+                hasNonBlank = true
+            }
+            val text = if (addLineSeparator && (head.isNotEmpty() || tail.isNotEmpty())) {
+                "\n$chunk"
+            } else {
+                chunk
+            }
+            var idx = 0
+            if (head.length < headLimit) {
+                val takeHead = minOf(headLimit - head.length, text.length)
+                head.append(text, 0, takeHead)
+                idx = takeHead
+            }
+            if (idx < text.length && tailLimit > 0) {
+                val remLen = text.length - idx
+                if (remLen >= tailLimit) {
+                    tail.setLength(0)
+                    tail.append(text, text.length - tailLimit, text.length)
+                } else {
+                    val overflow = tail.length + remLen - tailLimit
+                    if (overflow > 0) {
+                        tail.delete(0, overflow)
+                    }
+                    tail.append(text, idx, text.length)
+                }
+            }
+        }
+
+        @Synchronized
+        fun clear() {
+            head.setLength(0)
+            tail.setLength(0)
+            hasNonBlank = false
+        }
+
+        @Synchronized
+        fun hasCaptured(): Boolean = hasNonBlank
+
+        @Synchronized
+        fun snapshot(): String {
+            if (tail.isEmpty()) return head.toString()
+            return buildString(head.length + tail.length + 1) {
+                append(head)
+                append('\n')
+                append(tail)
+            }
+        }
+    }
 
     private enum class Phase {
         STARTING,
@@ -109,6 +220,12 @@ object LocalAuthManager {
         val cancelled: Boolean,
         val codeSubmitted: Boolean,
         val awaitingVerify: Boolean,
+        val stage: String,
+        val reasonCode: String,
+        val exitCode: Int?,
+        val elapsedMs: Long,
+        val stderrCaptured: Boolean?,
+        val outputDrained: Boolean?,
     )
 
     private sealed class RpcReadEvent {
@@ -153,6 +270,12 @@ object LocalAuthManager {
         var codeSubmitted: Boolean = false
         var awaitingVerify: Boolean = false
         var eofSeen: Boolean = false
+        var stage: String = STAGE_START
+        var reasonCode: String = ""
+        var exitCode: Int? = null
+        var finishedAtMs: Long = 0L
+        var stderrCaptured: Boolean? = null
+        var outputDrained: Boolean? = null
 
         var process: Process? = null
         var verifiedPgrp: Int = -1
@@ -166,7 +289,14 @@ object LocalAuthManager {
         private val startupCancelHooks = mutableListOf<() -> Unit>()
 
         // 仅用于内部分类，绝不透传原始文本给外部调用方
-        private val stderrInternal = StringBuilder()
+        private val stderrInternal = HeadTailBuffer(HEAD_CAPTURE_LIMIT, TAIL_CAPTURE_LIMIT)
+        private val stdoutInternal = HeadTailBuffer(HEAD_CAPTURE_LIMIT, TAIL_CAPTURE_LIMIT)
+        private val postSubmitStdoutInternal = HeadTailBuffer(HEAD_CAPTURE_LIMIT, TAIL_CAPTURE_LIMIT)
+        private val submitOutputActive = AtomicBoolean(false)
+        private val hasStdoutStream = AtomicBoolean(false)
+        private val hasStderrStream = AtomicBoolean(false)
+        private val stdoutDrainedLatch = CountDownLatch(1)
+        private val stderrDrainedLatch = CountDownLatch(1)
 
         fun registerStartupCancelHook(hook: () -> Unit) {
             val fireImmediately = synchronized(lock) {
@@ -217,7 +347,15 @@ object LocalAuthManager {
             }
         }
 
+        fun elapsedMs(): Long {
+            val end = synchronized(lock) {
+                if (finishedAtMs > 0L) finishedAtMs else System.currentTimeMillis()
+            }
+            return (end - startedAtMs).coerceAtLeast(0L)
+        }
+
         fun snapshot(): SessionSnapshot = synchronized(lock) {
+            val end = if (finishedAtMs > 0L) finishedAtMs else System.currentTimeMillis()
             SessionSnapshot(
                 phase = phase,
                 state = state,
@@ -225,6 +363,12 @@ object LocalAuthManager {
                 cancelled = cancelled,
                 codeSubmitted = codeSubmitted,
                 awaitingVerify = awaitingVerify,
+                stage = stage,
+                reasonCode = reasonCode,
+                exitCode = exitCode,
+                elapsedMs = (end - startedAtMs).coerceAtLeast(0L),
+                stderrCaptured = stderrCaptured ?: stderrInternal.hasCaptured(),
+                outputDrained = outputDrained,
             )
         }
 
@@ -232,22 +376,69 @@ object LocalAuthManager {
             process to verifiedPgrp
         }
 
-        fun appendStderrInternal(chunk: String) {
-            if (chunk.isEmpty()) return
-            synchronized(stderrInternal) {
-                if (stderrInternal.length < 4096) {
-                    val remaining = 4096 - stderrInternal.length
-                    if (stderrInternal.isNotEmpty() && remaining > 1) {
-                        stderrInternal.append('\n')
-                    }
-                    stderrInternal.append(chunk.take((4096 - stderrInternal.length).coerceAtLeast(0)))
-                }
+        fun markStdoutStreamStarted() {
+            hasStdoutStream.set(true)
+        }
+
+        fun markStderrStreamStarted() {
+            hasStderrStream.set(true)
+        }
+
+        fun markStdoutDrained() {
+            stdoutDrainedLatch.countDown()
+        }
+
+        fun markStderrDrained() {
+            stderrDrainedLatch.countDown()
+        }
+
+        fun markCodeSubmitting() {
+            postSubmitStdoutInternal.clear()
+            submitOutputActive.set(true)
+        }
+
+        fun awaitOutputDrained(timeoutMs: Long): Boolean {
+            val waitErr = hasStderrStream.get()
+            val waitOut = hasStdoutStream.get()
+            if (!waitErr && !waitOut) return true
+            val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.coerceAtLeast(0L))
+            val errDone = if (waitErr) {
+                runCatching {
+                    val rem = (deadlineNs - System.nanoTime()).coerceAtLeast(0L)
+                    stderrDrainedLatch.await(rem, TimeUnit.NANOSECONDS)
+                }.getOrDefault(false)
+            } else {
+                true
+            }
+            val outDone = if (waitOut) {
+                runCatching {
+                    val rem = (deadlineNs - System.nanoTime()).coerceAtLeast(0L)
+                    stdoutDrainedLatch.await(rem, TimeUnit.NANOSECONDS)
+                }.getOrDefault(false)
+            } else {
+                true
+            }
+            return errDone && outDone
+        }
+
+        fun appendStderrInternal(chunk: String, addLineSeparator: Boolean = false) {
+            stderrInternal.append(chunk, addLineSeparator = addLineSeparator)
+        }
+
+        fun appendStdoutInternal(chunk: String, addLineSeparator: Boolean = false) {
+            stdoutInternal.append(chunk, addLineSeparator = addLineSeparator)
+            if (submitOutputActive.get()) {
+                postSubmitStdoutInternal.append(chunk, addLineSeparator = addLineSeparator)
             }
         }
 
-        fun rawStderrInternal(): String = synchronized(stderrInternal) {
-            stderrInternal.toString()
-        }
+        fun hasStderrCaptured(): Boolean = stderrInternal.hasCaptured()
+
+        fun rawStderrInternal(): String = stderrInternal.snapshot()
+
+        fun rawStdoutInternal(): String = stdoutInternal.snapshot()
+
+        fun rawPostSubmitStdoutInternal(): String = postSubmitStdoutInternal.snapshot()
     }
 
     private data class CommandResult(
@@ -257,6 +448,7 @@ object LocalAuthManager {
         val stderr: String,
         val timedOut: Boolean = false,
         val launchFailed: Boolean = false,
+        val outputDrained: Boolean = true,
     )
 
     private data class AccountReadResult(
@@ -295,22 +487,103 @@ object LocalAuthManager {
 
     @Keep
     @JvmStatic
+    fun detectCliVersion(ctx: Context, provider: String): String {
+        val p = provider.trim()
+        if (!isSupportedProvider(p)) return ""
+        val appCtx = ctx.applicationContext
+        val componentId = when (p) {
+            LocalCliRunner.PROVIDER_AGY -> "agy"
+            LocalCliRunner.PROVIDER_CODEX -> "codex"
+            else -> ""
+        }
+        val installedFromMeta = if (componentId.isNotEmpty()) {
+            RuntimeInstaller.installedComponentVersion(appCtx, componentId)
+        } else {
+            ""
+        }
+        val rootfs = LocalCliRunner.rootfsDir(appCtx)
+        val binRel = providerBinaryRelPath(p)
+        val binFile = if (binRel.isNotEmpty()) File(rootfs, binRel) else null
+        if (binFile == null || !binFile.isFile || !LocalCliRunner.hasProotBinaries(appCtx)) {
+            return sanitizeCliVersion(installedFromMeta)
+        }
+
+        val fileSize = runCatching { binFile.length() }.getOrDefault(-1L)
+        val lastMod = runCatching { binFile.lastModified() }.getOrDefault(-1L)
+        synchronized(cliVersionCacheLock) {
+            val cached = cliVersionCache[p]
+            if (cached != null && cached.fileSize == fileSize && cached.lastModified == lastMod) {
+                return cached.version.ifBlank { sanitizeCliVersion(installedFromMeta) }
+            }
+        }
+
+        val guestBin = when (p) {
+            LocalCliRunner.PROVIDER_AGY -> "/usr/local/bin/agy"
+            LocalCliRunner.PROVIDER_CODEX -> "/opt/codex"
+            else -> return sanitizeCliVersion(installedFromMeta)
+        }
+        val res = runProotCommand(
+            ctx = appCtx,
+            provider = p,
+            guestArgs = listOf(guestBin, "--version"),
+            timeoutSec = CLI_VERSION_TIMEOUT_SEC,
+        )
+        val detected = if (res.ok && res.exitCode == 0) {
+            parseCliVersionOutput(res.stdout.ifBlank { res.stderr })
+        } else {
+            ""
+        }
+        if (detected.isNotBlank()) {
+            synchronized(cliVersionCacheLock) {
+                cliVersionCache[p] = CliVersionCacheEntry(fileSize, lastMod, detected)
+            }
+            return detected
+        }
+        return sanitizeCliVersion(installedFromMeta)
+    }
+
+    @Keep
+    @JvmStatic
     fun startLogin(provider: String): String {
+        val startedAt = System.currentTimeMillis()
         val p = provider.trim()
         if (!isSupportedProvider(p)) {
-            return errorJson(CODE_UNSUPPORTED_PROVIDER, "不支持的 provider")
+            return errorJson(
+                code = CODE_UNSUPPORTED_PROVIDER,
+                message = "不支持的 provider",
+                stage = STAGE_START,
+                reasonCode = CODE_UNSUPPORTED_PROVIDER,
+                elapsedMs = 0L,
+            )
         }
         val ctx = getAppContextOrNull()
-            ?: return errorJson(CODE_UNKNOWN, "应用上下文未初始化")
+            ?: return errorJson(
+                code = CODE_UNKNOWN,
+                message = "应用上下文未初始化",
+                stage = STAGE_START,
+                reasonCode = "NO_CONTEXT",
+                elapsedMs = (System.currentTimeMillis() - startedAt).coerceAtLeast(0L),
+            )
 
         if (!isProviderInstalled(ctx, p)) {
-            return errorJson(CODE_NOT_INSTALLED, "本地 CLI 未安装")
+            return errorJson(
+                code = CODE_NOT_INSTALLED,
+                message = "本地 CLI 未安装",
+                stage = STAGE_START,
+                reasonCode = CODE_NOT_INSTALLED,
+                elapsedMs = (System.currentTimeMillis() - startedAt).coerceAtLeast(0L),
+            )
         }
         if (!LocalCliRunner.hasProotBinaries(ctx)) {
-            return errorJson(CODE_NOT_INSTALLED, "缺少 proot 原生库")
+            return errorJson(
+                code = CODE_NOT_INSTALLED,
+                message = "缺少 proot 原生库",
+                stage = STAGE_START,
+                reasonCode = "PROOT_MISSING",
+                elapsedMs = (System.currentTimeMillis() - startedAt).coerceAtLeast(0L),
+            )
         }
 
-        val startedAt = System.currentTimeMillis()
         val deadline = startedAt + LOGIN_TIMEOUT_MS
         val session = LoginSession(
             provider = p,
@@ -334,14 +607,27 @@ object LocalAuthManager {
                 LocalCliRunner.PROVIDER_CODEX -> startCodexLogin(ctx, session)
                 LocalCliRunner.PROVIDER_AGY -> startAgyLogin(ctx, session)
                 else -> {
-                    failStartupSession(session, "不支持的 provider")
-                    errorJson(CODE_UNSUPPORTED_PROVIDER, "不支持的 provider")
+                    failStartupSession(session, "不支持的 provider", stage = STAGE_START, reasonCode = CODE_UNSUPPORTED_PROVIDER)
+                    errorJson(
+                        code = CODE_UNSUPPORTED_PROVIDER,
+                        message = "不支持的 provider",
+                        stage = STAGE_START,
+                        reasonCode = CODE_UNSUPPORTED_PROVIDER,
+                        elapsedMs = session.elapsedMs(),
+                    )
                 }
             }
         } catch (t: Throwable) {
             Log.e(TAG, "startLogin($p) 异常: ${t.javaClass.simpleName}")
-            failStartupSession(session, "启动登录发生内部异常")
-            errorJson(CODE_UNKNOWN, "启动登录发生内部异常")
+            failStartupSession(session, "启动登录发生内部异常", stage = STAGE_START, reasonCode = "EXCEPTION")
+            errorJson(
+                code = CODE_UNKNOWN,
+                message = "启动登录发生内部异常",
+                stage = STAGE_START,
+                reasonCode = "EXCEPTION",
+                elapsedMs = session.elapsedMs(),
+                stderrCaptured = session.hasStderrCaptured(),
+            )
         }
     }
 
@@ -350,26 +636,50 @@ object LocalAuthManager {
     fun pollLogin(provider: String): String {
         val p = provider.trim()
         if (!isSupportedProvider(p)) {
-            return pollJson(STATE_FAILED, "不支持的 provider")
+            return pollJson(
+                state = STATE_FAILED,
+                detail = "不支持的 provider",
+                stage = STAGE_POLL,
+                reasonCode = CODE_UNSUPPORTED_PROVIDER,
+                elapsedMs = 0L,
+            )
         }
 
         val session = synchronized(stateLock) { sessions[p] }
-            ?: return pollJson(STATE_FAILED, "当前无进行中的登录会话")
+            ?: return pollJson(
+                state = STATE_FAILED,
+                detail = "当前无进行中的登录会话",
+                stage = STAGE_POLL,
+                reasonCode = CODE_NO_ACTIVE_LOGIN,
+                elapsedMs = 0L,
+            )
 
         val snap = session.snapshot()
         if (snap.phase == Phase.TERMINAL) {
-            return pollJson(snap.state, snap.detail)
+            return pollJson(snap)
         }
 
         if (System.currentTimeMillis() > session.deadlineMs) {
-            val finalSnap = finishSession(session, STATE_FAILED, "登录超时（超过 10 分钟）")
-            return pollJson(finalSnap.state, finalSnap.detail)
+            val finalSnap = finishSession(
+                session = session,
+                newState = STATE_FAILED,
+                detail = "登录超时（超过 10 分钟）",
+                stage = snap.stage,
+                reasonCode = REASON_TIMEOUT,
+            )
+            return pollJson(finalSnap)
         }
 
         if (p == LocalCliRunner.PROVIDER_AGY && snap.phase == Phase.ACTIVE) {
             if (snap.awaitingVerify) {
                 val ctx = getAppContextOrNull()
-                    ?: return pollJson(STATE_FAILED, "应用上下文未初始化")
+                    ?: return pollJson(
+                        state = STATE_FAILED,
+                        detail = "应用上下文未初始化",
+                        stage = STAGE_VERIFY,
+                        reasonCode = "NO_CONTEXT",
+                        elapsedMs = session.elapsedMs(),
+                    )
                 val statusRes = runProotCommand(
                     ctx = ctx,
                     provider = LocalCliRunner.PROVIDER_AGY,
@@ -381,33 +691,42 @@ object LocalAuthManager {
                 val isCurrent = synchronized(stateLock) { sessions[p] === session }
                 val postSnap = session.snapshot()
                 if (!isCurrent || postSnap.phase == Phase.TERMINAL || postSnap.cancelled) {
-                    return pollJson(postSnap.state, postSnap.detail)
+                    return pollJson(postSnap)
                 }
 
                 val ownershipConflict = hasCredentialOwnershipConflict(ctx, p)
-                val (newState, newDetail) = if (statusRes.ok && statusRes.exitCode == 0 && !looksNotLoggedInText(statusRes.stdout)) {
-                    STATE_LOGGED_IN to "agy 登录成功"
+                val verifyStderrCaptured = statusRes.stderr.isNotBlank() || session.hasStderrCaptured()
+                val verifyExit = if (statusRes.exitCode >= 0) statusRes.exitCode else null
+                val (newState, newDetail, newReason) = if (statusRes.ok && statusRes.exitCode == 0 && !looksNotLoggedInText(statusRes.stdout)) {
+                    Triple(STATE_LOGGED_IN, "agy 登录成功", "")
                 } else if (!statusRes.ok) {
-                    val reason = if (statusRes.timedOut) {
-                        "确认 agy 登录状态超时"
-                    } else if (ownershipConflict) {
-                        CREDENTIAL_OWNER_CONFLICT_MSG
-                    } else {
-                        "确认 agy 登录状态失败"
+                    val (rc, reason) = when {
+                        statusRes.timedOut -> REASON_TIMEOUT to "确认 agy 登录状态超时"
+                        ownershipConflict -> REASON_CREDENTIAL_OWNER_CONFLICT to CREDENTIAL_OWNER_CONFLICT_MSG
+                        else -> "VERIFY_FAILED" to "确认 agy 登录状态失败"
                     }
-                    STATE_FAILED to reason
+                    Triple(STATE_FAILED, reason, rc)
                 } else {
-                    val combined = statusRes.stderr.ifBlank { statusRes.stdout }.ifBlank { session.rawStderrInternal() }
-                    val reason = classifyCliErrorReason(
-                        rawText = combined,
+                    val classified = classifyCliStreams(
+                        stderrText = statusRes.stderr.ifBlank { session.rawStderrInternal() },
+                        stdoutText = statusRes.stdout.ifBlank { session.rawPostSubmitStdoutInternal() },
                         exitCode = statusRes.exitCode,
                         defaultReason = "agy 登录未完成",
                         ownershipConflict = ownershipConflict,
                     )
-                    STATE_FAILED to reason
+                    Triple(STATE_FAILED, classified.message, classified.reasonCode)
                 }
-                val finalSnap = finishSession(session, newState, newDetail)
-                return pollJson(finalSnap.state, finalSnap.detail)
+                val finalSnap = finishSession(
+                    session = session,
+                    newState = newState,
+                    detail = newDetail,
+                    stage = STAGE_VERIFY,
+                    reasonCode = newReason,
+                    exitCode = verifyExit,
+                    stderrCaptured = verifyStderrCaptured,
+                    outputDrained = statusRes.outputDrained,
+                )
+                return pollJson(finalSnap)
             }
 
             val proc = session.processSnapshot().first
@@ -417,49 +736,97 @@ object LocalAuthManager {
                     session.phase == Phase.ACTIVE && !session.cancelled && !session.codeSubmitted && !session.awaitingVerify
                 }
                 if (shouldFailEarlyExit) {
+                    val outputDrained = session.awaitOutputDrained(OUTPUT_DRAIN_TIMEOUT_MS)
                     val exit = runCatching { proc.exitValue() }.getOrDefault(-1)
                     val ctx = getAppContextOrNull()
-                    val reason = classifyCliErrorReason(
-                        rawText = session.rawStderrInternal(),
-                        exitCode = exit,
+                    val classified = classifyCliStreams(
+                        stderrText = session.rawStderrInternal(),
+                        stdoutText = session.rawStdoutInternal(),
+                        exitCode = if (exit >= 0) exit else null,
                         defaultReason = "agy 登录进程已提前退出",
                         ownershipConflict = ctx?.let { hasCredentialOwnershipConflict(it, p) } == true,
                     )
-                    val finalSnap = finishSession(session, STATE_FAILED, reason)
-                    return pollJson(finalSnap.state, finalSnap.detail)
+                    val finalSnap = finishSession(
+                        session = session,
+                        newState = STATE_FAILED,
+                        detail = classified.message,
+                        stage = STAGE_WAIT_CODE,
+                        reasonCode = classified.reasonCode,
+                        exitCode = if (exit >= 0) exit else null,
+                        stderrCaptured = session.hasStderrCaptured(),
+                        outputDrained = outputDrained,
+                    )
+                    return pollJson(finalSnap)
                 }
             }
         }
 
         val finalSnap = session.snapshot()
-        return pollJson(finalSnap.state, finalSnap.detail)
+        return pollJson(finalSnap)
     }
 
     @Keep
     @JvmStatic
     fun submitCode(provider: String, code: String): String {
+        val submitStartedAt = System.currentTimeMillis()
         val p = provider.trim()
         if (!isSupportedProvider(p)) {
-            return errorJson(CODE_UNSUPPORTED_PROVIDER, "不支持的 provider")
+            return errorJson(
+                code = CODE_UNSUPPORTED_PROVIDER,
+                message = "不支持的 provider",
+                stage = STAGE_SUBMIT_CODE,
+                reasonCode = CODE_UNSUPPORTED_PROVIDER,
+                elapsedMs = 0L,
+            )
         }
         if (p != LocalCliRunner.PROVIDER_AGY) {
-            return errorJson(CODE_UNSUPPORTED, "该 provider 不需要提交授权码")
+            return errorJson(
+                code = CODE_UNSUPPORTED,
+                message = "该 provider 不需要提交授权码",
+                stage = STAGE_SUBMIT_CODE,
+                reasonCode = CODE_UNSUPPORTED,
+                elapsedMs = 0L,
+            )
         }
 
         val sanitizedCode = code.replace("\r", "").replace("\n", "").trim()
         if (sanitizedCode.isEmpty()) {
-            return errorJson(CODE_INVALID_CODE, "授权码不能为空")
+            return errorJson(
+                code = CODE_INVALID_CODE,
+                message = "授权码不能为空",
+                stage = STAGE_SUBMIT_CODE,
+                reasonCode = CODE_INVALID_CODE,
+                elapsedMs = 0L,
+            )
         }
         if (sanitizedCode.any { it.code < 0x20 || it.code == 0x7F }) {
-            return errorJson(CODE_INVALID_CODE, "授权码包含非法控制字符")
+            return errorJson(
+                code = CODE_INVALID_CODE,
+                message = "授权码包含非法控制字符",
+                stage = STAGE_SUBMIT_CODE,
+                reasonCode = CODE_INVALID_CODE,
+                elapsedMs = 0L,
+            )
         }
         val codeBytes = (sanitizedCode + "\n").toByteArray(Charsets.UTF_8)
         if (sanitizedCode.length > MAX_SUBMIT_CODE_BYTES || codeBytes.size > MAX_SUBMIT_CODE_BYTES + 1) {
-            return errorJson(CODE_INVALID_CODE, "授权码长度超过上限")
+            return errorJson(
+                code = CODE_INVALID_CODE,
+                message = "授权码长度超过上限",
+                stage = STAGE_SUBMIT_CODE,
+                reasonCode = CODE_INVALID_CODE,
+                elapsedMs = 0L,
+            )
         }
 
         val session = synchronized(stateLock) { sessions[p] }
-            ?: return errorJson(CODE_NO_ACTIVE_LOGIN, "当前无进行中的 agy 登录会话")
+            ?: return errorJson(
+                code = CODE_NO_ACTIVE_LOGIN,
+                message = "当前无进行中的 agy 登录会话",
+                stage = STAGE_SUBMIT_CODE,
+                reasonCode = CODE_NO_ACTIVE_LOGIN,
+                elapsedMs = 0L,
+            )
 
         // 原子校验并抢占 codeSubmitted：先查状态与重复提交，再查超时与进程存活
         var earlyError: String? = null
@@ -471,13 +838,34 @@ object LocalAuthManager {
         synchronized(session.lock) {
             when {
                 session.phase == Phase.STARTING -> {
-                    earlyError = errorJson(CODE_NO_ACTIVE_LOGIN, "agy 登录会话仍在启动中")
+                    earlyError = errorJson(
+                        code = CODE_NO_ACTIVE_LOGIN,
+                        message = "agy 登录会话仍在启动中",
+                        stage = STAGE_SUBMIT_CODE,
+                        reasonCode = CODE_NO_ACTIVE_LOGIN,
+                        elapsedMs = (System.currentTimeMillis() - session.startedAtMs).coerceAtLeast(0L),
+                    )
                 }
                 session.phase == Phase.TERMINAL || session.cancelled -> {
-                    earlyError = errorJson(CODE_NO_ACTIVE_LOGIN, "agy 登录会话已结束")
+                    earlyError = errorJson(
+                        code = CODE_NO_ACTIVE_LOGIN,
+                        message = "agy 登录会话已结束",
+                        stage = STAGE_SUBMIT_CODE,
+                        reasonCode = session.reasonCode.ifBlank { CODE_NO_ACTIVE_LOGIN },
+                        exitCode = session.exitCode,
+                        elapsedMs = (System.currentTimeMillis() - session.startedAtMs).coerceAtLeast(0L),
+                        stderrCaptured = session.stderrCaptured ?: session.hasStderrCaptured(),
+                        outputDrained = session.outputDrained,
+                    )
                 }
                 session.codeSubmitted || session.awaitingVerify -> {
-                    earlyError = errorJson(CODE_ALREADY_SUBMITTED, "授权码已提交，请轮询登录状态")
+                    earlyError = errorJson(
+                        code = CODE_ALREADY_SUBMITTED,
+                        message = "授权码已提交，请轮询登录状态",
+                        stage = STAGE_SUBMIT_CODE,
+                        reasonCode = CODE_ALREADY_SUBMITTED,
+                        elapsedMs = (System.currentTimeMillis() - session.startedAtMs).coerceAtLeast(0L),
+                    )
                 }
                 System.currentTimeMillis() > session.deadlineMs -> {
                     needTimeoutFinish = true
@@ -490,6 +878,7 @@ object LocalAuthManager {
                 }
                 else -> {
                     session.codeSubmitted = true
+                    session.stage = STAGE_SUBMIT_CODE
                     targetProc = session.process
                     targetStream = session.stdinStream
                 }
@@ -498,25 +887,65 @@ object LocalAuthManager {
 
         earlyError?.let { return it }
         if (needTimeoutFinish) {
-            finishSession(session, STATE_FAILED, "登录超时（超过 10 分钟）")
-            return errorJson(CODE_TIMEOUT, "登录超时（超过 10 分钟）")
+            finishSession(
+                session = session,
+                newState = STATE_FAILED,
+                detail = "登录超时（超过 10 分钟）",
+                stage = STAGE_SUBMIT_CODE,
+                reasonCode = REASON_TIMEOUT,
+            )
+            return errorJson(
+                code = CODE_TIMEOUT,
+                message = "登录超时（超过 10 分钟）",
+                stage = STAGE_SUBMIT_CODE,
+                reasonCode = REASON_TIMEOUT,
+                elapsedMs = session.elapsedMs(),
+                stderrCaptured = session.hasStderrCaptured(),
+            )
         }
         if (needDeadFinish) {
+            val outputDrained = session.awaitOutputDrained(OUTPUT_DRAIN_TIMEOUT_MS)
+            val exitCode = runCatching {
+                val pNow = session.processSnapshot().first
+                if (pNow != null && !pNow.isAlive) pNow.exitValue() else null
+            }.getOrNull()
             val ctx = getAppContextOrNull()
-            val err = classifyCliErrorReason(
-                rawText = session.rawStderrInternal(),
-                exitCode = null,
+            val classified = classifyCliStreams(
+                stderrText = session.rawStderrInternal(),
+                stdoutText = session.rawStdoutInternal(),
+                exitCode = exitCode,
                 defaultReason = "agy 登录进程已退出",
                 ownershipConflict = ctx?.let { hasCredentialOwnershipConflict(it, p) } == true,
             )
-            finishSession(session, STATE_FAILED, err)
-            return errorJson(CODE_NO_ACTIVE_LOGIN, err)
+            finishSession(
+                session = session,
+                newState = STATE_FAILED,
+                detail = classified.message,
+                stage = STAGE_SUBMIT_CODE,
+                reasonCode = classified.reasonCode,
+                exitCode = exitCode,
+                stderrCaptured = session.hasStderrCaptured(),
+                outputDrained = outputDrained,
+            )
+            return errorJson(
+                code = CODE_NO_ACTIVE_LOGIN,
+                message = classified.message,
+                stage = STAGE_SUBMIT_CODE,
+                reasonCode = classified.reasonCode,
+                exitCode = exitCode,
+                elapsedMs = session.elapsedMs(),
+                stderrCaptured = session.hasStderrCaptured(),
+                outputDrained = outputDrained,
+            )
         }
 
         val proc = targetProc!!
         val out = targetStream!!
 
         return try {
+            // 标记进入 submitCode 输出采集期，隔离写入授权码前的交互提示文本
+            session.markCodeSubmitting()
+
             // 独立写线程 + 写超时，防止 stdin 管道满阻塞取消/看门狗
             val writeFuture = CompletableFuture<Throwable?>()
             val writeThread = Thread({
@@ -544,40 +973,112 @@ object LocalAuthManager {
             }
 
             if (!writeOutcome.second) {
-                finishSession(session, STATE_FAILED, "写入 agy 授权码超时")
+                finishSession(
+                    session = session,
+                    newState = STATE_FAILED,
+                    detail = "写入 agy 授权码超时",
+                    stage = STAGE_SUBMIT_CODE,
+                    reasonCode = "WRITE_TIMEOUT",
+                    stderrCaptured = session.hasStderrCaptured(),
+                    outputDrained = false,
+                )
                 LocalCliRunner.joinThreadQuietly(writeThread, 500L)
-                return errorJson(CODE_TIMEOUT, "写入 agy 授权码超时")
+                return errorJson(
+                    code = CODE_TIMEOUT,
+                    message = "写入 agy 授权码超时",
+                    stage = STAGE_SUBMIT_CODE,
+                    reasonCode = "WRITE_TIMEOUT",
+                    elapsedMs = (System.currentTimeMillis() - submitStartedAt).coerceAtLeast(0L),
+                    stderrCaptured = session.hasStderrCaptured(),
+                    outputDrained = false,
+                )
             }
             if (writeOutcome.first != null) {
                 val snap = session.snapshot()
                 if (snap.cancelled || snap.phase == Phase.TERMINAL) {
                     LocalCliRunner.joinThreadQuietly(writeThread, 500L)
-                    return errorJson(CODE_NO_ACTIVE_LOGIN, "agy 登录会话已取消或结束")
+                    return errorJson(
+                        code = CODE_NO_ACTIVE_LOGIN,
+                        message = "agy 登录会话已取消或结束",
+                        stage = STAGE_SUBMIT_CODE,
+                        reasonCode = snap.reasonCode.ifBlank { "CANCELLED" },
+                        exitCode = snap.exitCode,
+                        elapsedMs = (System.currentTimeMillis() - submitStartedAt).coerceAtLeast(0L),
+                        stderrCaptured = snap.stderrCaptured,
+                        outputDrained = snap.outputDrained,
+                    )
                 }
-                finishSession(session, STATE_FAILED, "写入 agy 授权码失败")
+                val outputDrained = if (!proc.isAlive) session.awaitOutputDrained(OUTPUT_DRAIN_TIMEOUT_MS) else false
+                finishSession(
+                    session = session,
+                    newState = STATE_FAILED,
+                    detail = "写入 agy 授权码失败",
+                    stage = STAGE_SUBMIT_CODE,
+                    reasonCode = "WRITE_FAILED",
+                    stderrCaptured = session.hasStderrCaptured(),
+                    outputDrained = outputDrained,
+                )
                 LocalCliRunner.joinThreadQuietly(writeThread, 500L)
-                return errorJson(CODE_LOGIN_FAILED, "写入 agy 授权码失败")
+                return errorJson(
+                    code = CODE_LOGIN_FAILED,
+                    message = "写入 agy 授权码失败",
+                    stage = STAGE_SUBMIT_CODE,
+                    reasonCode = "WRITE_FAILED",
+                    elapsedMs = (System.currentTimeMillis() - submitStartedAt).coerceAtLeast(0L),
+                    stderrCaptured = session.hasStderrCaptured(),
+                    outputDrained = outputDrained,
+                )
             }
 
             val remainingSec = ((session.deadlineMs - System.currentTimeMillis()) / 1000L)
                 .coerceIn(1L, SUBMIT_EXIT_TIMEOUT_SEC)
             val exited = proc.waitFor(remainingSec, TimeUnit.SECONDS)
             if (!exited) {
-                finishSession(session, STATE_FAILED, "等待 agy 校验授权码超时")
-                return errorJson(CODE_TIMEOUT, "等待 agy 校验授权码超时")
+                finishSession(
+                    session = session,
+                    newState = STATE_FAILED,
+                    detail = "等待 agy 校验授权码超时",
+                    stage = STAGE_SUBMIT_CODE,
+                    reasonCode = REASON_TIMEOUT,
+                    stderrCaptured = session.hasStderrCaptured(),
+                    outputDrained = false,
+                )
+                return errorJson(
+                    code = CODE_TIMEOUT,
+                    message = "等待 agy 校验授权码超时",
+                    stage = STAGE_SUBMIT_CODE,
+                    reasonCode = REASON_TIMEOUT,
+                    elapsedMs = (System.currentTimeMillis() - submitStartedAt).coerceAtLeast(0L),
+                    stderrCaptured = session.hasStderrCaptured(),
+                    outputDrained = false,
+                )
             }
 
             val postWaitSnap = session.snapshot()
             if (postWaitSnap.phase == Phase.TERMINAL || postWaitSnap.cancelled) {
                 cleanupProcessOnly(session)
-                return errorJson(CODE_NO_ACTIVE_LOGIN, "agy 登录会话已取消或结束")
+                return errorJson(
+                    code = CODE_NO_ACTIVE_LOGIN,
+                    message = "agy 登录会话已取消或结束",
+                    stage = STAGE_SUBMIT_CODE,
+                    reasonCode = postWaitSnap.reasonCode.ifBlank { "CANCELLED" },
+                    exitCode = postWaitSnap.exitCode,
+                    elapsedMs = (System.currentTimeMillis() - submitStartedAt).coerceAtLeast(0L),
+                    stderrCaptured = postWaitSnap.stderrCaptured,
+                    outputDrained = postWaitSnap.outputDrained,
+                )
             }
 
             val exitCode = runCatching { proc.exitValue() }.getOrDefault(-1)
             if (exitCode == 0) {
+                val outputDrained = session.awaitOutputDrained(300L)
                 val enteredVerify = synchronized(session.lock) {
                     if (session.phase == Phase.ACTIVE && !session.cancelled) {
                         session.awaitingVerify = true
+                        session.stage = STAGE_VERIFY
+                        session.exitCode = 0
+                        session.stderrCaptured = session.hasStderrCaptured()
+                        session.outputDrained = outputDrained
                         session.detail = "授权码已提交，请通过 pollLogin 确认登录状态"
                         true
                     } else {
@@ -586,30 +1087,80 @@ object LocalAuthManager {
                 }
                 cleanupProcessOnly(session)
                 if (!enteredVerify) {
-                    return errorJson(CODE_NO_ACTIVE_LOGIN, "agy 登录会话已取消或结束")
+                    return errorJson(
+                        code = CODE_NO_ACTIVE_LOGIN,
+                        message = "agy 登录会话已取消或结束",
+                        stage = STAGE_SUBMIT_CODE,
+                        reasonCode = "CANCELLED",
+                        elapsedMs = (System.currentTimeMillis() - submitStartedAt).coerceAtLeast(0L),
+                    )
                 }
                 Log.i(TAG, "agy submitCode 进程正常退出 (exit=0)")
                 JSONObject()
                     .put("ok", true)
                     .put("detail", "授权码已提交，请通过 pollLogin 确认登录状态")
+                    .put("stage", STAGE_SUBMIT_CODE)
+                    .put("exitCode", 0)
+                    .put("elapsedMs", (System.currentTimeMillis() - submitStartedAt).coerceAtLeast(0L))
+                    .put("stderrCaptured", session.hasStderrCaptured())
+                    .put("outputDrained", outputDrained)
                     .toString()
             } else {
-                // 非零退出绝不置 awaitingVerify=true
+                // 非零退出绝不置 awaitingVerify=true；限时等待 stdout/stderr 读线程排空后再做分类
+                val outputDrained = session.awaitOutputDrained(OUTPUT_DRAIN_TIMEOUT_MS)
+                val stderrCaptured = session.hasStderrCaptured()
                 val ctx = getAppContextOrNull()
-                val err = classifyCliErrorReason(
-                    rawText = session.rawStderrInternal(),
+                val classified = classifyCliStreams(
+                    stderrText = session.rawStderrInternal(),
+                    stdoutText = session.rawPostSubmitStdoutInternal(),
                     exitCode = exitCode,
                     defaultReason = "agy 登录失败",
                     ownershipConflict = ctx?.let { hasCredentialOwnershipConflict(it, p) } == true,
                 )
-                finishSession(session, STATE_FAILED, err)
-                Log.w(TAG, "agy submitCode 失败 (exit=$exitCode)")
-                errorJson(CODE_LOGIN_FAILED, err)
+                val elapsed = (System.currentTimeMillis() - submitStartedAt).coerceAtLeast(0L)
+                finishSession(
+                    session = session,
+                    newState = STATE_FAILED,
+                    detail = classified.message,
+                    stage = STAGE_SUBMIT_CODE,
+                    reasonCode = classified.reasonCode,
+                    exitCode = exitCode,
+                    stderrCaptured = stderrCaptured,
+                    outputDrained = outputDrained,
+                )
+                Log.w(
+                    TAG,
+                    "agy submitCode 失败 (exit=$exitCode, reason=${classified.reasonCode}, stderrCaptured=$stderrCaptured, outputDrained=$outputDrained)",
+                )
+                errorJson(
+                    code = CODE_LOGIN_FAILED,
+                    message = classified.message,
+                    stage = STAGE_SUBMIT_CODE,
+                    reasonCode = classified.reasonCode,
+                    exitCode = exitCode,
+                    elapsedMs = elapsed,
+                    stderrCaptured = stderrCaptured,
+                    outputDrained = outputDrained,
+                )
             }
         } catch (t: Throwable) {
-            finishSession(session, STATE_FAILED, "提交授权码发生内部异常")
+            finishSession(
+                session = session,
+                newState = STATE_FAILED,
+                detail = "提交授权码发生内部异常",
+                stage = STAGE_SUBMIT_CODE,
+                reasonCode = "EXCEPTION",
+                stderrCaptured = session.hasStderrCaptured(),
+            )
             Log.e(TAG, "agy submitCode 异常: ${t.javaClass.simpleName}")
-            errorJson(CODE_UNKNOWN, "提交授权码发生内部异常")
+            errorJson(
+                code = CODE_UNKNOWN,
+                message = "提交授权码发生内部异常",
+                stage = STAGE_SUBMIT_CODE,
+                reasonCode = "EXCEPTION",
+                elapsedMs = (System.currentTimeMillis() - submitStartedAt).coerceAtLeast(0L),
+                stderrCaptured = session.hasStderrCaptured(),
+            )
         }
     }
 
@@ -842,20 +1393,20 @@ object LocalAuthManager {
             listOf("/opt/codex", "app-server", "--stdio"),
         )
             ?: run {
-                failStartupSession(session, "缺少 proot 原生库")
-                return errorJson(CODE_NOT_INSTALLED, "缺少 proot 原生库")
+                failStartupSession(session, "缺少 proot 原生库", stage = STAGE_START, reasonCode = "PROOT_MISSING")
+                return errorJson(CODE_NOT_INSTALLED, "缺少 proot 原生库", stage = STAGE_START, reasonCode = "PROOT_MISSING", elapsedMs = session.elapsedMs())
             }
 
         if (!isSessionStillStarting(session)) {
-            return errorJson(CODE_LOGIN_FAILED, "登录会话已取消或被新会话取代")
+            return errorJson(CODE_LOGIN_FAILED, "登录会话已取消或被新会话取代", stage = STAGE_START, reasonCode = "CANCELLED", elapsedMs = session.elapsedMs())
         }
 
         val proc = try {
             pb.start()
         } catch (t: Throwable) {
             Log.e(TAG, "codex proot 启动异常: ${t.javaClass.simpleName}")
-            failStartupSession(session, "proot 启动失败")
-            return errorJson(CODE_LOGIN_FAILED, "proot 启动失败")
+            failStartupSession(session, "proot 启动失败", stage = STAGE_START, reasonCode = "PROOT_LAUNCH_FAILED")
+            return errorJson(CODE_LOGIN_FAILED, "proot 启动失败", stage = STAGE_START, reasonCode = "PROOT_LAUNCH_FAILED", elapsedMs = session.elapsedMs())
         }
         val verifiedPgrp = LocalCliRunner.probeIsolatedPgrp(proc)
         val writer = BufferedWriter(OutputStreamWriter(proc.outputStream, Charsets.UTF_8))
@@ -878,17 +1429,22 @@ object LocalAuthManager {
             startFuture.complete(RpcReadEvent.Cancelled)
         }
 
+        session.markStderrStreamStarted()
         val tErr = Thread({
-            val errReader = BoundedLineReader(proc.errorStream, 8192)
-            while (true) {
-                when (val res = errReader.readLine()) {
-                    is BoundedLineResult.Line -> session.appendStderrInternal(res.text)
-                    BoundedLineResult.FrameTooLarge -> {
-                        session.appendStderrInternal("[stderr-line-truncated]")
-                        break
+            try {
+                val errReader = BoundedLineReader(proc.errorStream, 8192)
+                while (true) {
+                    when (val res = errReader.readLine()) {
+                        is BoundedLineResult.Line -> session.appendStderrInternal(res.text, addLineSeparator = true)
+                        BoundedLineResult.FrameTooLarge -> {
+                            session.appendStderrInternal("[stderr-line-truncated]", addLineSeparator = true)
+                            break
+                        }
+                        BoundedLineResult.Eof, is BoundedLineResult.IoError -> break
                     }
-                    BoundedLineResult.Eof, is BoundedLineResult.IoError -> break
                 }
+            } finally {
+                session.markStderrDrained()
             }
         }, "codex-login-err").apply {
             isDaemon = true
@@ -915,7 +1471,7 @@ object LocalAuthManager {
                     }
                 }.isSuccess
                 if (!sent) {
-                    finishSession(session, STATE_FAILED, "发送 account/read 确认失败")
+                    finishSession(session, STATE_FAILED, "发送 account/read 确认失败", stage = STAGE_VERIFY, reasonCode = "WRITE_FAILED")
                     return true
                 }
                 // account/read 确认超时保护：绝不回退到 auth.json isFile，必须收到有效 account/read 响应
@@ -926,7 +1482,7 @@ object LocalAuthManager {
                     if (!done) {
                         val snap = session.snapshot()
                         if (snap.phase == Phase.ACTIVE && !snap.cancelled) {
-                            finishSession(session, STATE_FAILED, "account/read 确认超时")
+                            finishSession(session, STATE_FAILED, "account/read 确认超时", stage = STAGE_VERIFY, reasonCode = REASON_TIMEOUT)
                         }
                     }
                 }, "codex-read-guard").apply {
@@ -935,13 +1491,19 @@ object LocalAuthManager {
                 }
                 return false
             } else {
-                val detail = classifyCliErrorReason(
+                val classified = classifyCliError(
                     rawText = rawErr,
                     exitCode = null,
                     defaultReason = "codex 登录未成功",
                     ownershipConflict = hasCredentialOwnershipConflict(ctx, LocalCliRunner.PROVIDER_CODEX),
                 )
-                finishSession(session, STATE_FAILED, detail)
+                finishSession(
+                    session = session,
+                    newState = STATE_FAILED,
+                    detail = classified.message,
+                    stage = STAGE_POLL,
+                    reasonCode = classified.reasonCode,
+                )
                 return true
             }
         }
@@ -989,13 +1551,30 @@ object LocalAuthManager {
                                 val readReqId = awaitingAccountReadId.get()
                                 if (readReqId > 0 && id == readReqId) {
                                     if (isRpcErrorResponse(obj)) {
-                                        finishSession(session, STATE_FAILED, "account/read 失败：${classifyRpcErrorReason(obj)}")
+                                        finishSession(
+                                            session = session,
+                                            newState = STATE_FAILED,
+                                            detail = "account/read 失败：${classifyRpcErrorReason(obj)}",
+                                            stage = STAGE_VERIFY,
+                                            reasonCode = "RPC_ERROR",
+                                        )
                                     } else {
                                         val account = obj.optJSONObject("result")?.optJSONObject("account")
                                         if (account != null) {
-                                            finishSession(session, STATE_LOGGED_IN, summarizeCodexAccount(account))
+                                            finishSession(
+                                                session = session,
+                                                newState = STATE_LOGGED_IN,
+                                                detail = summarizeCodexAccount(account),
+                                                stage = STAGE_VERIFY,
+                                            )
                                         } else {
-                                            finishSession(session, STATE_FAILED, "登录完成但 account/read 返回空账号")
+                                            finishSession(
+                                                session = session,
+                                                newState = STATE_FAILED,
+                                                detail = "登录完成但 account/read 返回空账号",
+                                                stage = STAGE_VERIFY,
+                                                reasonCode = REASON_NOT_LOGGED_IN,
+                                            )
                                         }
                                     }
                                     break
@@ -1043,21 +1622,37 @@ object LocalAuthManager {
                 runCatching { session.bindingLatch.await(5, TimeUnit.SECONDS) }
                 val snap = session.snapshot()
                 if (snap.phase == Phase.ACTIVE && !snap.cancelled) {
-                    val reason = if (frameOverflow) {
-                        "JSON-RPC 响应超过帧大小上限"
+                    if (frameOverflow) {
+                        finishSession(
+                            session = session,
+                            newState = STATE_FAILED,
+                            detail = "JSON-RPC 响应超过帧大小上限",
+                            stage = STAGE_POLL,
+                            reasonCode = CODE_BAD_OUTPUT,
+                        )
                     } else {
                         val exit = runCatching {
                             proc.waitFor(2, TimeUnit.SECONDS)
                             if (!proc.isAlive) proc.exitValue() else -1
                         }.getOrDefault(-1)
-                        classifyCliErrorReason(
+                        val outputDrained = session.awaitOutputDrained(OUTPUT_DRAIN_TIMEOUT_MS)
+                        val classified = classifyCliError(
                             rawText = session.rawStderrInternal(),
                             exitCode = if (exit >= 0) exit else null,
                             defaultReason = "codex app-server 提前退出",
                             ownershipConflict = hasCredentialOwnershipConflict(ctx, LocalCliRunner.PROVIDER_CODEX),
                         )
+                        finishSession(
+                            session = session,
+                            newState = STATE_FAILED,
+                            detail = classified.message,
+                            stage = STAGE_POLL,
+                            reasonCode = classified.reasonCode,
+                            exitCode = if (exit >= 0) exit else null,
+                            stderrCaptured = session.hasStderrCaptured(),
+                            outputDrained = outputDrained,
+                        )
                     }
-                    finishSession(session, STATE_FAILED, reason)
                 }
             }
         }, "codex-login-out").apply {
@@ -1072,39 +1667,57 @@ object LocalAuthManager {
             val initEv = runCatching { initFuture.get(STARTUP_TIMEOUT_MS, TimeUnit.MILLISECONDS) }.getOrNull()
             val initResp = when (initEv) {
                 null -> {
-                    failStartupSession(session, "codex initialize 超时")
-                    return errorJson(CODE_TIMEOUT, "codex initialize 超时")
+                    failStartupSession(session, "codex initialize 超时", stage = STAGE_START, reasonCode = REASON_TIMEOUT)
+                    return errorJson(CODE_TIMEOUT, "codex initialize 超时", stage = STAGE_START, reasonCode = REASON_TIMEOUT, elapsedMs = session.elapsedMs())
                 }
                 RpcReadEvent.Cancelled -> {
-                    failStartupSession(session, "登录已取消")
-                    return errorJson(CODE_LOGIN_FAILED, "登录已取消")
+                    failStartupSession(session, "登录已取消", stage = STAGE_START, reasonCode = "CANCELLED")
+                    return errorJson(CODE_LOGIN_FAILED, "登录已取消", stage = STAGE_START, reasonCode = "CANCELLED", elapsedMs = session.elapsedMs())
                 }
                 RpcReadEvent.FrameTooLarge -> {
-                    failStartupSession(session, "codex initialize 响应帧超过上限")
-                    return errorJson(CODE_BAD_OUTPUT, "codex initialize 响应帧超过上限")
+                    failStartupSession(session, "codex initialize 响应帧超过上限", stage = STAGE_START, reasonCode = CODE_BAD_OUTPUT)
+                    return errorJson(CODE_BAD_OUTPUT, "codex initialize 响应帧超过上限", stage = STAGE_START, reasonCode = CODE_BAD_OUTPUT, elapsedMs = session.elapsedMs())
                 }
                 RpcReadEvent.Eof, RpcReadEvent.IoFailed -> {
-                    LocalCliRunner.joinThreadQuietly(tErr, 200L)
-                    val reason = classifyCliErrorReason(
+                    val drained = session.awaitOutputDrained(OUTPUT_DRAIN_TIMEOUT_MS)
+                    val exit = runCatching { if (!proc.isAlive) proc.exitValue() else null }.getOrNull()
+                    val classified = classifyCliError(
                         rawText = session.rawStderrInternal(),
-                        exitCode = null,
+                        exitCode = exit,
                         defaultReason = "codex initialize 无响应",
                         ownershipConflict = hasCredentialOwnershipConflict(ctx, LocalCliRunner.PROVIDER_CODEX),
                     )
-                    failStartupSession(session, reason)
-                    return errorJson(CODE_LOGIN_FAILED, reason)
+                    failStartupSession(
+                        session,
+                        classified.message,
+                        stage = STAGE_START,
+                        reasonCode = classified.reasonCode,
+                        exitCode = exit,
+                        stderrCaptured = session.hasStderrCaptured(),
+                        outputDrained = drained,
+                    )
+                    return errorJson(
+                        CODE_LOGIN_FAILED,
+                        classified.message,
+                        stage = STAGE_START,
+                        reasonCode = classified.reasonCode,
+                        exitCode = exit,
+                        elapsedMs = session.elapsedMs(),
+                        stderrCaptured = session.hasStderrCaptured(),
+                        outputDrained = drained,
+                    )
                 }
                 is RpcReadEvent.Response -> initEv.payload
             }
             if (isRpcErrorResponse(initResp)) {
                 val reason = "codex initialize 错误：${classifyRpcErrorReason(initResp)}"
-                failStartupSession(session, reason)
-                return errorJson(CODE_LOGIN_FAILED, reason)
+                failStartupSession(session, reason, stage = STAGE_START, reasonCode = "RPC_ERROR")
+                return errorJson(CODE_LOGIN_FAILED, reason, stage = STAGE_START, reasonCode = "RPC_ERROR", elapsedMs = session.elapsedMs())
             }
 
             if (!isSessionStillStarting(session)) {
-                failStartupSession(session, "登录已取消")
-                return errorJson(CODE_LOGIN_FAILED, "登录已取消")
+                failStartupSession(session, "登录已取消", stage = STAGE_START, reasonCode = "CANCELLED")
+                return errorJson(CODE_LOGIN_FAILED, "登录已取消", stage = STAGE_START, reasonCode = "CANCELLED", elapsedMs = session.elapsedMs())
             }
 
             val loginStartReq = JSONObject()
@@ -1120,34 +1733,52 @@ object LocalAuthManager {
             val startEv = runCatching { startFuture.get(STARTUP_TIMEOUT_MS, TimeUnit.MILLISECONDS) }.getOrNull()
             val startResp = when (startEv) {
                 null -> {
-                    failStartupSession(session, "account/login/start 超时")
-                    return errorJson(CODE_TIMEOUT, "account/login/start 超时")
+                    failStartupSession(session, "account/login/start 超时", stage = STAGE_URL, reasonCode = REASON_TIMEOUT)
+                    return errorJson(CODE_TIMEOUT, "account/login/start 超时", stage = STAGE_URL, reasonCode = REASON_TIMEOUT, elapsedMs = session.elapsedMs())
                 }
                 RpcReadEvent.Cancelled -> {
-                    failStartupSession(session, "登录已取消")
-                    return errorJson(CODE_LOGIN_FAILED, "登录已取消")
+                    failStartupSession(session, "登录已取消", stage = STAGE_URL, reasonCode = "CANCELLED")
+                    return errorJson(CODE_LOGIN_FAILED, "登录已取消", stage = STAGE_URL, reasonCode = "CANCELLED", elapsedMs = session.elapsedMs())
                 }
                 RpcReadEvent.FrameTooLarge -> {
-                    failStartupSession(session, "account/login/start 响应帧超过上限")
-                    return errorJson(CODE_BAD_OUTPUT, "account/login/start 响应帧超过上限")
+                    failStartupSession(session, "account/login/start 响应帧超过上限", stage = STAGE_URL, reasonCode = CODE_BAD_OUTPUT)
+                    return errorJson(CODE_BAD_OUTPUT, "account/login/start 响应帧超过上限", stage = STAGE_URL, reasonCode = CODE_BAD_OUTPUT, elapsedMs = session.elapsedMs())
                 }
                 RpcReadEvent.Eof, RpcReadEvent.IoFailed -> {
-                    LocalCliRunner.joinThreadQuietly(tErr, 200L)
-                    val reason = classifyCliErrorReason(
+                    val drained = session.awaitOutputDrained(OUTPUT_DRAIN_TIMEOUT_MS)
+                    val exit = runCatching { if (!proc.isAlive) proc.exitValue() else null }.getOrNull()
+                    val classified = classifyCliError(
                         rawText = session.rawStderrInternal(),
-                        exitCode = null,
+                        exitCode = exit,
                         defaultReason = "account/login/start 无响应",
                         ownershipConflict = hasCredentialOwnershipConflict(ctx, LocalCliRunner.PROVIDER_CODEX),
                     )
-                    failStartupSession(session, reason)
-                    return errorJson(CODE_LOGIN_FAILED, reason)
+                    failStartupSession(
+                        session,
+                        classified.message,
+                        stage = STAGE_URL,
+                        reasonCode = classified.reasonCode,
+                        exitCode = exit,
+                        stderrCaptured = session.hasStderrCaptured(),
+                        outputDrained = drained,
+                    )
+                    return errorJson(
+                        CODE_LOGIN_FAILED,
+                        classified.message,
+                        stage = STAGE_URL,
+                        reasonCode = classified.reasonCode,
+                        exitCode = exit,
+                        elapsedMs = session.elapsedMs(),
+                        stderrCaptured = session.hasStderrCaptured(),
+                        outputDrained = drained,
+                    )
                 }
                 is RpcReadEvent.Response -> startEv.payload
             }
             if (isRpcErrorResponse(startResp)) {
                 val reason = "account/login/start 错误：${classifyRpcErrorReason(startResp)}"
-                failStartupSession(session, reason)
-                return errorJson(CODE_LOGIN_FAILED, reason)
+                failStartupSession(session, reason, stage = STAGE_URL, reasonCode = "RPC_ERROR")
+                return errorJson(CODE_LOGIN_FAILED, reason, stage = STAGE_URL, reasonCode = "RPC_ERROR", elapsedMs = session.elapsedMs())
             }
 
             val result = startResp.optJSONObject("result")
@@ -1157,8 +1788,8 @@ object LocalAuthManager {
             val validUrl = validateCodexAuthUrl(rawUrl)
             val userCode = result?.optString("userCode", "").orEmpty().trim()
             if (validUrl == null || userCode.isBlank()) {
-                failStartupSession(session, "account/login/start 未返回有效验证链接或设备码")
-                return errorJson(CODE_BAD_OUTPUT, "account/login/start 未返回有效验证链接或设备码")
+                failStartupSession(session, "account/login/start 未返回有效验证链接或设备码", stage = STAGE_URL, reasonCode = CODE_BAD_OUTPUT)
+                return errorJson(CODE_BAD_OUTPUT, "account/login/start 未返回有效验证链接或设备码", stage = STAGE_URL, reasonCode = CODE_BAD_OUTPUT, elapsedMs = session.elapsedMs())
             }
 
             // 严格核对会话身份、取消状态及进程存活后再切入 ACTIVE；已退出绝不报 ok=true
@@ -1176,6 +1807,7 @@ object LocalAuthManager {
                             session.loginId = loginId
                             session.url = validUrl
                             session.userCode = userCode
+                            session.stage = STAGE_POLL
                             session.detail = "请在浏览器打开验证链接并输入验证码"
                             session.phase = Phase.ACTIVE
                         }
@@ -1184,8 +1816,8 @@ object LocalAuthManager {
             }
 
             if (activateError != null) {
-                failStartupSession(session, activateError!!)
-                return errorJson(CODE_LOGIN_FAILED, activateError!!)
+                failStartupSession(session, activateError!!, stage = STAGE_URL, reasonCode = "EARLY_EXIT")
+                return errorJson(CODE_LOGIN_FAILED, activateError!!, stage = STAGE_URL, reasonCode = "EARLY_EXIT", elapsedMs = session.elapsedMs())
             }
 
             session.clearStartupCancelHooks()
@@ -1198,6 +1830,8 @@ object LocalAuthManager {
                 .put("loginId", loginId)
                 .put("url", validUrl)
                 .put("userCode", userCode)
+                .put("stage", STAGE_URL)
+                .put("elapsedMs", session.elapsedMs())
                 .toString()
         } catch (t: Throwable) {
             failStartupSession(session, "codex 启动登录异常")
@@ -1361,12 +1995,13 @@ object LocalAuthManager {
         if (looksNotLoggedInText(combined)) {
             return statusJson(installed = true, authState = AUTH_STATE_NOT_LOGGED_IN, detail = "未登录")
         }
-        val detail = classifyCliErrorReason(
-            rawText = combined,
+        val detail = classifyCliStreams(
+            stderrText = res.stderr,
+            stdoutText = res.stdout,
             exitCode = res.exitCode,
             defaultReason = "无法确认 agy 登录状态",
             ownershipConflict = ownershipConflict,
-        )
+        ).message
         return statusJson(installed = true, authState = AUTH_STATE_UNKNOWN, detail = detail)
     }
 
@@ -1377,20 +2012,38 @@ object LocalAuthManager {
             listOf("/usr/local/bin/agy", "login", "--no-browser"),
         )
             ?: run {
-                failStartupSession(session, "缺少 proot 原生库")
-                return errorJson(CODE_NOT_INSTALLED, "缺少 proot 原生库")
+                failStartupSession(session, "缺少 proot 原生库", stage = STAGE_START, reasonCode = "PROOT_MISSING")
+                return errorJson(
+                    CODE_NOT_INSTALLED,
+                    "缺少 proot 原生库",
+                    stage = STAGE_START,
+                    reasonCode = "PROOT_MISSING",
+                    elapsedMs = session.elapsedMs(),
+                )
             }
 
         if (!isSessionStillStarting(session)) {
-            return errorJson(CODE_LOGIN_FAILED, "登录会话已取消或被新会话取代")
+            return errorJson(
+                CODE_LOGIN_FAILED,
+                "登录会话已取消或被新会话取代",
+                stage = STAGE_START,
+                reasonCode = "CANCELLED",
+                elapsedMs = session.elapsedMs(),
+            )
         }
 
         val proc = try {
             pb.start()
         } catch (t: Throwable) {
             Log.e(TAG, "agy proot 启动异常: ${t.javaClass.simpleName}")
-            failStartupSession(session, "proot 启动失败")
-            return errorJson(CODE_LOGIN_FAILED, "proot 启动失败")
+            failStartupSession(session, "proot 启动失败", stage = STAGE_START, reasonCode = "PROOT_LAUNCH_FAILED")
+            return errorJson(
+                CODE_LOGIN_FAILED,
+                "proot 启动失败",
+                stage = STAGE_START,
+                reasonCode = "PROOT_LAUNCH_FAILED",
+                elapsedMs = session.elapsedMs(),
+            )
         }
         val verifiedPgrp = LocalCliRunner.probeIsolatedPgrp(proc)
         if (!session.attachProcess(proc, verifiedPgrp, stream = proc.outputStream)) {
@@ -1399,7 +2052,17 @@ object LocalAuthManager {
                 LocalCliRunner.closeProcessPipes(proc)
                 LocalCliRunner.waitProcessQuietly(proc, 1000L)
             }
-            return errorJson(CODE_LOGIN_FAILED, "登录会话已取消或被新会话取代")
+            return errorJson(
+                CODE_LOGIN_FAILED,
+                "登录会话已取消或被新会话取代",
+                stage = STAGE_START,
+                reasonCode = "CANCELLED",
+                elapsedMs = session.elapsedMs(),
+            )
+        }
+
+        synchronized(session.lock) {
+            session.stage = STAGE_URL
         }
 
         val urlFuture = CompletableFuture<UrlWaitEvent>()
@@ -1422,6 +2085,8 @@ object LocalAuthManager {
                         val cleanChunk = stripAnsiAndControls(chunk)
                         if (isStderr) {
                             session.appendStderrInternal(cleanChunk)
+                        } else {
+                            session.appendStdoutInternal(cleanChunk)
                         }
                         if (!urlFuture.isDone) {
                             rolling.append(cleanChunk)
@@ -1466,14 +2131,21 @@ object LocalAuthManager {
                         urlFuture.complete(UrlWaitEvent.Found(settled))
                     }
                 }
+                if (isStderr) {
+                    session.markStderrDrained()
+                } else {
+                    session.markStdoutDrained()
+                }
             }
         }
 
-        val tOut = Thread({ scanAgyStream(proc.inputStream, isStderr = false) }, "agy-login-out").apply {
+        session.markStdoutStreamStarted()
+        session.markStderrStreamStarted()
+        Thread({ scanAgyStream(proc.inputStream, isStderr = false) }, "agy-login-out").apply {
             isDaemon = true
             start()
         }
-        val tErr = Thread({ scanAgyStream(proc.errorStream, isStderr = true) }, "agy-login-err").apply {
+        Thread({ scanAgyStream(proc.errorStream, isStderr = true) }, "agy-login-err").apply {
             isDaemon = true
             start()
         }
@@ -1481,8 +2153,7 @@ object LocalAuthManager {
         // 进程退出监听：启动期提前退出立刻解除等待；活跃期未提交码提前退出立刻标记失败
         Thread({
             runCatching { proc.waitFor() }
-            LocalCliRunner.joinThreadQuietly(tOut, 300L)
-            LocalCliRunner.joinThreadQuietly(tErr, 300L)
+            val outputDrained = session.awaitOutputDrained(OUTPUT_DRAIN_TIMEOUT_MS)
             synchronized(session.lock) {
                 session.eofSeen = true
             }
@@ -1492,13 +2163,23 @@ object LocalAuthManager {
             }
             if (shouldFail) {
                 val exit = runCatching { proc.exitValue() }.getOrDefault(-1)
-                val reason = classifyCliErrorReason(
-                    rawText = session.rawStderrInternal(),
+                val classified = classifyCliStreams(
+                    stderrText = session.rawStderrInternal(),
+                    stdoutText = session.rawStdoutInternal(),
                     exitCode = if (exit >= 0) exit else null,
                     defaultReason = "agy 登录进程提前退出",
                     ownershipConflict = hasCredentialOwnershipConflict(ctx, LocalCliRunner.PROVIDER_AGY),
                 )
-                finishSession(session, STATE_FAILED, reason)
+                finishSession(
+                    session = session,
+                    newState = STATE_FAILED,
+                    detail = classified.message,
+                    stage = STAGE_WAIT_CODE,
+                    reasonCode = classified.reasonCode,
+                    exitCode = if (exit >= 0) exit else null,
+                    stderrCaptured = session.hasStderrCaptured(),
+                    outputDrained = outputDrained,
+                )
             }
         }, "agy-login-wait").apply {
             isDaemon = true
@@ -1509,39 +2190,84 @@ object LocalAuthManager {
         val url = when (urlEv) {
             is UrlWaitEvent.Found -> urlEv.url
             UrlWaitEvent.Cancelled -> {
-                failStartupSession(session, "登录已取消")
-                return errorJson(CODE_LOGIN_FAILED, "登录已取消")
+                failStartupSession(session, "登录已取消", stage = STAGE_URL, reasonCode = "CANCELLED")
+                return errorJson(
+                    CODE_LOGIN_FAILED,
+                    "登录已取消",
+                    stage = STAGE_URL,
+                    reasonCode = "CANCELLED",
+                    elapsedMs = session.elapsedMs(),
+                )
             }
             UrlWaitEvent.Eof -> {
-                LocalCliRunner.joinThreadQuietly(tErr, 200L)
-                val reason = classifyCliErrorReason(
-                    rawText = session.rawStderrInternal(),
-                    exitCode = runCatching { if (!proc.isAlive) proc.exitValue() else null }.getOrNull(),
+                val outputDrained = session.awaitOutputDrained(OUTPUT_DRAIN_TIMEOUT_MS)
+                val exit = runCatching { if (!proc.isAlive) proc.exitValue() else null }.getOrNull()
+                val classified = classifyCliStreams(
+                    stderrText = session.rawStderrInternal(),
+                    stdoutText = session.rawStdoutInternal(),
+                    exitCode = exit,
                     defaultReason = "获取 agy 授权链接失败（进程提前退出）",
                     ownershipConflict = hasCredentialOwnershipConflict(ctx, LocalCliRunner.PROVIDER_AGY),
                 )
-                failStartupSession(session, reason)
-                return errorJson(CODE_LOGIN_FAILED, reason)
+                val stderrCaptured = session.hasStderrCaptured()
+                failStartupSession(
+                    session,
+                    classified.message,
+                    stage = STAGE_URL,
+                    reasonCode = classified.reasonCode,
+                    exitCode = exit,
+                    stderrCaptured = stderrCaptured,
+                    outputDrained = outputDrained,
+                )
+                return errorJson(
+                    CODE_LOGIN_FAILED,
+                    classified.message,
+                    stage = STAGE_URL,
+                    reasonCode = classified.reasonCode,
+                    exitCode = exit,
+                    elapsedMs = session.elapsedMs(),
+                    stderrCaptured = stderrCaptured,
+                    outputDrained = outputDrained,
+                )
             }
             null -> {
-                failStartupSession(session, "获取 agy 授权链接超时")
-                return errorJson(CODE_TIMEOUT, "获取 agy 授权链接超时")
+                failStartupSession(
+                    session,
+                    "获取 agy 授权链接超时",
+                    stage = STAGE_URL,
+                    reasonCode = REASON_TIMEOUT,
+                    stderrCaptured = session.hasStderrCaptured(),
+                    outputDrained = false,
+                )
+                return errorJson(
+                    CODE_TIMEOUT,
+                    "获取 agy 授权链接超时",
+                    stage = STAGE_URL,
+                    reasonCode = REASON_TIMEOUT,
+                    elapsedMs = session.elapsedMs(),
+                    stderrCaptured = session.hasStderrCaptured(),
+                    outputDrained = false,
+                )
             }
         }
 
         // 严格核对会话身份、取消状态与进程存活：已退出绝不报 ok=true
         var activateError: String? = null
+        var activateReasonCode = ""
         synchronized(stateLock) {
             synchronized(session.lock) {
                 when {
                     sessions[LocalCliRunner.PROVIDER_AGY] !== session || session.cancelled || session.phase != Phase.STARTING -> {
                         activateError = "登录会话已取消或被新会话取代"
+                        activateReasonCode = "CANCELLED"
                     }
                     session.eofSeen || !proc.isAlive -> {
                         activateError = "agy 登录进程已提前退出"
+                        activateReasonCode = "EARLY_EXIT"
                     }
                     else -> {
                         session.url = url
+                        session.stage = STAGE_WAIT_CODE
                         session.detail = "请在浏览器完成授权并粘贴授权码"
                         session.phase = Phase.ACTIVE
                     }
@@ -1550,8 +2276,44 @@ object LocalAuthManager {
         }
 
         if (activateError != null) {
-            failStartupSession(session, activateError!!)
-            return errorJson(CODE_LOGIN_FAILED, activateError!!)
+            val outputDrained = if (activateReasonCode == "EARLY_EXIT") {
+                session.awaitOutputDrained(OUTPUT_DRAIN_TIMEOUT_MS)
+            } else {
+                null
+            }
+            val exit = runCatching { if (!proc.isAlive) proc.exitValue() else null }.getOrNull()
+            val (finalMsg, finalReason) = if (activateReasonCode == "EARLY_EXIT") {
+                val classified = classifyCliStreams(
+                    stderrText = session.rawStderrInternal(),
+                    stdoutText = session.rawStdoutInternal(),
+                    exitCode = exit,
+                    defaultReason = activateError!!,
+                    ownershipConflict = hasCredentialOwnershipConflict(ctx, LocalCliRunner.PROVIDER_AGY),
+                )
+                classified.message to classified.reasonCode
+            } else {
+                activateError!! to activateReasonCode
+            }
+            val stderrCaptured = session.hasStderrCaptured()
+            failStartupSession(
+                session,
+                finalMsg,
+                stage = STAGE_URL,
+                reasonCode = finalReason,
+                exitCode = exit,
+                stderrCaptured = stderrCaptured,
+                outputDrained = outputDrained,
+            )
+            return errorJson(
+                CODE_LOGIN_FAILED,
+                finalMsg,
+                stage = STAGE_URL,
+                reasonCode = finalReason,
+                exitCode = exit,
+                elapsedMs = session.elapsedMs(),
+                stderrCaptured = stderrCaptured,
+                outputDrained = outputDrained,
+            )
         }
 
         session.clearStartupCancelHooks()
@@ -1561,6 +2323,8 @@ object LocalAuthManager {
         return JSONObject()
             .put("ok", true)
             .put("url", url)
+            .put("stage", STAGE_URL)
+            .put("elapsedMs", session.elapsedMs())
             .toString()
     }
 
@@ -1588,12 +2352,13 @@ object LocalAuthManager {
                 .put("detail", "agy 已退出登录")
                 .toString()
         } else {
-            val err = classifyCliErrorReason(
-                rawText = res.stderr.ifBlank { res.stdout },
+            val err = classifyCliStreams(
+                stderrText = res.stderr,
+                stdoutText = res.stdout,
                 exitCode = res.exitCode,
                 defaultReason = "agy logout 失败",
                 ownershipConflict = ownershipConflict,
-            )
+            ).message
             errorJson(CODE_LOGOUT_FAILED, err)
         }
     }
@@ -1616,7 +2381,13 @@ object LocalAuthManager {
                 val snap = session.snapshot()
                 if (snap.phase != Phase.TERMINAL && !snap.cancelled) {
                     Log.w(TAG, "${session.provider} 登录会话超时（10 分钟），终止进程")
-                    finishSession(session, STATE_FAILED, "登录超时（超过 10 分钟）")
+                    finishSession(
+                        session = session,
+                        newState = STATE_FAILED,
+                        detail = "登录超时（超过 10 分钟）",
+                        stage = snap.stage,
+                        reasonCode = REASON_TIMEOUT,
+                    )
                 }
             }
         }, "local-auth-watchdog-${session.provider}").apply {
@@ -1638,6 +2409,9 @@ object LocalAuthManager {
                 session.phase = Phase.TERMINAL
                 session.state = STATE_FAILED
                 session.detail = reason
+                session.reasonCode = "CANCELLED"
+                session.finishedAtMs = System.currentTimeMillis()
+                session.stderrCaptured = session.hasStderrCaptured()
             }
             if (session.provider == LocalCliRunner.PROVIDER_CODEX &&
                 session.process?.isAlive == true &&
@@ -1679,8 +2453,25 @@ object LocalAuthManager {
         return wasActive
     }
 
-    private fun failStartupSession(session: LoginSession, reason: String) {
-        finishSession(session, STATE_FAILED, reason)
+    private fun failStartupSession(
+        session: LoginSession,
+        reason: String,
+        stage: String = STAGE_START,
+        reasonCode: String = "",
+        exitCode: Int? = null,
+        stderrCaptured: Boolean? = null,
+        outputDrained: Boolean? = null,
+    ) {
+        finishSession(
+            session = session,
+            newState = STATE_FAILED,
+            detail = reason,
+            stage = stage,
+            reasonCode = reasonCode,
+            exitCode = exitCode,
+            stderrCaptured = stderrCaptured,
+            outputDrained = outputDrained,
+        )
         // 启动自失败（非用户主动取消）时，如果仍是当前槽位则移除，避免残留失败态；用户取消则保留以供 poll 观察
         synchronized(stateLock) {
             val keepForCancel = synchronized(session.lock) { session.cancelled }
@@ -1690,15 +2481,37 @@ object LocalAuthManager {
         }
     }
 
-    private fun finishSession(session: LoginSession, newState: String, detail: String): SessionSnapshot {
+    private fun finishSession(
+        session: LoginSession,
+        newState: String,
+        detail: String,
+        stage: String? = null,
+        reasonCode: String = "",
+        exitCode: Int? = null,
+        stderrCaptured: Boolean? = null,
+        outputDrained: Boolean? = null,
+    ): SessionSnapshot {
         var becameLoggedIn = false
         val snap = synchronized(session.lock) {
             if (session.phase != Phase.TERMINAL) {
                 session.phase = Phase.TERMINAL
                 session.state = newState
                 session.detail = detail
+                if (!stage.isNullOrBlank()) {
+                    session.stage = stage
+                }
+                session.reasonCode = reasonCode
+                if (exitCode != null) {
+                    session.exitCode = exitCode
+                }
+                session.finishedAtMs = System.currentTimeMillis()
+                session.stderrCaptured = stderrCaptured ?: session.hasStderrCaptured()
+                if (outputDrained != null) {
+                    session.outputDrained = outputDrained
+                }
                 becameLoggedIn = (newState == STATE_LOGGED_IN)
             }
+            val end = if (session.finishedAtMs > 0L) session.finishedAtMs else System.currentTimeMillis()
             SessionSnapshot(
                 phase = session.phase,
                 state = session.state,
@@ -1706,6 +2519,12 @@ object LocalAuthManager {
                 cancelled = session.cancelled,
                 codeSubmitted = session.codeSubmitted,
                 awaitingVerify = session.awaitingVerify,
+                stage = session.stage,
+                reasonCode = session.reasonCode,
+                exitCode = session.exitCode,
+                elapsedMs = (end - session.startedAtMs).coerceAtLeast(0L),
+                stderrCaptured = session.stderrCaptured ?: session.hasStderrCaptured(),
+                outputDrained = session.outputDrained,
             )
         }
         if (becameLoggedIn) {
@@ -1851,6 +2670,7 @@ object LocalAuthManager {
                     stdout = stdoutBuf.toString(Charsets.UTF_8.name()),
                     stderr = stderrBuf.toString(Charsets.UTF_8.name()),
                     timedOut = true,
+                    outputDrained = (tOut?.isAlive != true) && (tErr?.isAlive != true),
                 )
             }
             normalExit = true
@@ -1861,6 +2681,7 @@ object LocalAuthManager {
                 exitCode = p.exitValue(),
                 stdout = stdoutBuf.toString(Charsets.UTF_8.name()),
                 stderr = stderrBuf.toString(Charsets.UTF_8.name()),
+                outputDrained = (tOut?.isAlive != true) && (tErr?.isAlive != true),
             )
         } catch (t: Throwable) {
             Log.w(TAG, "runProotCommand 异常: ${t.javaClass.simpleName}")
@@ -2163,38 +2984,110 @@ object LocalAuthManager {
         }
     }
 
-    private fun classifyCliErrorReason(
+    internal fun sanitizeForClassification(rawText: String): String {
+        if (rawText.isEmpty()) return ""
+        return URL_QUERY_OR_FRAG_REGEX.replace(rawText, "$1")
+    }
+
+    internal fun parseCliVersionOutput(raw: String): String {
+        val clean = stripAnsiAndControls(raw).trim()
+        if (clean.isEmpty()) return ""
+        val firstLine = clean.lineSequence().firstOrNull { it.isNotBlank() }?.trim().orEmpty()
+        if (firstLine.isEmpty()) return ""
+        CLI_VERSION_TOKEN_REGEX.find(firstLine)?.value?.let { token ->
+            return sanitizeCliVersion(token)
+        }
+        return sanitizeCliVersion(firstLine)
+    }
+
+    private fun sanitizeCliVersion(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return ""
+        return if (SAFE_VERSION_STR_REGEX.matches(trimmed)) trimmed else ""
+    }
+
+    internal fun classifyCliStreams(
+        stderrText: String,
+        stdoutText: String,
+        exitCode: Int?,
+        defaultReason: String,
+        ownershipConflict: Boolean = false,
+    ): CliErrorClassification {
+        if (stderrText.isNotBlank()) {
+            val errClass = classifyCliError(stderrText, exitCode, defaultReason, ownershipConflict)
+            if (errClass.matched) return errClass
+        }
+        if (stdoutText.isNotBlank()) {
+            val outClass = classifyCliError(stdoutText, exitCode, defaultReason, ownershipConflict)
+            if (outClass.matched) return outClass
+        }
+        return classifyCliError(stderrText, exitCode, defaultReason, ownershipConflict)
+    }
+
+    internal fun classifyCliError(
         rawText: String,
         exitCode: Int?,
         defaultReason: String,
         ownershipConflict: Boolean = false,
-    ): String {
-        val lower = rawText.lowercase(Locale.ROOT)
+    ): CliErrorClassification {
+        val lower = sanitizeForClassification(rawText).lowercase(Locale.ROOT)
         return when {
             ownershipConflict && (lower.contains("permission denied") || lower.contains("eacces") || lower.contains("read-only") || lower.isBlank()) ->
-                CREDENTIAL_OWNER_CONFLICT_MSG
+                CliErrorClassification(REASON_CREDENTIAL_OWNER_CONFLICT, CREDENTIAL_OWNER_CONFLICT_MSG, true)
             lower.contains("proot error") || lower.contains("proot_loader") || lower.contains("libtalloc") || lower.contains("ptrace") ->
-                "运行环境启动失败（proot 异常）"
-            lower.contains("permission denied") || lower.contains("eacces") ->
-                if (ownershipConflict) CREDENTIAL_OWNER_CONFLICT_MSG else "运行权限不足"
+                CliErrorClassification(REASON_PROOT_ERROR, "运行环境启动失败（proot 异常）", true)
+            lower.contains("not eligible") || lower.contains("eligibility check failed") || lower.contains("ineligible") ->
+                CliErrorClassification(REASON_ACCOUNT_INELIGIBLE, "当前 Google 账号未通过使用资格检查", true)
+            lower.contains("verification required") || lower.contains("verify your account") || lower.contains("account verification") ->
+                CliErrorClassification(REASON_VERIFICATION_REQUIRED, "Google 要求进一步验证账号", true)
+            lower.contains("location is not supported") || lower.contains("unsupported region") ||
+                lower.contains("country is not supported") || lower.contains("region is not supported") ->
+                CliErrorClassification(REASON_UNSUPPORTED_REGION, "当前地区不受支持", true)
+            lower.contains("version no longer supported") || lower.contains("update required") ||
+                lower.contains("upgrade required") || lower.contains("minimum version") ->
+                CliErrorClassification(REASON_VERSION_UNSUPPORTED, "CLI 版本过旧，请更新运行环境", true)
             lower.contains("invalid_grant") || lower.contains("invalid code") || lower.contains("malformed") ->
-                "授权码无效或已过期"
+                CliErrorClassification(REASON_INVALID_GRANT, "授权码无效或已过期", true)
+            lower.contains("no such host") || lower.contains("dial tcp") || lower.contains("x509") || lower.contains("unexpected eof") ->
+                CliErrorClassification(REASON_NETWORK_TLS_ERROR, "DNS、连接或证书异常", true)
+            lower.contains("token exchange failed") || lower.contains("oauth2.googleapis.com") ->
+                CliErrorClassification(REASON_TOKEN_EXCHANGE_FAILED, "Google 授权码兑换失败，请检查网络及授权码", true)
+            lower.contains("keyring") || lower.contains("secret service") || lower.contains("dbus") || lower.contains("failed to save") ->
+                CliErrorClassification(REASON_CREDENTIAL_STORAGE_ERROR, "本地登录凭据存取失败", true)
+            lower.contains("permission denied") || lower.contains("eacces") ->
+                if (ownershipConflict) {
+                    CliErrorClassification(REASON_CREDENTIAL_OWNER_CONFLICT, CREDENTIAL_OWNER_CONFLICT_MSG, true)
+                } else {
+                    CliErrorClassification(REASON_PERMISSION_DENIED, "运行权限不足", true)
+                }
             lower.contains("expired") ->
-                "登录凭据或授权已过期"
-            looksNotLoggedInText(lower) || lower.contains("401") ->
-                "未登录或凭据缺失"
-            lower.contains("rate limit") || lower.contains("rate_limit") || lower.contains("429") || lower.contains("quota") ->
-                "请求频率受限或配额不足"
+                CliErrorClassification(REASON_AUTH_EXPIRED, "登录凭据或授权已过期", true)
+            lower.contains("rate limit") || lower.contains("rate_limit") || HTTP_429_REGEX.containsMatchIn(lower) || lower.contains("quota") ->
+                CliErrorClassification(REASON_RATE_LIMITED, "请求频率受限或配额不足", true)
             lower.contains("timeout") || lower.contains("timed out") ->
-                "操作超时"
+                CliErrorClassification(REASON_TIMEOUT, "操作超时", true)
             lower.contains("network") || lower.contains("dns") || lower.contains("connection") || lower.contains("tls") || lower.contains("ssl") || lower.contains("unreachable") ->
-                "网络连接失败"
+                CliErrorClassification(REASON_NETWORK_ERROR, "网络连接失败", true)
+            looksNotLoggedInText(lower) || HTTP_401_REGEX.containsMatchIn(lower) ->
+                CliErrorClassification(REASON_NOT_LOGGED_IN, "未登录或凭据缺失", true)
             exitCode != null && exitCode >= 0 ->
-                "$defaultReason (exit=$exitCode)"
+                CliErrorClassification(REASON_UNCLASSIFIED, "$defaultReason (exit=$exitCode)", false)
             else ->
-                defaultReason
+                CliErrorClassification(REASON_UNCLASSIFIED, defaultReason, false)
         }
     }
+
+    internal fun classifyCliErrorReason(
+        rawText: String,
+        exitCode: Int?,
+        defaultReason: String,
+        ownershipConflict: Boolean = false,
+    ): String = classifyCliError(
+        rawText = rawText,
+        exitCode = exitCode,
+        defaultReason = defaultReason,
+        ownershipConflict = ownershipConflict,
+    ).message
 
     private fun summarizeCodexAccount(account: JSONObject): String {
         val type = account.optString("type", "").trim().takeIf { SAFE_ACCOUNT_TOKEN_REGEX.matches(it) }.orEmpty()
@@ -2226,16 +3119,59 @@ object LocalAuthManager {
             .put("detail", detail)
             .toString()
 
-    private fun pollJson(state: String, detail: String): String =
-        JSONObject()
-            .put("state", state)
-            .put("detail", detail)
-            .toString()
+    private fun pollJson(
+        state: String,
+        detail: String,
+        stage: String? = null,
+        reasonCode: String? = null,
+        exitCode: Int? = null,
+        elapsedMs: Long? = null,
+        stderrCaptured: Boolean? = null,
+        outputDrained: Boolean? = null,
+    ): String = JSONObject()
+        .put("state", state)
+        .put("detail", detail)
+        .apply {
+            if (!stage.isNullOrBlank()) put("stage", stage)
+            if (!reasonCode.isNullOrBlank()) put("reasonCode", reasonCode)
+            if (exitCode != null) put("exitCode", exitCode)
+            if (elapsedMs != null) put("elapsedMs", elapsedMs)
+            if (stderrCaptured != null) put("stderrCaptured", stderrCaptured)
+            if (outputDrained != null) put("outputDrained", outputDrained)
+        }
+        .toString()
 
-    private fun errorJson(code: String, message: String): String =
-        JSONObject()
-            .put("ok", false)
-            .put("code", code)
-            .put("message", message)
-            .toString()
+    private fun pollJson(snap: SessionSnapshot): String = pollJson(
+        state = snap.state,
+        detail = snap.detail,
+        stage = snap.stage,
+        reasonCode = snap.reasonCode.ifBlank { null },
+        exitCode = snap.exitCode,
+        elapsedMs = snap.elapsedMs,
+        stderrCaptured = snap.stderrCaptured,
+        outputDrained = snap.outputDrained,
+    )
+
+    private fun errorJson(
+        code: String,
+        message: String,
+        stage: String? = null,
+        reasonCode: String? = null,
+        exitCode: Int? = null,
+        elapsedMs: Long? = null,
+        stderrCaptured: Boolean? = null,
+        outputDrained: Boolean? = null,
+    ): String = JSONObject()
+        .put("ok", false)
+        .put("code", code)
+        .put("message", message)
+        .apply {
+            if (!stage.isNullOrBlank()) put("stage", stage)
+            if (!reasonCode.isNullOrBlank()) put("reasonCode", reasonCode)
+            if (exitCode != null) put("exitCode", exitCode)
+            if (elapsedMs != null) put("elapsedMs", elapsedMs)
+            if (stderrCaptured != null) put("stderrCaptured", stderrCaptured)
+            if (outputDrained != null) put("outputDrained", outputDrained)
+        }
+        .toString()
 }

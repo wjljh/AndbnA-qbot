@@ -79,12 +79,24 @@ private data class ManifestComponentInfo(
     val sizeBytes: Long,
 )
 
+private data class LoginFailureDiagnostic(
+    val provider: String,
+    val stage: String,
+    val code: String,
+    val reasonCode: String,
+    val exitCode: Int?,
+    val elapsedMs: Long?,
+    val stderrCaptured: Boolean?,
+    val outputDrained: Boolean?,
+)
+
 @Stable
 private class RuntimeEnvState {
     var statusLoading by mutableStateOf(true)
     var installed by mutableStateOf<Boolean?>(null)
     var installedSizeBytes by mutableLongStateOf(0L)
     var installedVersion by mutableStateOf("")
+    var installedComponentVersions by mutableStateOf<Map<String, String>>(emptyMap())
 
     var manifestLoading by mutableStateOf(false)
     var manifestVersion by mutableStateOf("")
@@ -115,6 +127,9 @@ private class ExtensionCardState(
     var loginUserCode by mutableStateOf("")
     var loginPhaseText by mutableStateOf("")
     var loginIsError by mutableStateOf(false)
+    var loginDiagnostic by mutableStateOf<LoginFailureDiagnostic?>(null)
+    var cliVersion by mutableStateOf("")
+    var copyDiagBusy by mutableStateOf(false)
 
     // Antigravity 授权码输入与提交态
     var agyCodeInput by mutableStateOf("")
@@ -149,7 +164,11 @@ private class ExtensionCardState(
         }
     }
 
-    fun resetLoginUi(keepMessage: String = "", isError: Boolean = false) {
+    fun resetLoginUi(
+        keepMessage: String = "",
+        isError: Boolean = false,
+        diagnostic: LoginFailureDiagnostic? = null,
+    ) {
         loginBusy = false
         loginActive = false
         loginUrl = ""
@@ -158,6 +177,7 @@ private class ExtensionCardState(
         agyCodeSubmitted = false
         loginPhaseText = keepMessage
         loginIsError = isError
+        loginDiagnostic = if (isError) diagnostic else null
     }
 }
 
@@ -234,10 +254,24 @@ fun ModelExtensionsScreen(
                 env.installed = false
                 env.installedSizeBytes = 0L
                 env.installedVersion = ""
+                env.installedComponentVersions = emptyMap()
             } else {
                 env.installed = obj.optBoolean("installed", false)
                 env.installedSizeBytes = obj.optLong("installedSizeBytes", 0L)
                 env.installedVersion = obj.optString("version", "").trim()
+                val compVersObj = obj.optJSONObject("componentVersions")
+                val compMap = LinkedHashMap<String, String>()
+                if (compVersObj != null) {
+                    val keys = compVersObj.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next().trim()
+                        val v = compVersObj.optString(k, "").trim()
+                        if (k.isNotEmpty() && v.isNotEmpty()) {
+                            compMap[k] = v
+                        }
+                    }
+                }
+                env.installedComponentVersions = compMap
             }
             if (fetchManifestIfMissing && env.installed == false && !env.hasManifest && !env.manifestLoading) {
                 fetchManifestInfo()
@@ -289,6 +323,50 @@ fun ModelExtensionsScreen(
         return state.loginGen
     }
 
+    fun prefetchCliVersionIfNeeded(state: ExtensionCardState) {
+        if (!state.isInstalled || state.cliVersion.isNotBlank()) return
+        scope.launch {
+            val detected = withContext(Dispatchers.IO) {
+                runCatching { LocalAuthManager.detectCliVersion(ctx, state.provider) }.getOrDefault("")
+            }
+            if (detected.isNotBlank()) {
+                state.cliVersion = detected
+            }
+        }
+    }
+
+    fun copyLoginDiagnostic(state: ExtensionCardState) {
+        val diag = state.loginDiagnostic ?: return
+        if (state.copyDiagBusy) return
+        val compId = if (state.provider == LocalCliRunner.PROVIDER_CODEX) "codex" else "agy"
+        val cachedCliVer = state.cliVersion
+        if (cachedCliVer.isNotBlank()) {
+            val text = formatLoginDiagnostic(diag, env.installedVersion, cachedCliVer)
+            copyToClipboard(ctx, "${state.displayName} 登录诊断信息", text, sensitive = false)
+            AppToast.show("已复制诊断信息")
+            return
+        }
+        state.copyDiagBusy = true
+        scope.launch {
+            val detected = withContext(Dispatchers.IO) {
+                runCatching { LocalAuthManager.detectCliVersion(ctx, state.provider) }.getOrDefault("")
+            }
+            val resolvedEnvVer = env.installedVersion.ifBlank {
+                withContext(Dispatchers.IO) {
+                    runCatching { RuntimeInstaller.installedEnvVersion(ctx) }.getOrDefault("")
+                }
+            }
+            state.copyDiagBusy = false
+            if (detected.isNotBlank()) {
+                state.cliVersion = detected
+            }
+            val resolvedCliVer = detected.ifBlank { env.installedComponentVersions[compId].orEmpty() }
+            val text = formatLoginDiagnostic(diag, resolvedEnvVer, resolvedCliVer)
+            copyToClipboard(ctx, "${state.displayName} 登录诊断信息", text, sensitive = false)
+            AppToast.show("已复制诊断信息")
+        }
+    }
+
     fun startPolling(
         state: ExtensionCardState,
         gen: Long,
@@ -318,7 +396,13 @@ fun ModelExtensionsScreen(
                     }
                     "failed" -> {
                         val err = detail.ifBlank { "登录失败" }
-                        state.resetLoginUi(keepMessage = err, isError = true)
+                        val diag = parseLoginDiagnostic(
+                            provider = state.provider,
+                            obj = obj,
+                            fallbackStage = if (state.agyCodeSubmitted) "VERIFY" else "POLL",
+                        )
+                        state.resetLoginUi(keepMessage = err, isError = true, diagnostic = diag)
+                        prefetchCliVersionIfNeeded(state)
                         AppToast.show(err)
                         refreshStatus(state)
                         break
@@ -327,6 +411,7 @@ fun ModelExtensionsScreen(
                         if (!keepPhaseTextWhilePending && detail.isNotBlank()) {
                             state.loginPhaseText = detail
                             state.loginIsError = false
+                            state.loginDiagnostic = null
                         }
                     }
                 }
@@ -340,6 +425,7 @@ fun ModelExtensionsScreen(
         state.loginBusy = true
         state.loginIsError = false
         state.loginPhaseText = ""
+        state.loginDiagnostic = null
         state.startJob = scope.launch {
             pendingCancel?.join()
             if (state.loginGen != gen) return@launch
@@ -354,6 +440,7 @@ fun ModelExtensionsScreen(
                 state.agyCodeSubmitted = false
                 state.loginActive = true
                 state.loginIsError = false
+                state.loginDiagnostic = null
                 if (state.provider == LocalCliRunner.PROVIDER_CODEX) {
                     state.loginPhaseText = "请复制设备码并在浏览器完成登录，页面会自动检查状态"
                     startPolling(state, gen = gen, immediateFirst = false)
@@ -366,7 +453,14 @@ fun ModelExtensionsScreen(
                 val code = obj?.optString("code", "").orEmpty()
                 val msg = obj?.optString("message", "").orEmpty().ifBlank { "启动登录失败" }
                 val line = if (code.isNotBlank()) "$msg（$code）" else msg
-                state.resetLoginUi(keepMessage = line, isError = true)
+                val diag = parseLoginDiagnostic(
+                    provider = state.provider,
+                    obj = obj,
+                    fallbackStage = "START",
+                    fallbackCode = code,
+                )
+                state.resetLoginUi(keepMessage = line, isError = true, diagnostic = diag)
+                prefetchCliVersionIfNeeded(state)
                 AppToast.show(line)
             }
         }
@@ -387,6 +481,7 @@ fun ModelExtensionsScreen(
         state.submitJob?.cancel()
         state.loginBusy = true
         state.loginIsError = false
+        state.loginDiagnostic = null
         state.submitJob = scope.launch {
             val raw = withContext(Dispatchers.IO) { LocalAuthManager.submitCode(state.provider, trimmed) }
             if (state.loginGen != gen) return@launch
@@ -396,19 +491,28 @@ fun ModelExtensionsScreen(
                 state.agyCodeSubmitted = true
                 state.loginPhaseText = "授权码已提交，正在确认登录状态…"
                 state.loginIsError = false
+                state.loginDiagnostic = null
                 startPolling(state, gen = gen, immediateFirst = true)
             } else {
                 val code = obj?.optString("code", "").orEmpty()
                 val msg = obj?.optString("message", "").orEmpty().ifBlank { "提交授权码失败" }
                 val line = if (code.isNotBlank()) "$msg（$code）" else msg
+                val diag = parseLoginDiagnostic(
+                    provider = state.provider,
+                    obj = obj,
+                    fallbackStage = "SUBMIT_CODE",
+                    fallbackCode = code,
+                )
                 if (code == "INVALID_CODE") {
                     state.loginPhaseText = line
                     state.loginIsError = true
+                    state.loginDiagnostic = diag
                     // 会话仍活跃：恢复等待期超时监测
                     startPolling(state, gen = gen, immediateFirst = false, keepPhaseTextWhilePending = true)
                 } else {
-                    state.resetLoginUi(keepMessage = line, isError = true)
+                    state.resetLoginUi(keepMessage = line, isError = true, diagnostic = diag)
                 }
+                prefetchCliVersionIfNeeded(state)
                 AppToast.show(line)
             }
         }
@@ -489,6 +593,8 @@ fun ModelExtensionsScreen(
         bumpLoginGeneration(agy)
         codex.resetLoginUi()
         agy.resetLoginUi()
+        codex.cliVersion = ""
+        agy.cliVersion = ""
         codex.testResultOk = null
         codex.testResultText = ""
         agy.testResultOk = null
@@ -539,6 +645,8 @@ fun ModelExtensionsScreen(
             }
         }
         refreshEnvStatus(fetchManifestIfMissing = !outcome.ok)
+        codex.cliVersion = ""
+        agy.cliVersion = ""
         refreshStatus(codex)
         refreshStatus(agy)
     }
@@ -622,6 +730,7 @@ fun ModelExtensionsScreen(
             onOpenUrl = { openExternalUrl(ctx, codex.loginUrl) },
             onSubmitCode = {},
             onCancelLogin = { cancelLogin(codex) },
+            onCopyDiagnostic = { copyLoginDiagnostic(codex) },
             onLogoutClick = { confirmLogoutTarget = codex },
             onTest = { runTest(codex) },
         )
@@ -636,6 +745,7 @@ fun ModelExtensionsScreen(
             onOpenUrl = { openExternalUrl(ctx, agy.loginUrl) },
             onSubmitCode = { submitAgyCode(agy) },
             onCancelLogin = { cancelLogin(agy) },
+            onCopyDiagnostic = { copyLoginDiagnostic(agy) },
             onLogoutClick = { confirmLogoutTarget = agy },
             onTest = { runTest(agy) },
         )
@@ -872,6 +982,7 @@ private fun ExtensionProviderCard(
     onOpenUrl: () -> Unit,
     onSubmitCode: () -> Unit,
     onCancelLogin: () -> Unit,
+    onCopyDiagnostic: () -> Unit,
     onLogoutClick: () -> Unit,
     onTest: () -> Unit,
 ) {
@@ -951,6 +1062,14 @@ private fun ExtensionProviderCard(
                 } else {
                     if (state.loginPhaseText.isNotBlank()) {
                         PanelNotice(text = state.loginPhaseText, isError = state.loginIsError)
+                        if (state.loginIsError && state.loginDiagnostic != null) {
+                            PanelSecondaryButton(
+                                text = if (state.copyDiagBusy) "正在收集诊断信息…" else "复制诊断信息",
+                                modifier = Modifier.fillMaxWidth(),
+                                enabled = !state.copyDiagBusy,
+                                onClick = onCopyDiagnostic,
+                            )
+                        }
                     }
                     PanelPrimaryButton(
                         text = "打开授权页",
@@ -991,6 +1110,14 @@ private fun ExtensionProviderCard(
         } else if (state.loginPhaseText.isNotBlank()) {
             PrefCardContent {
                 PanelNotice(text = state.loginPhaseText, isError = state.loginIsError)
+                if (state.loginIsError && state.loginDiagnostic != null) {
+                    PanelSecondaryButton(
+                        text = if (state.copyDiagBusy) "正在收集诊断信息…" else "复制诊断信息",
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = !state.copyDiagBusy,
+                        onClick = onCopyDiagnostic,
+                    )
+                }
             }
         }
 
@@ -1031,6 +1158,78 @@ private fun ExtensionProviderCard(
             }
         }
     }
+}
+
+private fun parseLoginDiagnostic(
+    provider: String,
+    obj: JSONObject?,
+    fallbackStage: String,
+    fallbackCode: String = "",
+): LoginFailureDiagnostic {
+    val stage = obj?.optString("stage", "").orEmpty().trim().ifBlank { fallbackStage }
+    val code = obj?.optString("code", "").orEmpty().trim().ifBlank { fallbackCode }
+    val reason = obj?.optString("reasonCode", "").orEmpty().trim()
+        .ifBlank { code.ifBlank { "UNKNOWN" } }
+    val exitCode = if (obj != null && obj.has("exitCode") && !obj.isNull("exitCode")) {
+        runCatching { obj.getInt("exitCode") }.getOrNull()
+    } else {
+        null
+    }
+    val elapsedMs = if (obj != null && obj.has("elapsedMs") && !obj.isNull("elapsedMs")) {
+        runCatching { obj.getLong("elapsedMs") }.getOrNull()
+    } else {
+        null
+    }
+    val stderrCaptured = if (obj != null && obj.has("stderrCaptured") && !obj.isNull("stderrCaptured")) {
+        runCatching { obj.getBoolean("stderrCaptured") }.getOrNull()
+    } else {
+        null
+    }
+    val outputDrained = if (obj != null && obj.has("outputDrained") && !obj.isNull("outputDrained")) {
+        runCatching { obj.getBoolean("outputDrained") }.getOrNull()
+    } else {
+        null
+    }
+    return LoginFailureDiagnostic(
+        provider = provider,
+        stage = stage,
+        code = code,
+        reasonCode = reason,
+        exitCode = exitCode,
+        elapsedMs = elapsedMs,
+        stderrCaptured = stderrCaptured,
+        outputDrained = outputDrained,
+    )
+}
+
+private fun formatLoginDiagnostic(
+    diag: LoginFailureDiagnostic,
+    envVersion: String,
+    cliVersion: String,
+): String {
+    val cliKey = if (diag.provider == LocalCliRunner.PROVIDER_CODEX) "codex" else "agy"
+    return buildList {
+        add("provider=${diag.provider}")
+        add("env=${envVersion.ifBlank { "unknown" }}")
+        add("$cliKey=${cliVersion.ifBlank { "unknown" }}")
+        add("stage=${diag.stage.ifBlank { "UNKNOWN" }}")
+        if (diag.exitCode != null) {
+            add("exit=${diag.exitCode}")
+        }
+        add("reason=${diag.reasonCode.ifBlank { "UNKNOWN" }}")
+        if (diag.code.isNotBlank()) {
+            add("code=${diag.code}")
+        }
+        if (diag.elapsedMs != null) {
+            add("elapsedMs=${diag.elapsedMs}")
+        }
+        if (diag.stderrCaptured != null) {
+            add("stderrCaptured=${diag.stderrCaptured}")
+        }
+        if (diag.outputDrained != null) {
+            add("outputDrained=${diag.outputDrained}")
+        }
+    }.joinToString("\n")
 }
 
 private fun copyToClipboard(ctx: Context, label: String, text: String, sensitive: Boolean = false) {
