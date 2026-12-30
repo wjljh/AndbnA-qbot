@@ -219,8 +219,10 @@ object LocalCliRunner {
         val error: String = "",
     )
 
-    // 公平互斥锁：串行执行 CLI 子进程，并发调用按 FIFO 排队等待，不直接返回 BUSY
-    private val execLock = ReentrantLock(true)
+    // 每个 provider 一把公平锁：同一 provider 串行（FIFO 排队），codex 与 agy 可并行（各自独立进程）
+    private val execLocks = java.util.concurrent.ConcurrentHashMap<String, ReentrantLock>()
+    private fun execLockFor(provider: String): ReentrantLock =
+        execLocks.computeIfAbsent(provider.trim().lowercase(java.util.Locale.ROOT)) { ReentrantLock(true) }
 
     private data class QuotaCacheEntry(
         val usedPercent: Double,
@@ -293,6 +295,7 @@ object LocalCliRunner {
 
     fun listModels(ctx: Context, provider: String): List<String> {
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
+        val execLock = execLockFor(provider)
         if (execLock.isHeldByCurrentThread || !execLock.tryLock(10, TimeUnit.SECONDS)) return emptyList()
         return try {
             LocalCliMedia.models(ctx, provider, deadline)
@@ -346,6 +349,8 @@ object LocalCliRunner {
         val timeoutSec = if (unlimitedTime) 0 else req.timeoutSec.coerceIn(5, 600)
         val deadlineNs = if (unlimitedTime) Long.MAX_VALUE
                          else System.nanoTime() + timeoutSec.toLong() * 1_000_000_000L
+
+        val execLock = execLockFor(req.provider)
 
         // 防同线程重入死锁（正常调用链不会嵌套，但显式保护避免意外重入）
         if (execLock.isHeldByCurrentThread) {
