@@ -1311,11 +1311,10 @@ object LocalCliRunner {
                 file.writeBytes(it.bytes)
                 "/$GUEST_IO_DIR_NAME/${reqDir.name}/${file.name}"
             }
-            val catalogPath = if (generate && provider == PROVIDER_CODEX) {
-                LocalCliMedia.nativeCatalog(ctx, rootfs, reqDir, deadlineNs)?.let {
-                    "/$GUEST_IO_DIR_NAME/${reqDir.name}/${it.name}"
-                }
-            } else null
+            // 不再改 model_catalog（去掉 tool_mode 的 nativeCatalog）：
+            // code_mode_host 已启用，原生 image_generation 与 web_search 可共存；
+            // 改过的 catalog 配 web_search=live 会被 API 拒（web.run schema 不匹配）。
+            val catalogPath: String? = null
             val guestArgs = buildGuestArgs(
                 imagePath = imagePath,
                 catalogPath = catalogPath,

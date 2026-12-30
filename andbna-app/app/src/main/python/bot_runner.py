@@ -16395,7 +16395,9 @@ def _gm_resolve_punish_target(appid, botdir, gid, message, target, reply_text=""
     def _target_id_hint(s):
         t = str(s or "").strip().lstrip("@").strip()
         if t.startswith("用户"):
-            t = t[2:].strip()
+            t = t[2:].lstrip(":：").strip()
+        else:
+            t = t.lstrip(":：").strip()
         if len(t) >= 4 and re.fullmatch(r"[0-9a-zA-Z_-]+", t):
             return t
         return ""

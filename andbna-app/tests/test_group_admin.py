@@ -2595,6 +2595,16 @@ def case_self_mute():
                   oid8, src8, why8, br._gm_known_member_oids(d, GID_A)[:4],
                   [k for k in list(tbl)[:6]]))
 
+        # SM8b 模型写「用户:前8位」（上下文里的成员标签）也能认到人
+        msg8b = FakeMsg("sm8b", "禁言一下", FakeAuthor(MASTER, "主人"), GID_A, role="member",
+                        mentions=[{"id": TARGET, "member_openid": TARGET, "username": "甲"},
+                                  {"id": SELF_OID, "member_openid": SELF_OID, "is_you": True}])
+        oid8b, _n8b, src8b, why8b = br._gm_resolve_punish_target(
+            BOT_A, d, GID_A, msg8b, "用户:" + TARGET[:8].upper())
+        check("SM8b 「用户:前8位」标签也能解析到目标成员",
+              oid8b.upper() == TARGET.upper() and why8b == "ok",
+              "oid=%r src=%s why=%s" % (oid8b, src8b, why8b))
+
         # SM9 目标认不准时当场说一句怎么重来，别静默
         reset()
         write_owner(d)
