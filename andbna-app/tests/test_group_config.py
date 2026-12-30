@@ -80,7 +80,7 @@ def reset(autochat=False, base_dir=""):
     except OSError:
         pass
     del SEARCHES[:]
-    br._base_dir = base_dir
+    br._base_dir = base_dir or BOTDIR
     br.set_group_autochat(autochat)
     API = FakeApi()
 
@@ -144,6 +144,15 @@ def main():
     br.set_llm("sk-test", "http://127.0.0.1:9/v1", "test-model")
     br.web_search = lambda *a, **kw: (SEARCHES.append(a[0] if a else ""), [])[1]
     br._call_llm_sync = lambda conf, msgs, *a, **kw: "好呀。"
+
+    async def _fast_delay(*a, **kw):
+        return True
+
+    async def _fast_turn(appid, gid, sender_key, item, conf):
+        return [item], True
+
+    br._reply_delay = _fast_delay
+    br._turn_collect = _fast_turn
     # owner.json：主人发 #搜 才算指令，缺了它 _local_web_cmd 会当「非主人」直接降级
     with open(os.path.join(BOTDIR, "owner.json"), "w", encoding="utf-8") as f:
         json.dump({"member_openid": OWNER, "user_openid": OWNER}, f)
@@ -406,6 +415,40 @@ def main():
     check("12g 全局额度缓存：同一 mtime 不重读盘 / 改了文件立刻生效",
           cached_calls == 0 and after_calls == 1 and later == 7,
           "cached=%d after=%d limit=%s" % (cached_calls, after_calls, later))
+
+    # 12h / 12i 回归：真实目录布局（全局 llm.json 在 _base_dir，不在 botdir）
+    # 以前 _group_quota_allow 错传 botdir，找不到 llm.json 就回落默认 50，导致全局 0=不限不生效。
+    sep_base = tempfile.mkdtemp(prefix="andbna_global_base_")
+    try:
+        try:
+            os.remove(os.path.join(BOTDIR, "llm.json"))
+        except OSError:
+            pass
+        reset(autochat=False, base_dir=sep_base)
+        with open(os.path.join(sep_base, "llm.json"), "w", encoding="utf-8") as f:
+            json.dump({"daily_limit": 0}, f, ensure_ascii=False)
+        write_group(GA, daily_limit=None)
+        # 预置当日已回 50 条（刚好等于缺省上限 50）：若错读 botdir 回落 50，下一条必被拦；
+        # 正确读到 sep_base/llm.json 的 daily_limit=0 时照常放行。
+        with open(os.path.join(BOTDIR, "group_quota.json"), "w", encoding="utf-8") as f:
+            json.dump({GA: {"date": br._day_str(), "n": 50}}, f)
+        for i in range(3):
+            run(at(GA, "sep0_%d" % i, "第%d条" % (i + 1)))
+        check("12h 真实布局（base≠botdir）全局 daily_limit=0 跟随全局 → 超过默认50条仍不限",
+              len(API.sent) == 3 and not any("上限" in x for x in logs()),
+              "posts=%d logs=%s" % (len(API.sent), [x for x in logs() if "上限" in x][:1]))
+
+        reset(autochat=False, base_dir=sep_base)
+        with open(os.path.join(sep_base, "llm.json"), "w", encoding="utf-8") as f:
+            json.dump({"daily_limit": 2}, f, ensure_ascii=False)
+        write_group(GA, daily_limit=None)
+        for i in range(4):
+            run(at(GA, "sep2_%d" % i, "第%d条" % (i + 1)))
+        check("12i 真实布局（base≠botdir）全局 daily_limit=2 跟随全局 → 只回 2 条",
+              len(API.sent) == 2 and any("达到上限 2 条（来源：跟随全局）" in x for x in logs()),
+              "posts=%d logs=%s" % (len(API.sent), [x for x in logs() if "上限" in x][:1]))
+    finally:
+        shutil.rmtree(sep_base, ignore_errors=True)
 
     # ── 11) 三层优先：群配置 > 该 bot 覆盖 > 全局 ─────────────────────
     drop_group(GB)                                # 用例 1 给 GB 写过 auto_reply=true，这里先清掉

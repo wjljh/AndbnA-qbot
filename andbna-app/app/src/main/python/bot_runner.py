@@ -2049,8 +2049,22 @@ def _call_llm_sync(conf, messages, max_tokens=400, temperature=0.9):
         sink["is_local"] = is_local
     if is_local:
         import llm_local
-        kwargs = {"sticker_sink": sink} if isinstance(sink, dict) and sink.get("generate") else {}
+        sink_dict = sink if isinstance(sink, dict) else None
+        kwargs = {}
+        if sink_dict and sink_dict.get("generate"):
+            kwargs["sticker_sink"] = sink_dict
+        if sink_dict and sink_dict.get("allow_punish"):
+            kwargs["allow_punish"] = True
         text = llm_local.complete(conf, messages, max_tokens, temperature, appid=_usage_appid.get(), **kwargs)
+        # 本地 CLI 只放行 <punish>（禁言/解禁/踢人）一种动作：先剥思考块再摘出，
+        # 写进可变 sink 穿透 asyncio.to_thread 的 contextvars 复制回传给 _reply（仍过权限校验）；
+        # 其余动作标签照旧全部剥除（纯文本）。
+        if text and sink_dict and sink_dict.get("allow_punish"):
+            no_think = _LOCAL_THINK_TAG_RE.sub("", text)
+            if _GM_PUNISH_TAG_RE.search(no_think):
+                _, cmd = _gm_parse_punish_tag(no_think)
+                if cmd is not None:
+                    sink_dict["punish"] = cmd
         return _strip_local_action_tags(text)
     return _call_http_sync(conf, messages, max_tokens, temperature)
 
@@ -8984,7 +8998,7 @@ def _group_quota_allow(appid, botdir, gid, gc, brief=""):
     """群级每日额度门禁：普通回复和总模型续聊（_gated_turn）都必须过同一道。"""
     raw_limit = gc.get("daily_limit") if isinstance(gc, dict) else None
     if raw_limit is None:
-        limit = _global_daily_limit(botdir)
+        limit = _global_daily_limit(_base_dir)   # 全局 llm.json 在 base 目录（不是 bot 目录）
         limit_src = "跟随全局"
     else:
         try:
@@ -18315,6 +18329,8 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
             log("联网：该群已关闭联网（%s），本条跳过触发词搜索"
                 % _group_label(botdir, gid_key), appid, cat="系统")
         local_conf = _is_local_conf(conf)
+        if local_conf and not group_web:
+            conf = dict(conf, web_search_enabled=False)
         auto_decide = (not local_conf) and web_on and config_bool(conf.get("search_auto_decide"), True)
         msgs = _build_messages(botdir, key, who, incoming, first=first, search_hint=auto_decide,
                                member_oid=_member_openid_ctx.get(),
@@ -18326,8 +18342,8 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
         if multi_on:
             msgs.insert(len(msgs) - 1, {"role": "system", "content": _MULTI_REPLY_HINT})
         # bot 自主处置：群聊（且非违规警告生成）每轮都注入；禁言常开，踢人是否写进提示词
-        # 由该群 bot_kick_enabled 决定。私聊 / 频道 / 本地 CLI 不注入。
-        punish_on = bool((not local_conf) and gid_key and not _in_gm_warn.get())
+        # 由该群 bot_kick_enabled 决定。私聊 / 频道不注入。本地 CLI 也注入（只放行 <punish> 一种动作）。
+        punish_on = bool(gid_key and not _in_gm_warn.get())
         if punish_on:
             kick_on = bool(group_admin_conf(botdir, gid_key).get("bot_kick_enabled"))
             msgs.insert(len(msgs) - 1, {"role": "system", "content": _gm_bot_punish_hint(kick_on)})
@@ -18392,7 +18408,7 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
                     await _interim_say(appid, key, pre)
             except Exception as e:
                 log("生图预告失败（忽略）：%r" % e, appid, cat="错误")
-        source_sink = {"provider": "", "is_local": False, "generate": generate}
+        source_sink = {"provider": "", "is_local": False, "generate": generate, "allow_punish": punish_on}
         _sink_tok = _llm_source_sink.set(source_sink)
         try:
             text = await asyncio.to_thread(_call_llm_sync, conf, msgs)
@@ -18408,9 +18424,15 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
             log("回复（本地 CLI %s）：%s" % (
                 local_provider, (text or "(空)")[:40].replace(chr(10), " ")),
                 appid, cat="回复", lv="detail")
+            _lp = source_sink.get("punish")
+            if punish_on and _lp is not None:
+                _bot_punish_pending.set(_lp)
             if not text:
-                log("本条不发：模型没有返回正文", appid, cat="错误",
-                    detail="本条不发：本地 CLI 返回空正文")
+                if punish_on and _lp is not None:
+                    log("本条仅执行自主处置（本地 CLI 无正文）", appid, cat="回复", lv="detail")
+                else:
+                    log("本条不发：模型没有返回正文", appid, cat="错误",
+                        detail="本条不发：本地 CLI 返回空正文")
                 return ""
             raw_len = len(text)
             if not _action_enabled(botdir, _base_dir) and text:

@@ -232,7 +232,9 @@ class LocalToolsTests(unittest.TestCase):
             req = bridge.call_args.args[0]
             self.assertEqual(req["stickerBot"], "bot")
             self.assertIn("内置生图工具", req["prompt"])
-            self.assertFalse(req["webSearch"])
+            self.assertTrue(req["webSearch"])
+            self.assertIn("只读联网搜索", req["prompt"])
+            self.assertIn("image-generator", req["prompt"])
             # 模型自己判断不生图（没返回 stickerId）→ 普通文本回复，但请求仍带生图能力
             bridge.return_value = {"ok": True, "text": "你好呀"}
             self.assertIsNone(asyncio.run(turn(bot, "你好"))[1])
@@ -244,6 +246,53 @@ class LocalToolsTests(unittest.TestCase):
             bridge.return_value = {"ok": True, "text": "是呀<sticker>fake</sticker>"}
             self.assertEqual(asyncio.run(turn(bot, "可爱的小鲸鱼"))[1]["id"], "s100_1")
             self.assertEqual(bridge.call_args.args[0]["stickerBot"], "bot")
+
+    def test_generate_mode_web_search_tracks_config_and_group(self):
+        for provider in ("codex-local", "agy-local"):
+            for enabled in (True, False):
+                with self.subTest(provider=provider, web_search_enabled=enabled), \
+                        tempfile.TemporaryDirectory() as base, \
+                        patch.object(br, "_base_dir", base), \
+                        patch.dict(br._llm, clear=True), \
+                        patch.object(llm_local, "_bridge_call", return_value={"ok": True, "text": "查到了"}) as bridge:
+                    bot = Path(base, "bot")
+                    bot.mkdir()
+                    Path(base, "llm.json").write_text(json.dumps({
+                        **LOCAL_ENABLED, "provider": provider, "web_search_enabled": enabled,
+                    }), encoding="utf-8")
+                    out = asyncio.run(br._reply("bot", str(bot), "p1", "", "今天有什么新闻"))
+                    self.assertEqual(out, "查到了")
+                    req = bridge.call_args.args[0]
+                    self.assertEqual(req["stickerBot"], "bot")
+                    self.assertIs(req["webSearch"], enabled)
+                    head = req["prompt"].splitlines()[0]
+                    self.assertIn("内置生图工具", head)
+                    self.assertIn("image-generator", head)
+                    if enabled:
+                        self.assertIn("只读联网搜索", head)
+                        self.assertIn("需要查实时资料时可以用联网搜索", head)
+                    else:
+                        self.assertNotIn("只读联网搜索", head)
+                        self.assertNotIn("需要查实时资料时可以用联网搜索", head)
+                        self.assertIn("不得访问环境变量、凭据、配置、日志、进程、设备或网络", head)
+
+        # 群级显式关闭 web_search 时，本地 CLI 生图模式也关闭 webSearch
+        with tempfile.TemporaryDirectory() as base, \
+                patch.object(br, "_base_dir", base), \
+                patch.dict(br._llm, clear=True), \
+                patch.object(llm_local, "_bridge_call", return_value={"ok": True, "text": "好的"}) as bridge:
+            bot = Path(base, "bot")
+            (bot / "groups").mkdir(parents=True)
+            Path(base, "llm.json").write_text(json.dumps({
+                **LOCAL_ENABLED, "provider": "codex-local", "web_search_enabled": True,
+            }), encoding="utf-8")
+            (bot / "groups" / "100.json").write_text(json.dumps({"web_search": False}), encoding="utf-8")
+            br._group_cache.clear()
+            out = asyncio.run(br._reply("bot", str(bot), "g100", "小明", "帮我查查"))
+            self.assertEqual(out, "好的")
+            req = bridge.call_args.args[0]
+            self.assertEqual(req["stickerBot"], "bot")
+            self.assertFalse(req["webSearch"])
 
     def test_local_reply_with_explicit_http_vision(self):
         config = {"provider": "agy-local", "vision_provider": "http", "vision_model": "eyes",
@@ -1165,7 +1214,19 @@ class LocalCliSecurityHardeningTests(unittest.TestCase):
                 elif (self.root / "localbots.json").exists():
                     (self.root / "localbots.json").unlink()
 
-                # 1) <recall> + <search> + <punish> + <sticker> + <split> + <at> 在群聊中全部不执行
+                async def _turn(key, who, text):
+                    out = await br._reply("bot1", str(self.bot), key, who, text)
+                    return (
+                        out,
+                        br._bot_punish_take(),
+                        br._sticker_take(),
+                        br._sticker_lost.get(),
+                        br._reply_parts_take(),
+                        br._gn_pending_take(),
+                        br._gs_pending_take(),
+                    )
+
+                # 1) 群聊中仅放行 <punish>，其余动作标签（<recall>/<search>/<sticker>/<split>/<at>）全部不执行且被剥除
                 mixed = (
                     "<recall>机密</recall><search>秘密</search>"
                     '<punish action="mute" target="u1" minutes="10"/>'
@@ -1175,38 +1236,56 @@ class LocalCliSecurityHardeningTests(unittest.TestCase):
                         patch.object(br, "archive_search") as arc_search, \
                         patch.object(br, "web_search") as web_search, \
                         patch.object(br, "_sticker_pick") as sticker_pick:
-                    out = asyncio.run(br._reply("bot1", str(self.bot), "g100", "小明", "你好"))
+                    out, punish, sticker, sticker_lost, parts, gn, gs = asyncio.run(
+                        _turn("g100", "小明", "你好")
+                    )
                     self.assertEqual(bridge.call_count, 1)
                     arc_search.assert_not_called()
                     web_search.assert_not_called()
                     sticker_pick.assert_not_called()
-                    self.assertIsNone(br._bot_punish_take())
-                    self.assertIsNone(br._sticker_take())
-                    self.assertFalse(br._sticker_lost.get())
-                    self.assertIsNone(br._reply_parts_take())
+                    self.assertIsNotNone(punish)
+                    self.assertEqual((punish["action"], punish["target"], punish["minutes"]),
+                                     ("mute", "u1", "10"))
+                    self.assertIsNone(sticker)
+                    self.assertFalse(sticker_lost)
+                    self.assertIsNone(parts)
+                    self.assertIsNone(gn)
+                    self.assertIsNone(gs)
                     self.assertEqual(out, "小红你好呀 今天天气不错")
                     self.assertNotIn("<", out)
-                    # 且不向本地 CLI 注入动作标记说明
-                    sent_msgs = rows(bridge.call_args.args[0]["prompt"])
+                    # 群聊允许注入 <punish 提示，但仍不注入其余动作标记说明
+                    sent_prompt = bridge.call_args.args[0]["prompt"]
+                    sent_msgs = rows(sent_prompt)
                     joined = "\n".join(m["content"] for m in sent_msgs)
-                    for mark in ("<recall>", "<search>", "<punish", "<split>", "<group_send"):
+                    self.assertIn("<punish", joined)
+                    self.assertIn("<punish", sent_prompt.splitlines()[0])
+                    for mark in ("<recall>", "<search>", "<split>", "<group_send"):
                         self.assertNotIn(mark, joined)
 
-                # 2) 主人私聊中的 <group_send> 和 <group_note> 全部不执行且内容不外泄
+                # 2) 主人私聊中的 <group_send>、<group_note> 与 <punish> 全部不执行且内容不外泄
                 owner_payload = (
                     '<group_send group="测试群">越权群发</group_send>'
-                    '<group_note group="测试群">越权备注</group_note>好的收到啦'
+                    '<group_note group="测试群">越权备注</group_note>'
+                    '<punish action="mute" target="u1" minutes="10"/>好的收到啦'
                 )
                 tok = br._c2c_owner_ctx.set(True)
                 try:
                     with patch.object(llm_local, "_bridge_call",
                                       return_value={"ok": True, "text": owner_payload}) as bridge:
-                        out = asyncio.run(br._reply("bot1", str(self.bot), "p_owner", "", "帮我记一下"))
+                        out, punish, sticker, _, _, gn, gs = asyncio.run(
+                            _turn("p_owner", "", "帮我记一下")
+                        )
                         self.assertEqual(bridge.call_count, 1)
-                        self.assertIsNone(br._gn_pending_take())
-                        self.assertIsNone(br._gs_pending_take())
+                        self.assertIsNone(gn)
+                        self.assertIsNone(gs)
+                        self.assertIsNone(punish)
+                        self.assertIsNone(sticker)
                         self.assertEqual(out, "好的收到啦")
                         self.assertNotIn("越权", out)
+                        sent_prompt = bridge.call_args.args[0]["prompt"]
+                        joined = "\n".join(m["content"] for m in rows(sent_prompt))
+                        self.assertNotIn("<punish", joined)
+                        self.assertNotIn("<punish", sent_prompt.splitlines()[0])
                 finally:
                     br._c2c_owner_ctx.reset(tok)
 
@@ -1218,6 +1297,54 @@ class LocalCliSecurityHardeningTests(unittest.TestCase):
                     self.assertEqual(bridge.call_count, 1)
                     web_search.assert_not_called()
                     self.assertEqual(out, "")
+
+    def test_local_cli_punish_edge_cases(self):
+        """本地 CLI 放行 <punish> 的边界：纯标签回复生效、思考块内不生效、私聊/警告轮不生效。"""
+        self.write_llm({"provider": "codex-local", **LOCAL_ENABLED})
+
+        async def _turn(key, who, text):
+            out = await br._reply("bot1", str(self.bot), key, who, text)
+            return out, br._bot_punish_take()
+
+        # 1) 仅含 <punish/>（正文为空）时仍需写入 _bot_punish_pending，供 _handle_group 执行禁言
+        with patch.object(llm_local, "_bridge_call",
+                          return_value={"ok": True, "text": '<punish action="mute" target="u2" minutes="5"/>'}):
+            out, punish = asyncio.run(_turn("g100", "小明", "禁言我5分钟"))
+            self.assertEqual(out, "")
+            self.assertIsNotNone(punish)
+            self.assertEqual((punish["action"], punish["target"], punish["minutes"]), ("mute", "u2", "5"))
+
+        # 2) 思考块内的 <punish/> 不得被当作真实处置执行
+        with patch.object(llm_local, "_bridge_call", return_value={
+            "ok": True,
+            "text": '<think>考虑一下 <punish action="mute" target="u2" minutes="5"/></think>没事啦',
+        }):
+            out, punish = asyncio.run(_turn("g100", "小明", "聊聊"))
+            self.assertEqual(out, "没事啦")
+            self.assertIsNone(punish)
+
+        # 3) 违规警告生成轮（_in_gm_warn=True）不注入、不执行 <punish/>
+        wtok = br._in_gm_warn.set(True)
+        try:
+            with patch.object(llm_local, "_bridge_call", return_value={
+                "ok": True,
+                "text": '<punish action="mute" target="u2" minutes="5"/>请遵守群规',
+            }) as bridge:
+                out, punish = asyncio.run(_turn("g100", "小明", "警告"))
+                self.assertEqual(out, "请遵守群规")
+                self.assertIsNone(punish)
+                self.assertNotIn("<punish", bridge.call_args.args[0]["prompt"])
+        finally:
+            br._in_gm_warn.reset(wtok)
+
+        # 4) 普通私聊不执行 <punish/> 且剥离标签
+        with patch.object(llm_local, "_bridge_call", return_value={
+            "ok": True,
+            "text": '<punish action="mute" target="u2" minutes="5"/>好的',
+        }):
+            out, punish = asyncio.run(_turn("p1", "", "你好"))
+            self.assertEqual(out, "好的")
+            self.assertIsNone(punish)
 
     def test_local_fetch_and_no_result_strip_action_tags(self):
         self.write_llm({"provider": "http", "api": "https://example.org", "key": "k",
