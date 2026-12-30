@@ -8306,34 +8306,49 @@ _DEDUP_HASH_TTL = 30      # 没有 msg_id 时的兜底窗口（秒）
 _DEDUP_CONTENT_TTL = 3.0  # 同作者 + 同内容的短窗去重（秒）：平台偶尔把同一条投两遍
 _dedup = {}               # appid -> OrderedDict{key: ts}
 
-# 「哪个字段才是唯一消息 id」的答案（见 _unique_msg_id 的注释），按优先级试。
-_MSG_ID_FIELDS = ("msg_id", "event_id", "id")
+# 「哪个字段才是唯一消息 id」的答案（见 _unique_msg_id 的注释），按优先级试：
+# 必须先取消息体自己的 msg_id / id（如 d.id = "ROBOT1.0_..."），最后才兜底 event_id。
+# botpy 原生 GroupMessage / C2CMessage 同时带 .id（d.id）与 .event_id（外层信封
+# "GROUP_AT_MESSAGE_CREATE:..."），把 event_id 排在 id 前面会导致走 GROUP_AT_MESSAGE_CREATE
+# 的群回消息时把 event_id 当 msg_id 发给 QQ，必报 ServerError('请求参数msg_id无效或越权')。
+_MSG_ID_FIELDS = ("msg_id", "id", "event_id")
 
 
 def _unique_msg_id(message):
     """→ (字段名, 值)；拿不到 → ("", "")。
 
-    payload 形状看 _GroupMsg：一条群消息只有 d.id（就是回消息时传给
-    post_group_message 的 msg_id），没有单独的 event_id / msg_id 字段。
-    而「同一 id 对应过完全不同的内容」这个观察，光看日志证不了：旧实现写日志时把 id
-    **截到 12 个字符**（id=ROBOT1.0_u0I 正好 12 个字），所有 ROBOT1.0_ 开头的 id
-    前 12 位一模一样 —— 那是截断造成的错觉，不是 id 复用。
-    现在的做法：① 日志打**完整**去重键，下次真机一看就知道；② 去重键带上正文哈希，
-    id 万一真被复用也不会把一条不同的消息吃掉；③ 另加一层「同时间戳 + 同内容 + 3 秒」
-    的短窗去重（时间戳不同就只可能是「又说了同样一句」，不吃）。
+    payload 形状看 _GroupMsg：一条群消息真正的 msg_id 在消息对象本身 / raw.d.message /
+    raw.d 的 id（如 ROBOT1.0_...），外层网关信封 raw.id 和 botpy 的 message.event_id
+    是事件 ID（如 GROUP_AT_MESSAGE_CREATE:...），绝不能抢在 d.id 前面当 msg_id 传给
+    post_group_message。
+    分两层查找：
+      1) 先在消息对象 / raw.d.message / raw.d 上找 msg_id → id；
+      2) 消息体里完全没有时，再退回 event_id 与外层信封 raw（仅作去重兜底）。
     """
     raw = getattr(message, "raw", None)
-    holders = [message]
+    if raw is None and isinstance(message, dict) and isinstance(message.get("d"), dict):
+        raw = message
+    msg_holders = []
+    if message is not None and message is not raw:
+        msg_holders.append(message)
     if isinstance(raw, dict):
-        holders.append(raw)
         d = raw.get("d")
         if isinstance(d, dict):
-            holders.append(d)
             inner = d.get("message")
             if isinstance(inner, dict):
-                holders.append(inner)
+                msg_holders.append(inner)
+            msg_holders.append(d)
+    for field in ("msg_id", "id"):
+        for h in msg_holders:
+            v = h.get(field) if isinstance(h, dict) else getattr(h, field, None)
+            v = str(v or "").strip()
+            if v:
+                return field, v
+    fallback = list(msg_holders)
+    if isinstance(raw, dict):
+        fallback.append(raw)
     for field in _MSG_ID_FIELDS:
-        for h in holders:
+        for h in fallback:
             v = h.get(field) if isinstance(h, dict) else getattr(h, field, None)
             v = str(v or "").strip()
             if v:
@@ -8637,14 +8652,15 @@ class _GroupMsg:
         for _src in (ai, a, (inner or {}).get("member"), d.get("member")):
             if not isinstance(_src, dict):
                 continue
-            _v = _src.get("username") or _src.get("nickname") or _src.get("name")
+            _v = (_src.get("username") or _src.get("member_nickname")
+                  or _src.get("nickname") or _src.get("name"))
             if isinstance(_v, str) and _v.strip():
                 au.username = _v.strip()
                 break
         self.author = au
         self._api = api
         self.raw = p
-        self.id = inner.get("id") or p.get("id") or ""
+        self.id = inner.get("id") or d.get("id") or p.get("id") or ""
         self.content = inner.get("content") or ""
         # 群 id：d.group_openid → d.message.group_openid。
         # __slots__ 里有这一项却没赋值 → getattr 走默认值，日志「群=」永远空。
@@ -8710,7 +8726,9 @@ def _install_group_message_parser():
 
         _bc.ConnectionState.parse_group_message_create = parse_group_message_create
 
-        # 群里被 @ 的事件：包一层抄原始 payload，再交给 botpy 原本的解析器。
+        # 群里被 @ 的事件：抄原始 payload 后同样用 _GroupMsg 解析，保留 raw /
+        # author.username / member_role / author.bot / message_scene（msg_idx），
+        # 避免 botpy 原生 GroupMessage 丢字段；构造失败再退回 botpy 原生解析器。
         _orig_at = getattr(_bc.ConnectionState, "parse_group_at_message_create", None)
         if _orig_at and not getattr(_bc.ConnectionState, "_andbna_at_wrapped", False):
             def parse_group_at_message_create(self, payload):
@@ -8720,7 +8738,13 @@ def _install_group_message_parser():
                     _dump_at_payload(payload)
                 except Exception:
                     pass
-                return _orig_at(self, payload)
+                try:
+                    _msg = _GroupMsg(getattr(self, "api", None), payload)
+                except Exception as e:
+                    _log_soft("群@消息解析失败，回退原生解析器：%r" % e, cat="错误")
+                    return _orig_at(self, payload)
+                self._dispatch("group_at_message_create", _msg)
+                return None
 
             _bc.ConnectionState.parse_group_at_message_create = parse_group_at_message_create
             _bc.ConnectionState._andbna_at_wrapped = True
@@ -12116,6 +12140,7 @@ async def _group_send(appid, botdir, message, gid, who, model_in, images=None,
     sent_plains = []
     reply = ""
     pend = None
+    mid_field, mid = _unique_msg_id(message)
     try:
         tok = _member_openid_ctx.set(_member_openid_of(message))
         try:
@@ -12217,7 +12242,9 @@ async def _group_send(appid, botdir, message, gid, who, model_in, images=None,
             await _gm_exec_bot_punish(appid, botdir, message, gid, punish_cmd, mid=mid,
                                       reply_text=reply)
     except Exception as e:
-        log("回群失败：%r" % e, appid, cat="错误")
+        log("回群失败：%r" % e, appid, cat="错误",
+            detail="回群失败（%s｜id字段=%s｜len=%d）：%r"
+            % (_group_label(botdir, gid), mid_field or "无", len(str(mid or "")), e))
         if not sent_plains:
             _reply_memory_rollback(botdir, "g" + gid, reply, bool(pend))
         return ""
