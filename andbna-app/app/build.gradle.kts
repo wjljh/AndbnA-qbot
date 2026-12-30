@@ -19,8 +19,8 @@ android {
         // versionCode 方案（与 local/Updater.kt 的 versionCodeOf 同步）：
         // major*100000 + minor*100 + patch：patch 占 2 位、minor 占 3 位、major 为前导
         // 例：3.0.1 → 300001，10.10.10 → 1001010
-        versionCode = 300001
-        versionName = "3.0.1"
+        versionCode = 300002
+        versionName = "3.0.2"
 
         // Chaquopy 版本：插件版本就是运行时依赖（com.chaquo.python.runtime:chaquopy_java）的版本，
         // 从根构建脚本的插件声明里读，避免在源码里再抄一份常量。
