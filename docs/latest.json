@@ -1,14 +1,1 @@
-{
-  "tag_name": "v3.0.2",
-  "name": "AndbnA 3.0.2",
-  "body": "# AndbnA 3.0.2\n\n> 这一版主要修了模型联网/生图、群内禁言和多群回复的问题。\n\n## 修复\n\n### 模型与联网\n- 修复本地模型不能联网搜索的问题；\n- 修复群配置里关闭「联网搜索」对本地模型不生效的问题；\n- 修复 Codex 生图与联网同时开启时模型调用失败的问题；\n- 修复本地模型的请求互相排队、延迟很高的问题。\n\n### 群聊与群管理\n- 修复本地模型不能禁言、解禁、踢人的问题；\n- 修复禁言目标写成「用户:xxxx」时认不出人的问题；\n- 修复在部分群里被 @ 后不回消息的问题；\n- 修复部分 @ 消息丢失昵称、管理员身份等信息，导致显示成「某人(xxxx)」的问题。\n\n### 每日上限\n- 修复「每日上限」设为跟随全局时，全局的「无上限」不生效、仍按 50 条限制的问题。\n",
-  "assets": [
-    {
-      "name": "AndbnA-3.0.2-release.apk",
-      "size": 17471135,
-      "browser_download_url": "https://github.com/wjljh/AndbnA-qbot/releases/download/v3.0.2/AndbnA-3.0.2-release.apk",
-      "sha256": "9ba52d80a31287c364caba29f3d23faca2fc9afbfb173ebf1447d1897efcde7f"
-    }
-  ],
-  "published_at": "2026-12-31T05:34:08Z"
-}
+{"assets":[{"browser_download_url":"https://github.com/wjljh/AndbnA-qbot/releases/download/v3.0.2/AndbnA-3.0.2-release.apk","name":"AndbnA-3.0.2-release.apk","size":17471135,"sha256":"9ba52d80a31287c364caba29f3d23faca2fc9afbfb173ebf1447d1897efcde7f"}],"body":"# AndbnA 3.0.2\n\n> 这一版主要修了模型联网/生图、群内禁言和多群回复的问题。\n\n## 修复\n\n### 模型与联网\n- 修复本地模型不能联网搜索的问题；\n- 修复群配置里关闭「联网搜索」对本地模型不生效的问题；\n- 修复 Codex 生图与联网同时开启时模型调用失败的问题；\n- 修复本地模型的请求互相排队、延迟很高的问题。\n\n### 群聊与群管理\n- 修复本地模型不能禁言、解禁、踢人的问题；\n- 修复禁言目标写成「用户:xxxx」时认不出人的问题；\n- 修复在部分群里被 @ 后不回消息的问题；\n- 修复部分 @ 消息丢失昵称、管理员身份等信息，导致显示成「某人(xxxx)」的问题。\n\n### 每日上限\n- 修复「每日上限」设为跟随全局时，全局的「无上限」不生效、仍按 50 条限制的问题。\n","name":"AndbnA 3.0.2","published_at":"2026-12-31T05:34:08Z","tag_name":"v3.0.2"}
