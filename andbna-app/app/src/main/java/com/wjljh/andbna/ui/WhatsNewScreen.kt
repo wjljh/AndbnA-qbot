@@ -28,6 +28,24 @@ import top.yukonga.miuix.kmp.window.WindowDialog
  * 高度上限是屏高的 55%（与旧 WebView 版同一视口），超出部分**滚动**看，不做截断。
  */
 private val WHATS_NEW: Map<String, String> = mapOf(
+    "3.0.3" to """
+> 这一版新增了 Grok 联网搜索，并修了定时问候与群公告设置。
+
+## 新增
+
+### 联网搜索
+- 新增 Grok 联网搜索：搜索服务可选「Grok」，并填写搜索地址、模型与 Key；
+
+## 修复
+
+### 定时问候
+- 修复定时问候在部分群发送失败后会持续重试的问题；
+- 修复一个群发送失败会影响其它群的问题；
+- 修复新加入的群有时不被记为定时问候目标的问题。
+
+### 群公告
+- 群公告设置拆成两个开关：「允许 bot 看群公告」与「新人入群提醒看群公告」。
+""",
     "3.0.2" to """
 > 这一版主要修了模型联网/生图、群内禁言和多群回复的问题。
 
@@ -656,7 +674,7 @@ Bot 编辑页「群配置」下面多了一张 `群管理` 卡片，点进去是
 )
 
 /** 兜底正文：版本号没登记时用最新一条。 */
-private const val LATEST_VERSION = "3.0.2"
+private const val LATEST_VERSION = "3.0.3"
 
 @Composable
 fun WhatsNewScreen(onDismiss: () -> Unit) {
