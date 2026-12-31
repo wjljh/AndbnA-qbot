@@ -1405,6 +1405,9 @@ private object OnboardModelPrefs {
                     name = name,
                     api = cleanApi,
                     model = cleanModel.ifBlank { "deepseek-chat" },
+                    search = existing?.search.orEmpty(),
+                    searchBase = existing?.searchBase.orEmpty(),
+                    searchModel = existing?.searchModel.orEmpty(),
                 ),
                 key = cleanKey,
             )

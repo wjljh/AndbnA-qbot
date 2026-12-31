@@ -1291,7 +1291,7 @@ def _model_name(raw):
 
 
 def _parse_http_apis(raw):
-    """解析多 HTTP API 列表（支持 JSON 字符串或 dict 列表），去重并规范化 id/api/model/key。"""
+    """解析多 HTTP API 列表（JSON 字符串或 dict 列表），去重并规范化聊天和搜索配置。"""
     if raw is None:
         return None
     if isinstance(raw, str):
@@ -1313,12 +1313,21 @@ def _parse_http_apis(raw):
         if not hid or not _HTTP_ID_RE.match(hid) or hid in seen:
             continue
         seen.add(hid)
+        model = _model_name(item.get("model"))
+        search = str(item.get("search") or "").strip().lower()
+        search_model = _model_name(item.get("search_model"))
+        if search == "grok":
+            # set_llm 和 _llm_settings 都会解析，先解析搜索模型，避免继承聊天的缺省值。
+            search_model = search_model or model or _GROK_MODEL
         out.append({
             "id": hid,
             "name": str(item.get("name") or "").strip() or hid,
             "api": _norm_chat_api(item.get("api")),
-            "model": _model_name(item.get("model")) or "deepseek-chat",
+            "model": model or "deepseek-chat",
             "key": str(item.get("key") or "").strip(),
+            "search": search if search in ("deepseek", "grok") else "",
+            "search_base": str(item.get("search_base") or "").strip(),
+            "search_model": search_model,
         })
     return out
 
@@ -1332,7 +1341,7 @@ def set_llm(key, api, model, vision_model="", judge_model="", summary_model="",
     """由 BotService.pushRuntimeConfig 推送，兼容原有 7、10、15 参调用。
 
     五个槽位的模型名都可以留空：留空 = 该槽位沿用主模型（槽位取值见 _conf_for）。
-    http_apis 为多 HTTP API 列表（JSON 串或 list，含 id/name/api/model/key，仅存内存不落盘）。
+    http_apis 为多 HTTP API 列表（JSON 串或 list，含各条的聊天和搜索配置，Key 仅存内存）。
     """
     parsed_apis = _parse_http_apis(http_apis) if http_apis is not None else None
     _llm.update(
@@ -6517,8 +6526,9 @@ def _web_url(conf, path):
 
 
 def _plog(conf, msg, appid=""):
-    """联网日志统一带后端前缀：联网(deepseek)：… / 联网(searxng)：… / 联网(custom)：…"""
-    log("联网(%s)：%s" % (_search_provider(conf), msg), appid, cat="系统", lv="detail")
+    """手动搜索的整轮日志，实际命中的条目由 web_search 记录。"""
+    provider = "HTTP API" if _http_search_entries(conf) else _search_provider(conf)
+    log("联网(%s)：%s" % (provider, msg), appid, cat="系统", lv="detail")
 
 
 def _web_post(conf, path, body, appid="", tag="", provider="deepseek"):
@@ -6577,7 +6587,7 @@ def _web_post_json(url, headers, body, appid, tag, provider, timeout=_WEB_TIMEOU
 #   custom  ：GET search_base（含 {query} 占位就替换，否则自动加 ?q=），
 #             鉴权 search_auth（none / bearer / header:Name=Value），
 #             结果字段 search_fields（默认 results[].title,url,summary）
-#   off     ：完全不联网
+#   off     ：关闭全局回退
 _SEARCH_PROVIDERS = ("deepseek", "grok", "searxng", "custom", "off")
 _GROK_URL = "https://api.grok.com/v1/responses"
 _GROK_MODEL = "grok-4.7"
@@ -6588,6 +6598,21 @@ def _search_provider(conf):
     """后端名：缺省/写错都按 deepseek（旧配置没这几个键也能照常跑）。"""
     p = str((conf or {}).get("search_provider") or "").strip().lower()
     return p if p in _SEARCH_PROVIDERS else "deepseek"
+
+
+def _http_search_entries(conf):
+    """HTTP 总开关对各条搜索同样生效，保留配置顺序。"""
+    if not conf or not _provider_enabled(conf, "http"):
+        return []
+    entries = _parse_http_apis(conf.get("http_apis")) or []
+    return [entry for entry in entries if entry["search"]]
+
+
+def _search_available(conf):
+    """主 HTTP 缺凭据时，仍可用其它条目搜索。"""
+    return (_search_provider(conf) != "deepseek" or _has_http_credentials(conf)
+            or any(e["key"] and (e["search"] == "grok" or e["api"])
+                   for e in _http_search_entries(conf)))
 
 
 def _search_headers(conf):
@@ -6750,8 +6775,7 @@ def _grok_search(conf, q, count, appid):
     headers = _search_headers(conf)
     auth = next((v for k, v in headers.items() if k.lower() == "authorization"), "")
     if not auth.lower().startswith("bearer ") or not auth[7:].strip():
-        log("联网(grok)：缺少 Bearer 鉴权，请检查搜索 Key 或 HTTP API Key", appid, cat="系统")
-        return False, []
+        return False, "缺少 Bearer 鉴权，请检查搜索 Key 或 HTTP API Key"
     url = str(conf.get("search_base") or "").strip() or _GROK_URL
     body = {"model": _model_name(conf.get("grok_model")) or _GROK_MODEL,
             "input": q, "tools": [{"type": "web_search"}],
@@ -6760,72 +6784,108 @@ def _grok_search(conf, q, count, appid):
     # 服务端先搜索再生成正文，给它比普通 GET 搜索更长的时间。
     ok, data = _web_post_json(url, headers, body, appid, "search「%s」" % q[:24],
                               "grok", timeout=60)
-    if (not ok or data.get("error") or data.get("status", "completed") != "completed"
-            or not isinstance(data.get("output"), list)):
-        return False, []
+    if not ok:
+        return False, data
+    if data.get("error"):
+        return False, "接口返回 error"
+    if data.get("status", "completed") != "completed":
+        return False, "响应未完成"
+    if not isinstance(data.get("output"), list):
+        return False, "响应缺少 output 数组"
     return True, _grok_hits(data, q, count)
 
 
-def web_search(query, conf, appid="", count=_WEB_COUNT, meta=None, source="", round_no=0):
-    """搜索 → [{"title","url","summary"}]；失败或无结果返回 []。
-
-    meta（可选 dict）回填 meta["ok"]：True = 接口通了（哪怕是 0 条结果），
-    False = 网络/HTTP 出错或后端关闭。调用方靠它区分「没搜到」与「搜挂了」。
-    后端由 llm.json 的 search_provider 决定，上层只认统一结构。
-    """
+def _search_once(conf, q, count, appid):
+    """单个搜索后端 → (True, 标准化结果) 或 (False, 不含凭据的错误说明)。"""
     import urllib.parse
-    q = str(query or "").strip()[:200]
-    if meta is not None:
-        meta["ok"] = False
-    if not q or not conf:
-        return []
     provider = _search_provider(conf)
     if provider == "off":
-        log("联网(off)：搜索后端已关闭，不发请求", appid, cat="系统")
-        return []
-    t0 = time.time()
-    base = str(conf.get("search_base") or "").strip().rstrip("/")
+        return False, "全局搜索后端已关闭"
     if provider == "grok":
-        ok, rows = _grok_search(conf, q, count, appid)
-    elif provider == "searxng":
+        return _grok_search(conf, q, count, appid)
+    base = str(conf.get("search_base") or "").strip().rstrip("/")
+    if provider in ("searxng", "custom"):
         if not base:
-            log("联网(searxng)：没填搜索地址（search_base），无法搜索", appid, cat="系统")
-            return []
-        url = base + "/search?q=" + urllib.parse.quote(q) + "&format=json"
-        _usage_search(_usage_dir(appid))
-        ok, d = _http_get_json(url, _search_headers(conf), appid,
-                               "search「%s」" % q[:24], provider)
-        rows = _norm_hits((d.get("results") if isinstance(d, dict) else d) or []) if ok else []
-    elif provider == "custom":
-        if not base:
-            log("联网(custom)：没填搜索地址（search_base），无法搜索", appid, cat="系统")
-            return []
-        if "{query}" in base:
+            return False, "没填搜索地址（search_base）"
+        if provider == "searxng":
+            url = base + "/search?q=" + urllib.parse.quote(q) + "&format=json"
+        elif "{query}" in base:
             url = base.replace("{query}", urllib.parse.quote(q))
         else:
             url = base + ("&" if "?" in base else "?") + "q=" + urllib.parse.quote(q)
         _usage_search(_usage_dir(appid))
         ok, d = _http_get_json(url, _search_headers(conf), appid,
                                "search「%s」" % q[:24], provider)
-        rows = _norm_hits(_parse_fields(conf.get("search_fields"), d)) if ok else []
-    else:
-        if not _has_http_credentials(conf):
-            return []
-        _usage_search(_usage_dir(appid))
-        ok, d = _web_post(conf, "/tools/search",
-                          {"query": q, "count": count, "need_content": True},
-                          appid, "search「%s」" % q[:24], "deepseek")
-        rows = _norm_hits(d.get("results") or []) if ok else []
+        if not ok:
+            return False, d
+        if provider == "custom":
+            return True, _norm_hits(_parse_fields(conf.get("search_fields"), d))
+        return True, _norm_hits(d.get("results") if isinstance(d, dict) else d)
+
+    entry = _search_http_entry(conf)
+    if not entry or not entry.get("api") or not entry.get("key"):
+        return False, "缺少 HTTP API 地址或 Key"
+    _usage_search(_usage_dir(appid))
+    ok, d = _web_post(entry, "/tools/search",
+                      {"query": q, "count": count, "need_content": True},
+                      appid, "search「%s」" % q[:24], "deepseek")
     if not ok:
-        log("联网(%s)：搜索失败（后端 %s），按没结果处理" % (provider, provider), appid, cat="错误")
-        return []
+        return False, d
+    if d.get("error"):
+        return False, "接口返回 error"
+    if not isinstance(d.get("results", []), list):
+        return False, "响应 results 格式不正确"
+    return True, _norm_hits(d.get("results"))
+
+
+def _search_targets(conf):
+    for entry in _http_search_entries(conf):
+        # 只把本条凭据交给原有后端，隔离全局鉴权、主 HTTP 和转述模型。
+        yield "http:" + entry["id"], {
+            "search_provider": entry["search"], "api": entry["api"], "key": entry["key"],
+            "search_base": entry["search_base"], "grok_model": entry["search_model"],
+            "search_auth": "bearer",
+        }
+    yield "全局", conf
+
+
+def web_search(query, conf, appid="", count=_WEB_COUNT, meta=None, source="", round_no=0):
+    """按 HTTP API 顺序搜索，未命中再试全局后端，返回首批非空结果。
+
+    meta["ok"] 表示至少一个接口正常响应过（包括 0 条），后续失败不覆盖它。
+    """
+    q = str(query or "").strip()[:200]
     if meta is not None:
-        meta["ok"] = True
-    log("联网(%s)：%s%s「%s」→ 命中 %d 条（%.1fs）"
-        % (provider, _WEB_SRC.get(source, "搜索"),
-           ("（第 %d 轮）" % round_no) if round_no else "",
-           q[:24], len(rows), time.time() - t0), appid, cat="系统")
-    return rows
+        meta["ok"] = False
+    if not q or not conf:
+        return []
+    for index, (label, target) in enumerate(_search_targets(conf)):
+        provider = _search_provider(target)
+        prefix = "联网(%s)：%s" % (provider, label)
+        if index or label != "全局":
+            log("联网(%s)：%s%s" % (provider, "回退到" if index else "尝试", label),
+                appid, cat="系统", lv="detail")
+        t0 = time.time()
+        try:
+            ok, result = _search_once(target, q, count, appid)
+        except Exception as exc:
+            log("%s 搜索异常（%s）" % (prefix, type(exc).__name__), appid, cat="错误")
+            continue
+        if not ok:
+            if provider == "off":
+                log("联网(off)：%s" % result, appid, cat="系统")
+            else:
+                log("%s 搜索失败（%s）" % (prefix, result), appid, cat="错误")
+            continue
+        if meta is not None:
+            meta["ok"] = True
+        log("%s %s%s「%s」→ 命中 %d 条（%.1fs）"
+            % (prefix, _WEB_SRC.get(source, "搜索"),
+               ("（第 %d 轮）" % round_no) if round_no else "",
+               q[:24], len(result), time.time() - t0), appid, cat="系统")
+        if result:
+            return result
+    return []
 
 
 def web_fetch(url, conf, appid=""):
@@ -7271,8 +7331,10 @@ async def _local_web_cmd(appid, message, text, key="", group_openid="", botdir="
             % ("搜" if kind == "search" else "读", _group_label(botdir, group_openid)), appid, cat="系统")
         await _send("这个群关掉了联网，去「bot 详情 → 群配置」里打开再问我吧。")
         return True
-    if _search_provider(conf) == "deepseek" and not _has_http_credentials(conf):
+    if kind == "search" and not _search_available(conf):
         return False  # 无法联网时直接交给正常回复，避免 #搜 反复让本地模型换关键词。
+    if kind == "fetch" and _search_provider(conf) == "deepseek" and not _has_http_credentials(conf):
+        return False
     style_on = config_bool(conf.get("search_persona_style"), True)
     if kind == "search":
         if style_on:
@@ -18637,7 +18699,7 @@ async def _reply(appid, botdir, key, who, incoming, images=None, extra_sys=""):
                 log("群公告：同步异常（忽略，不影响回复）%r" % _ae, appid, cat="系统", lv="detail")
         group_web = _group_web_on(botdir, gid_key)
         web_on = config_bool(conf.get("web_search_enabled"), True) and group_web
-        if _search_provider(conf) == "deepseek" and not _has_http_credentials(conf):
+        if not _search_available(conf):
             web_on = False
         if not group_web and _needs_web(incoming or ""):
             log("联网：该群已关闭联网（%s），本条跳过触发词搜索"

@@ -202,6 +202,115 @@ class GrokSearchTests(unittest.TestCase):
         self.assertFalse(self.meta["ok"])
 
 
+class HttpApiSearchTests(unittest.TestCase):
+    def setUp(self):
+        self.main = {"id": "main", "api": "https://main.org", "key": "main-key"}
+        self.ds = {"id": "ds", "search": "deepseek", "api": "https://ds.org/v1/chat/completions",
+                   "key": "ds-key"}
+        self.grok = {"id": "g", "search": "grok", "api": "https://chat.org", "key": "g-key",
+                     "model": "chat-model"}
+        self.conf = {"provider": "http:main", "http_apis": [self.main, self.ds, self.grok],
+                     "search_provider": "off", "search_base": "https://global.org",
+                     "search_auth": "header:Authorization=Bearer global-key", "grok_model": "global"}
+        self.hit = {"title": "天气", "url": "https://a.org", "summary": "晴"}
+        self.meta = {}
+        for name in ("_http_open", "_usage_search", "log"):
+            mocked = patch.object(br, name)
+            setattr(self, name, mocked.start())
+            self.addCleanup(mocked.stop)
+        self.response = self._http_open.return_value.__enter__.return_value
+        self.response.status = 200
+
+    def search(self, *responses):
+        self.response.read.side_effect = [
+            r if isinstance(r, Exception) else json.dumps(r).encode() for r in responses]
+        return br.web_search(" 天气 ", self.conf, count=2, meta=self.meta)
+
+    def requests(self):
+        return [call.args[0] for call in self._http_open.call_args_list]
+
+    def test_runtime_normalization_and_grok_defaults(self):
+        apis = [dict(self.grok, search=" GroK ", model=" "),
+                dict(self.grok, id="second", model=" chat-model "),
+                dict(self.grok, id="third", search_model=" custom ",
+                     search_base=" https://proxy.org/responses/ ")]
+        with tempfile.TemporaryDirectory() as base, patch.dict(br._llm, clear=True):
+            br.set_llm("", "", "", http_apis=json.dumps(apis), search_model="rewrite")
+            self.conf = br._llm_settings(base)
+        self.assertEqual(self.conf["search_model"], "rewrite")
+        data = {"output": [{"type": "message", "content": [{"type": "output_text", "text": "晴"}]}],
+                "citations": [self.hit["url"]]}
+        self.assertEqual(self.search({"output": []}, {"output": []}, data), [self.hit])
+        a, b, c = self.requests()
+        self.assertEqual([a.full_url, b.full_url, c.full_url],
+                         [br._GROK_URL, br._GROK_URL, "https://proxy.org/responses/"])
+        self.assertEqual([json.loads(r.data)["model"] for r in (a, b, c)],
+                         ["grok-4.7", "chat-model", "custom"])
+
+    def test_empty_then_grok_uses_own_key_and_stops(self):
+        self.conf["search_provider"] = "custom"
+        self.grok.update(search_base="https://g.org/responses", search_model="search-model")
+        self.conf["http_apis"].append(dict(self.ds, id="last"))
+        data = {"output": [{"type": "web_search_call", "results": [self.hit]}]}
+        self.assertEqual(self.search({"results": []}, data), [self.hit])
+        ds, grok = self.requests()
+        self.assertEqual(ds.full_url, "https://ds.org/v1/tools/search")
+        self.assertEqual(ds.get_header("Authorization"), "Bearer ds-key")
+        self.assertEqual(json.loads(ds.data), {"query": "天气", "count": 2, "need_content": True})
+        self.assertEqual(grok.full_url, "https://g.org/responses")
+        self.assertEqual(grok.get_header("Authorization"), "Bearer g-key")
+        self.assertEqual(json.loads(grok.data), {
+            "model": "search-model", "input": "天气", "tools": [{"type": "web_search"}],
+            "tool_choice": "required", "store": False})
+        self.assertEqual(self._usage_search.call_count, 2)
+        self.assertTrue(self.meta["ok"])
+
+    def test_missing_key_then_failure_then_deepseek(self):
+        self.conf["http_apis"] = [dict(self.grok, id="missing", key=""), self.grok, self.ds]
+        self.assertTrue(br._search_available(dict(self.conf, search_provider="deepseek")))
+        self.assertEqual(self.search(TimeoutError(), {"results": [self.hit]}), [self.hit])
+        self.assertEqual([r.get_header("Authorization") for r in self.requests()],
+                         ["Bearer g-key", "Bearer ds-key"])
+        self.assertTrue(self.meta["ok"])
+
+    def test_all_failed_or_empty_then_global_custom(self):
+        self.conf.update(search_provider="custom", search_fields="data[].label,href,detail")
+        data = {"data": [{"label": "天气", "href": "https://a.org", "detail": "晴"}]}
+        self.assertEqual(self.search(TimeoutError(), {"output": []}, data), [self.hit])
+        ds, grok, custom = self.requests()
+        self.assertEqual(custom.get_method(), "GET")
+        self.assertTrue(custom.full_url.startswith("https://global.org?q="))
+        self.assertEqual(custom.get_header("Authorization"), "Bearer global-key")
+        logs = " ".join(c.args[0] for c in self.log.call_args_list)
+        for term in ("http:ds", "TimeoutError", "http:g", "命中 0 条", "回退到全局", "custom"):
+            self.assertIn(term, logs)
+        for secret in ("ds-key", "g-key", "global-key"):
+            self.assertNotIn(secret, logs)
+
+    def test_no_enabled_entry_uses_global_deepseek(self):
+        self.ds["search"] = "invalid"
+        self.grok["search"] = ""
+        self.conf["search_provider"] = "deepseek"
+        self.assertEqual(self.search({"results": [self.hit]}), [self.hit])
+        req, = self.requests()
+        self.assertEqual(req.full_url, "https://main.org/v1/tools/search")
+        self.assertEqual(req.get_header("Authorization"), "Bearer main-key")
+
+    def test_no_hits_distinguishes_failure_and_empty_with_global_off(self):
+        self.assertEqual(self.search({"error": "bad"}, {"status": "failed", "output": []}), [])
+        self.assertFalse(self.meta["ok"])
+        self.assertEqual(self.search({"results": []}, TimeoutError()), [])
+        self.assertTrue(self.meta["ok"])
+        self.assertEqual(self._usage_search.call_count, 4)
+
+    def test_disabled_http_skips_entries_and_preserves_independent_global_grok(self):
+        self.conf.update(enabled_http=False, search_provider="grok")
+        self.assertEqual(self.search({"output": []}), [])
+        req, = self.requests()
+        self.assertEqual(req.get_header("Authorization"), "Bearer global-key")
+        self.assertEqual(json.loads(req.data)["model"], "global")
+
+
 class LocalToolsTests(unittest.TestCase):
     def reply(self, config, text, images=None, answers=("收到啦",)):
         with tempfile.TemporaryDirectory() as base, patch.object(br, "_base_dir", base), \

@@ -10,7 +10,8 @@ import java.util.Locale
 /**
  * 一组 HTTP OpenAI 兼容 API 配置（全局多套并存）。
  *
- * 元数据（id / name / api / model）存 prefs("http_apis") 与 localbot/llm.json("http_apis")；
+ * 元数据（id / name / api / model / search / search_base / search_model）存
+ * prefs("http_apis") 与 localbot/llm.json("http_apis")；
  * API Key **绝不落 llm.json**，按 id 存 SecureStore/prefs 加密键 "http_api_key_<id>"。
  */
 data class HttpApiConfig(
@@ -18,12 +19,21 @@ data class HttpApiConfig(
     val name: String,
     val api: String,
     val model: String,
+    /** 联网搜索模式：""（关闭）| "deepseek" | "grok" */
+    val search: String = BotStore.HTTP_SEARCH_OFF,
+    /** Grok 联网搜索地址（可选，默认 https://api.grok.com/v1/responses） */
+    val searchBase: String = "",
+    /** Grok 联网搜索模型（可选，默认取本条 model，再默认 grok-4.7） */
+    val searchModel: String = "",
 ) {
     fun toPublicJson(): JSONObject = JSONObject()
         .put("id", id)
         .put("name", name)
         .put("api", api)
         .put("model", model)
+        .put("search", BotStore.normalizeHttpApiSearch(search))
+        .put("search_base", searchBase.trim())
+        .put("search_model", searchModel.trim())
 }
 
 /**
@@ -515,6 +525,18 @@ object BotStore {
     /** prefs 里保存 HTTP API 配置数组的键名（不含 key）。 */
     const val KEY_HTTP_APIS = "http_apis"
 
+    /** 单条 HTTP API 配置的联网搜索取值：""（关闭）| "deepseek" | "grok"。 */
+    const val HTTP_SEARCH_OFF = ""
+    const val HTTP_SEARCH_DEEPSEEK = "deepseek"
+    const val HTTP_SEARCH_GROK = "grok"
+
+    /** 归一化单条 HTTP API 的联网搜索模式，非法或缺失统一为 ""（关闭）。 */
+    fun normalizeHttpApiSearch(raw: String?): String = when (raw?.trim()?.lowercase(Locale.US)) {
+        HTTP_SEARCH_DEEPSEEK -> HTTP_SEARCH_DEEPSEEK
+        HTTP_SEARCH_GROK -> HTTP_SEARCH_GROK
+        else -> HTTP_SEARCH_OFF
+    }
+
     /** 一次性旧配置（单套 api/key/model → http_apis）迁移及遮罩动画完成标记。 */
     const val KEY_HTTP_APIS_MIGRATED = "http_apis_migration_v1_done"
 
@@ -660,7 +682,20 @@ object BotStore {
             val name = o.optString("name", "").trim().ifBlank { defaultHttpApiName(id) }
             val api = o.optString("api", "").trim()
             val model = o.optString("model", "").trim()
-            out.add(HttpApiConfig(id = id, name = name, api = api, model = model))
+            val search = normalizeHttpApiSearch(o.optString("search", ""))
+            val searchBase = o.optString("search_base", "").trim()
+            val searchModel = o.optString("search_model", "").trim()
+            out.add(
+                HttpApiConfig(
+                    id = id,
+                    name = name,
+                    api = api,
+                    model = model,
+                    search = search,
+                    searchBase = searchBase,
+                    searchModel = searchModel,
+                )
+            )
         }
         return out
     }
@@ -1025,6 +1060,9 @@ object BotStore {
                 name = item.name.trim().ifBlank { defaultHttpApiName(id) },
                 api = item.api.trim(),
                 model = item.model.trim(),
+                search = normalizeHttpApiSearch(item.search),
+                searchBase = item.searchBase.trim(),
+                searchModel = item.searchModel.trim(),
             )
         }
         val validIds = clean.map { it.id }.toSet()
@@ -1108,6 +1146,9 @@ object BotStore {
             name = item.name.trim().ifBlank { defaultHttpApiName(id) },
             api = item.api.trim(),
             model = item.model.trim(),
+            search = normalizeHttpApiSearch(item.search),
+            searchBase = item.searchBase.trim(),
+            searchModel = item.searchModel.trim(),
         )
         val idx = current.indexOfFirst { it.id == id }
         val prev = if (idx >= 0) current[idx] else null
@@ -1179,11 +1220,7 @@ object BotStore {
         val arr = JSONArray()
         apis.forEach { item ->
             arr.put(
-                JSONObject()
-                    .put("id", item.id)
-                    .put("name", item.name)
-                    .put("api", item.api)
-                    .put("model", item.model)
+                item.toPublicJson()
                     .put("key", readHttpApiKey(ctx, item.id, item.api))
             )
         }

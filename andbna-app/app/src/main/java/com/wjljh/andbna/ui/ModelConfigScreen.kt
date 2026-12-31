@@ -661,9 +661,14 @@ fun ModelConfigScreen(
                             }
                             val modelPart = item.model.ifBlank { "未填模型" }
                             val apiPart = item.api.ifBlank { "未填地址" }
+                            val searchSuffix = when (BotStore.normalizeHttpApiSearch(item.search)) {
+                                BotStore.HTTP_SEARCH_DEEPSEEK -> " · 联网:DeepSeek"
+                                BotStore.HTTP_SEARCH_GROK -> " · 联网:Grok"
+                                else -> ""
+                            }
                             PrefArrowRow(
                                 title = item.name,
-                                summary = "$modelPart · $apiPart$keySuffix",
+                                summary = "$modelPart · $apiPart$searchSuffix$keySuffix",
                                 onClick = { openHttpEdit(item.id) },
                             )
                         }
@@ -1072,7 +1077,7 @@ fun ModelConfigScreen(
                     )
                 }
 
-                // ⑥ 联网搜索
+                // ⑥ 联网搜索（兜底搜索源）
                 PrefSection(title = "联网搜索") {
                     PrefSwitchRow(
                         title = "联网搜索",
@@ -1082,8 +1087,11 @@ fun ModelConfigScreen(
                         checked = webOn,
                         onCheckedChange = { webOn = it },
                     )
+                    PrefNote(
+                        text = "多个 HTTP API 配置里开启了联网搜索时，会按它们在列表里的顺序优先尝试；均未开启时使用下方兜底搜索源。",
+                    )
                     PrefDropdownRow(
-                        title = "搜索服务",
+                        title = "兜底搜索服务",
                         summary = providerLabel(searchProvider) +
                             if (searchProvider == "deepseek") " · 用当前 HTTP API Key 调 /v1/tools"
                             else if (searchProvider == "grok") " · " + grokBase.ifBlank { BotStore.DEFAULT_GROK_BASE }
@@ -1093,7 +1101,7 @@ fun ModelConfigScreen(
                         selectedIndex = PROVIDERS.indexOf(searchProvider).coerceAtLeast(0),
                         onSelectedIndexChange = { i ->
                             searchProvider = PROVIDERS[i]
-                            AppToast.show("搜索服务已选「" + PROVIDER_LABELS[i] + "」，点保存才落盘")
+                            AppToast.show("兜底搜索服务已选「" + PROVIDER_LABELS[i] + "」，点保存才落盘")
                         },
                     )
                     if (searchProvider == "grok") {
@@ -1232,7 +1240,7 @@ fun ModelConfigScreen(
 
 /**
  * 新建 / 编辑单个 HTTP API 配置界面：
- * 只有 4 个字段（名字 / 接口地址 / API Key / 模型）+「读取模型」按钮 +「保存」（编辑态另带「删除」）。
+ * 名字 / 接口地址 / API Key / 模型 +「读取模型」+「联网搜索」+「保存」（编辑态另带「删除」）。
  */
 @Composable
 private fun HttpApiEditScreen(
@@ -1256,6 +1264,9 @@ private fun HttpApiEditScreen(
     var key by remember(editId) { mutableStateOf("") }
     var keyBroken by remember(editId) { mutableStateOf(false) }
     var model by remember(editId) { mutableStateOf("") }
+    var search by remember(editId) { mutableStateOf(BotStore.HTTP_SEARCH_OFF) }
+    var searchBase by remember(editId) { mutableStateOf(BotStore.DEFAULT_GROK_BASE) }
+    var searchModel by remember(editId) { mutableStateOf(BotStore.DEFAULT_GROK_MODEL) }
     var loaded by remember(editId) { mutableStateOf(false) }
     var saving by remember(editId) { mutableStateOf(false) }
 
@@ -1291,6 +1302,9 @@ private fun HttpApiEditScreen(
         name = init.first.name
         api = init.first.api
         model = init.first.model
+        search = BotStore.normalizeHttpApiSearch(init.first.search)
+        searchBase = init.first.searchBase.ifBlank { BotStore.DEFAULT_GROK_BASE }
+        searchModel = init.first.searchModel.ifBlank { BotStore.DEFAULT_GROK_MODEL }
         key = init.second.plain
         keyBroken = init.second.broken
         loaded = true
@@ -1322,6 +1336,17 @@ private fun HttpApiEditScreen(
         val cleanApi = api.trim()
         val cleanKey = key.trim()
         val cleanModel = model.trim()
+        val cleanSearch = BotStore.normalizeHttpApiSearch(search)
+        val cleanSearchBase = if (cleanSearch == BotStore.HTTP_SEARCH_GROK) {
+            searchBase.trim().ifBlank { BotStore.DEFAULT_GROK_BASE }
+        } else {
+            ""
+        }
+        val cleanSearchModel = if (cleanSearch == BotStore.HTTP_SEARCH_GROK) {
+            searchModel.trim().ifBlank { BotStore.DEFAULT_GROK_MODEL }
+        } else {
+            ""
+        }
         if (cleanName.isBlank()) {
             AppToast.show("请填写配置名称")
             return
@@ -1341,6 +1366,9 @@ private fun HttpApiEditScreen(
                             name = cleanName,
                             api = cleanApi,
                             model = cleanModel.ifBlank { "deepseek-chat" },
+                            search = cleanSearch,
+                            searchBase = cleanSearchBase,
+                            searchModel = cleanSearchModel,
                         ),
                         key = cleanKey,
                     )
@@ -1467,6 +1495,47 @@ private fun HttpApiEditScreen(
                     )
                 }
             }
+        }
+
+        PrefSection(title = "联网搜索") {
+            PrefDropdownRow(
+                title = "搜索方式",
+                summary = when (search) {
+                    BotStore.HTTP_SEARCH_DEEPSEEK -> "DeepSeek 官方 · 用当前接口地址与 API Key 调 /v1/tools/search"
+                    BotStore.HTTP_SEARCH_GROK -> "Grok · " + searchBase.trim().ifBlank { BotStore.DEFAULT_GROK_BASE }
+                    else -> "关闭 · 该配置不用于联网搜索"
+                },
+                items = HTTP_SEARCH_LABELS,
+                selectedIndex = HTTP_SEARCH_MODES.indexOf(search).coerceAtLeast(0),
+                onSelectedIndexChange = { i ->
+                    val next = HTTP_SEARCH_MODES.getOrElse(i) { BotStore.HTTP_SEARCH_OFF }
+                    search = next
+                    if (next == BotStore.HTTP_SEARCH_GROK) {
+                        if (searchBase.isBlank()) searchBase = BotStore.DEFAULT_GROK_BASE
+                        if (searchModel.isBlank()) searchModel = BotStore.DEFAULT_GROK_MODEL
+                    }
+                },
+            )
+            if (search == BotStore.HTTP_SEARCH_GROK) {
+                PrefCardContent {
+                    PanelEllipsisField(
+                        value = searchBase,
+                        onValueChange = { searchBase = it },
+                        hint = BotStore.DEFAULT_GROK_BASE,
+                        label = "搜索地址",
+                    )
+                    PanelEllipsisField(
+                        value = searchModel,
+                        onValueChange = { searchModel = it },
+                        hint = BotStore.DEFAULT_GROK_MODEL,
+                        label = "搜索模型",
+                        mono = false,
+                    )
+                }
+            }
+            PrefNote(
+                text = "开启后使用本条配置的 API Key 发起联网搜索；多条配置开启时按列表顺序依次尝试。",
+            )
         }
 
         PanelPillRow {
@@ -1729,6 +1798,12 @@ private fun probeLocalSourceStatus(provider: String): String {
 }
 
 private const val GROK_AUTH_PREFIX = "header:Authorization=Bearer "
+private val HTTP_SEARCH_MODES = listOf(
+    BotStore.HTTP_SEARCH_OFF,
+    BotStore.HTTP_SEARCH_DEEPSEEK,
+    BotStore.HTTP_SEARCH_GROK,
+)
+private val HTTP_SEARCH_LABELS = listOf("关闭", "DeepSeek 官方", "Grok")
 private val PROVIDERS = listOf("deepseek", "grok", "searxng", "custom", "off")
 private val PROVIDER_LABELS = listOf(
     "DeepSeek 官方", "Grok", "SearXNG 自建", "自定义 JSON 接口", "关闭，不联网",
