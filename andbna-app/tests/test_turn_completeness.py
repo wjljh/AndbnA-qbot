@@ -7,14 +7,18 @@
   1) _parse_turn_complete：YES/NO/中文/不可解析/裸 0-1 不误判
   2) 同人连发两条只回一次，且模型入参包含两条内容；同一批静默期到期只判一次
   3) 同人连发三条（间隔 1s）只调一次完整度判断
-  4) 判断 NO 后无人继续发 → 60 秒硬上限到期仍回复（只判一次，不空转）
-  5) 判断 NO 后同人一直每隔 2 秒继续发 → 60 秒硬上限仍硬生效并回复
+  4) 判断 NO 后无人继续发 → 判未说完后短静默窗口（8s）到期即回复，不再傻等 60 秒（只判一次）
+  5) 判断 NO 后同人一直每隔 2 秒继续发 → 硬上限仍硬生效并回复
   6) 判断 NO 后同人补充第二句 → 重置静默窗口再判 YES 即刻回复（含两句）
-  7) 判断返回不可解析 / 抛异常 → 按「说完」处理并回复，不抛异常
+  7) 判断返回不可解析 / 抛异常 / 超时 → 按「说完」处理并回复，不抛异常
   8) 不同发送者各自独立攒批、互不干扰
   9) multi_reply_enabled=False（开关关闭）→ 单条、不注入分段提示、不解析 <split>、零间隔
  10) multi_reply_enabled=True（默认开）→ 拆成 2~3 条连发，间隔严格落在 1~2 秒（打桩时钟验证），
      超过 3 段钳制为最多 3 条，模型不拆则单条且零间隔，每段独立走 sanitize_reply / _clean_reply
+ 14) 判 NO 后同人续发纯图片 → 不命中旧 NO 缓存，重新判完即回
+ 15) 完整度判断模型超时 → 按「说完」处理不干等
+ 16) _gated_turn 排除发言方（含跨 gid 发件箱反查的「其他bot」）避免总模型点回自己造成丢轮
+ 17) 直接 @ 本 bot 不被 _group_busy / _reply_delay 抢先误杀
 """
 import asyncio
 import json
@@ -171,9 +175,12 @@ def reset(**llm_over):
     STATE["reply_fn"] = lambda msgs: "收到啦。"
     br._base_dir = BASE
     br._turn_batches.clear()
+    br._turn_verdicts.clear()
     br._turn_clock = CLOCK.now
     br._turn_wait_fn = CLOCK.wait
     br._TURN_SILENCE_SEC = 2.5
+    br._TURN_NO_WAIT_SEC = 8.0
+    br._TURN_JUDGE_TIMEOUT = 8.0
     br._TURN_SKIP_ON_AT = False   # 本文件测攒批；@ 直回的新行为见文件末尾 13
     br._TURN_MAX_WAIT_SEC = 60.0
     br._multi_sleep = CLOCK.multi_sleep
@@ -256,18 +263,18 @@ def main():
           all(s in u3 for s in ("我刚买了", "一把机械键盘", "敲起来声音真好听")),
           "judge=%d posts=%d t=%.1f" % (len(JUDGE_CALLS), len(API.sent), CLOCK.now()))
 
-    # ── 4. 判断 NO 后无人继续发 → 60 秒硬上限到期仍回复 ────────────
+    # ── 4. 判断 NO 后无人继续发 → 静默 8s 无补充即回复（不再傻等 60s）──
     reset()
     STATE["judge_fn"] = lambda p: "NO"
     m4 = FakeMsg("t4_1", "我跟你说个事", oid="user_C", mentions=at_me())
     asyncio.run(br._handle_group(APPID, BOT, m4, "群@"))
-    check("4a 判 NO 后等满 60 秒硬上限 → 仍回复",
-          len(API.sent) == 1 and abs(CLOCK.now() - 60.0) < 1e-6,
+    check("4a 判 NO 后无人续发 → 静默 8s 到期（t=10.5s）即回复，不等 60s",
+          len(API.sent) == 1 and abs(CLOCK.now() - 10.5) < 1e-6,
           "posts=%d clock=%.2f" % (len(API.sent), CLOCK.now()))
     check("4b 无人续发期间不反复空转调模型（只判 1 次）",
           len(JUDGE_CALLS) == 1, "judge_calls=%d" % len(JUDGE_CALLS))
-    check("4c 日志记录达到 60 秒上限",
-          any("达到 60 秒上限" in x for x in logs()), logs()[-3:])
+    check("4c 日志记录判未说完后静默无补充按说完处理",
+          any("判未说完后静默" in x for x in logs()), logs()[-4:])
 
     # ── 5. 有人每隔 2 秒一直发 → 60 秒硬上限仍硬生效，绝不永不回复 ──
     reset()
@@ -404,6 +411,98 @@ def main():
     check("13a 被 @ 直接回：不调完整度判断、不等静默",
           len(API.sent) == 1 and len(JUDGE_CALLS) == 0,
           "posts=%d judge=%d" % (len(API.sent), len(JUDGE_CALLS)))
+
+    # ── 14. 判 NO 后同人续发纯图 → 不命中旧 NO 缓存，重新判 YES 即回 ─
+    reset()
+    v14 = iter(["NO", "YES"])
+    STATE["judge_fn"] = lambda p: next(v14, "YES")
+    m14_1 = FakeMsg("t14_1", "因为我关了", oid="user_img", mentions=at_me())
+    m14_2 = FakeMsg("t14_2", "", oid="user_img")
+    m14_2.attachments = [{"url": "http://127.0.0.1:9/a.png", "content_type": "image/png", "filename": "a.png"}]
+    CLOCK.at(5.0, lambda: br._handle_group(APPID, BOT, m14_2, "群消息(新事件)"))
+    asyncio.run(br._handle_group(APPID, BOT, m14_1, "群@"))
+    check("14a 续发纯图片不命中旧 NO 缓存：二次判定且带上图片占位、7.5s 即回",
+          len(API.sent) == 1 and len(JUDGE_CALLS) == 2
+          and abs(CLOCK.now() - 7.5) < 1e-6
+          and "发了一张图片" in JUDGE_CALLS[1][1],
+          "posts=%d judge=%d clock=%.2f p2=%r" % (
+              len(API.sent), len(JUDGE_CALLS), CLOCK.now(),
+              JUDGE_CALLS[1][1][-50:] if len(JUDGE_CALLS) > 1 else ""))
+
+    # ── 15. 完整度判断模型超时 → 按「说完」处理，不卡死 ───────────
+    reset()
+    import time as _time
+    br._TURN_JUDGE_TIMEOUT = 0.05
+    def slow_judge(p):
+        _time.sleep(0.2)
+        return "NO"
+    STATE["judge_fn"] = slow_judge
+    asyncio.run(br._handle_group(APPID, BOT, FakeMsg("t15_1", "慢判定测试", oid="user_to", mentions=at_me()), "群@"))
+    check("15a 完整度判断超时按说完处理且立刻回复",
+          len(API.sent) == 1 and abs(CLOCK.now() - 2.5) < 1e-6
+          and any("完整度判断超时" in x for x in logs()),
+          "posts=%d clock=%.2f logs=%s" % (len(API.sent), CLOCK.now(), logs()[-4:]))
+
+    # ── 16. _gated_turn 排除刚发这条消息的本机 bot（含发件箱反查）──
+    reset(gate_enabled=True)
+    bot2 = os.path.join(BASE, "bot_turn_2")
+    os.makedirs(bot2, exist_ok=True)
+    with open(os.path.join(bot2, "persona_name.txt"), "w", encoding="utf-8") as f:
+        f.write("龙娘\n")
+    with open(os.path.join(TMP, "localbots.json"), "w", encoding="utf-8") as f:
+        json.dump([
+            {"appid": APPID, "name": "猫娘", "enabled": True},
+            {"appid": "bot_turn_2", "name": "龙娘", "enabled": True},
+        ], f, ensure_ascii=False)
+    br._bots[APPID] = {"appid": APPID, "alive": True, "gen": 1}
+    br._bots["bot_turn_2"] = {"appid": "bot_turn_2", "alive": True, "gen": 1}
+    br._roster_cache["stamp"] = None
+    br._autochat["on"] = True
+    br._gate_rec.clear()
+    # 模拟 bot_turn_2 刚发了这条消息（但跨 bot 收回来时 from_name 认不出，叫「其他bot」）
+    msg_from_other = "这下真是字面意义上的六倍消耗了"
+    br._note_sent("bot_turn_2", "other_gid_x", msg_from_other)
+    seen_cands = []
+    real_gate_decide = br._gate_decide
+
+    async def spy_gate_decide(aid, g, txt, gconf, roster, lv, gkey=None):
+        seen_cands.append([r["name"] for r in roster])
+        return {"action": "skip", "bot": "", "why": "test"}
+
+    br._gate_decide = spy_gate_decide
+    try:
+        m16 = FakeMsg("t16_1", msg_from_other, oid="unknown_bot_oid")
+        m16.author.bot = True
+        asyncio.run(br._gated_turn(
+            APPID, BOT, m16, GID, "其他bot", msg_from_other,
+            br._gate_conf(BASE), br._enabled_roster(BASE), "猫娘",
+        ))
+    finally:
+        br._gate_decide = real_gate_decide
+        br._bots.clear()
+        br._roster_cache["stamp"] = None
+    check("16a _gated_turn 通过发件箱反查剔除发言方，总模型候选只剩能接话的 bot",
+          seen_cands == [["猫娘"]], "seen_cands=%s" % (seen_cands,))
+
+    # ── 17. 直接 @ 本 bot 不被 _group_busy / _reply_delay 误杀 ───────
+    reset(gate_enabled=True, reply_delay_min_ms=0, reply_delay_max_ms=0)
+    br._TURN_SKIP_ON_AT = True
+    # 模拟另一只 bot 刚在 _reply 期间对同一去 @ 正文发过言（写进 _speech_mark）
+    real_reply17 = br._reply
+
+    async def busy_during_reply(aid, bdir, key, who, incoming, images=None, extra_sys=""):
+        br._speech_mark(br._session_key("吃什么"), "other_bot", "Gemini", "刚说完鱼片")
+        return "在纠结吃豆沙包还是奶黄包呢"
+
+    br._reply = busy_during_reply
+    try:
+        m17 = FakeMsg("t17_1", "吃什么", oid="user_at_busy", mentions=at_me())
+        asyncio.run(br._handle_group(APPID, BOT, m17, "群@"))
+    finally:
+        br._reply = real_reply17
+    check("17a 直接 @ 本 bot 即使同文 3s 内有别家发言也不被群级互斥误杀",
+          len(API.sent) == 1 and "豆沙包" in API.sent[0].get("content", ""),
+          "sent=%s" % [s.get("content") for s in API.sent])
 
     shutil.rmtree(TMP, ignore_errors=True)
     ok = sum(1 for _n, c, _d in RESULTS if c)

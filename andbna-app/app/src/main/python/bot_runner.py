@@ -2333,14 +2333,17 @@ async def _should_reply(conf, text, level="", appid=""):
 # 同群同发送者收到消息后不立刻回复：先起一个短静默窗口（_TURN_SILENCE_SEC），
 # 窗口内同人继续补充就重置静默窗口、不重复调模型；窗口到期才把该发送者本批最近 N 条
 # 交给主模型（判断槽位）判「是否已经把话说完（YES/NO）」：
-#   · YES / 不可解析 / 失败 → 判定说完，把拼接后的完整内容送入后续回复流程
-#   · NO → 继续等待新消息补充，但受 _TURN_MAX_WAIT_SEC (60s) 硬上限约束（从首条起算），
-#          超时一律按「说完」处理，绝不因持续补充或长期静默而永不回复。
+#   · YES / 不可解析 / 超时 / 失败 → 判定说完，把拼接后的完整内容送入后续回复流程
+#   · NO → 继续等短静默窗口（_TURN_NO_WAIT_SEC，默认 8s）看对方是否真的在补充；
+#          静默期满无人续发立刻按「说完」处理，不再傻等 60 秒；
+#          若持续补充，仍受 _TURN_MAX_WAIT_SEC (30s) 硬上限约束（从首条起算），绝不永不回复。
 # 其它人插话按 (appid, gid, sender) 独立计数，互不干扰。
 
 _TURN_SILENCE_SEC = 2.5     # 短静默窗口（秒）
 _TURN_SKIP_ON_AT = True      # 被 @ 是明确找本 bot：跳过攒批/完整度判断直接回
-_TURN_MAX_WAIT_SEC = 60.0   # 单批最长等待硬上限（秒，从首条消息起算）
+_TURN_NO_WAIT_SEC = 8.0     # 判 NO（还没说完）后最多再等几秒静默无补充，超时即按说完处理
+_TURN_MAX_WAIT_SEC = 30.0   # 单批最长等待硬上限（秒，从首条消息起算）
+_TURN_JUDGE_TIMEOUT = 8.0   # 完整度判断单次模型调用超时（秒，超时按说完，避免单只 bot 滞后脱节）
 _TURN_RECENT_MAX = 8        # 交给判断模型的该发送者最近 N 条消息上限
 
 _TURN_BASIS = (
@@ -2372,8 +2375,8 @@ _turn_wait_fn = None        # 可选测试钩子：async def(ev, timeout) -> boo
 # 同一条消息会被同群每个 bot 各收一次：完整度判断（判定模型调用）只让先到的跑一次，
 # 其余复用结果，否则 N 只 bot 就是 N 倍模型调用。
 _TURN_VERDICT_TTL = 30.0
-_TURN_VERDICT_WAIT = 8.0
-_turn_verdicts = {}         # (正文哈希, 30 秒桶) -> {"done","val","ev","ts"}
+_TURN_VERDICT_WAIT = 10.0
+_turn_verdicts = {}         # (正文哈希, 条数, 30 秒桶) -> {"done","val","ev","ts"}
 
 
 def _turn_verdict_claim(key):
@@ -2432,10 +2435,20 @@ def _parse_turn_complete(raw):
     return None
 
 
+def _turn_item_text(item):
+    """攒批条目转给完整度判断的可见文本：纯图消息补占位，避免续发图片命中旧 NO 缓存。"""
+    s = str((item or {}).get("body") or (item or {}).get("text") or "").strip()
+    if s:
+        return s
+    if _attachments_of((item or {}).get("message")):
+        return "（发了一张图片）"
+    return ""
+
+
 async def _turn_is_complete(appid, conf, messages):
     """请判定模型判断该发送者是否已经把话说完。
 
-    无法判断（无配置 / 返回不可解析 / 异常）一律按 True（说完）处理，绝不抛异常。
+    无法判断（无配置 / 超时 / 返回不可解析 / 异常）一律按 True（说完）处理，绝不抛异常。
     """
     jconf = _slot_conf(conf, "judge")
     if not jconf:
@@ -2445,9 +2458,13 @@ async def _turn_is_complete(appid, conf, messages):
         tok_tc = _in_turn_check.set(True)
         tok_ua = _usage_appid.set(appid)
         try:
-            raw = await asyncio.to_thread(
+            call_coro = asyncio.to_thread(
                 _call_llm_sync, jconf, [{"role": "user", "content": prompt}], 60, 0.1,
             )
+            if _TURN_JUDGE_TIMEOUT and _TURN_JUDGE_TIMEOUT > 0:
+                raw = await asyncio.wait_for(call_coro, timeout=_TURN_JUDGE_TIMEOUT)
+            else:
+                raw = await call_coro
         finally:
             _usage_appid.reset(tok_ua)
             _in_turn_check.reset(tok_tc)
@@ -2461,6 +2478,10 @@ async def _turn_is_complete(appid, conf, messages):
             % (jconf["model"], brief, "已说完" if verdict else "还没说完", len(messages or [])),
             appid, cat="判定", lv="detail")
         return verdict
+    except asyncio.TimeoutError:
+        log("完整度判断超时（%.0f 秒，按「说完」处理）" % float(_TURN_JUDGE_TIMEOUT or 0),
+            appid, cat="判定", lv="detail")
+        return True
     except Exception as e:
         log("完整度判断失败（按「说完」处理）：%r" % e, appid, cat="判定", lv="detail")
         return True
@@ -2542,6 +2563,7 @@ async def _turn_collect(appid, gid, sender_key, item, conf):
         return [], False
 
     judged_count = 0
+    no_deadline = None
     try:
         while True:
             now = _turn_clock()
@@ -2563,8 +2585,10 @@ async def _turn_collect(appid, gid, sender_key, item, conf):
                     if wait_s > 0:
                         batch["ev"].clear()
                 else:
-                    wait_s = hard_rem
-                    batch["ev"].clear()
+                    no_rem = hard_rem if no_deadline is None else max(0.0, no_deadline - now)
+                    wait_s = min(hard_rem, no_rem)
+                    if wait_s > 0:
+                        batch["ev"].clear()
 
             if need_judge:
                 if wait_s > 0:
@@ -2583,8 +2607,8 @@ async def _turn_collect(appid, gid, sender_key, item, conf):
                         continue
                     snap_items = list(batch["items"])
                 snap_len = len(snap_items)
-                recent = [(x["body"] or x["text"]) for x in snap_items[-_TURN_RECENT_MAX:]]
-                vkey = (_text_hash(chr(10).join(recent)), int(time.time() // 30))
+                recent = [_turn_item_text(x) for x in snap_items[-_TURN_RECENT_MAX:]]
+                vkey = (_text_hash(chr(10).join(recent)), snap_len, int(time.time() // 30))
                 vrec, vowner = _turn_verdict_claim(vkey)
                 if vowner:
                     try:
@@ -2608,11 +2632,30 @@ async def _turn_collect(appid, gid, sender_key, item, conf):
                     continue
                 if complete:
                     break
-                log("完整度判断：对方还没说完，继续等待（已攒 %d 条，剩 %.0f 秒硬上限）"
-                    % (snap_len, max(0.0, _TURN_MAX_WAIT_SEC - (_turn_clock() - batch["first_ts"]))),
+                now3 = _turn_clock()
+                no_deadline = now3 + float(_TURN_NO_WAIT_SEC)
+                rem_show = min(float(_TURN_NO_WAIT_SEC),
+                               max(0.0, _TURN_MAX_WAIT_SEC - (now3 - batch["first_ts"])))
+                log("完整度判断：对方还没说完，继续等待（已攒 %d 条，最多再等 %.0f 秒静默）"
+                    % (snap_len, rem_show),
                     appid, cat="判定", lv="detail")
             else:
-                await _turn_wait(batch["ev"], wait_s)
+                if wait_s > 0:
+                    woken = await _turn_wait(batch["ev"], wait_s)
+                else:
+                    woken = False
+                if not woken:
+                    with _turn_lock:
+                        cur_cnt = len(batch["items"])
+                        done_no_wait = cur_cnt == judged_count
+                    if done_no_wait:
+                        if (_turn_clock() - batch["first_ts"]) >= _TURN_MAX_WAIT_SEC:
+                            log("完整度判断：达到 %d 秒上限，按「说完」处理（共 %d 条）"
+                                % (int(_TURN_MAX_WAIT_SEC), cur_cnt), appid, cat="判定", lv="detail")
+                        else:
+                            log("完整度判断：判未说完后静默 %.0f 秒无补充，按「说完」处理（共 %d 条）"
+                                % (float(_TURN_NO_WAIT_SEC), cur_cnt), appid, cat="判定", lv="detail")
+                        break
     finally:
         with _turn_lock:
             batch["done"] = True
@@ -10187,6 +10230,19 @@ def _is_echo(appid, gid, text):
         return h in (_outbox.get((str(appid), str(gid or ""))) or [])
 
 
+def _outbox_sender_appid(text, exclude_appid=""):
+    """根据近期发件箱反查刚发出这条消息的本机 bot appid（跨 gid，不依赖 member_openid）。"""
+    if len(_norm_text(text)) < _ECHO_MIN_LEN:
+        return ""
+    h = _hash_text(text)
+    ex = str(exclude_appid or "")
+    with _gate_lock:
+        for (a, _g), box in _outbox.items():
+            if a and a != ex and box and h in box[-3:]:
+                return a
+    return ""
+
+
 # ── 闸 4 · 限流 + 熔断 ─────────────────────────────────────
 
 
@@ -11396,10 +11452,13 @@ async def _gate_decide(appid, gid, text, gconf, roster, level, gkey=None):
     return dec
 
 
+_direct_at_ctx = contextvars.ContextVar("andbna_direct_at", default=False)
+
+
 async def _reply_delay(appid, skey, gconf, entry=None):
     """被选中之后再等一会（per-bot 覆盖全局）。→ False = 期间别的 bot 抢先，放弃这次。
 
-    只有「gate_enabled 且本群 3 秒（延迟）内已有别的 bot 发言成功」才放弃；
+    只有「gate_enabled、非直接 @、且本群 3 秒（延迟）内已有别的 bot 发言成功」才放弃；
     没配模型（llm.json 缺 key/地址）时不延迟 —— 那种情况回的是连通测试文案，等 7 秒没意义。
     """
     if not (_llm_conf(_base_dir) if _base_dir else None):
@@ -11409,7 +11468,7 @@ async def _reply_delay(appid, skey, gconf, entry=None):
         return True
     t0 = time.time()
     await asyncio.sleep(random.randint(mn, mx) / 1000.0)
-    if gconf["gate_enabled"]:
+    if gconf["gate_enabled"] and not _direct_at_ctx.get():
         name, ago = _speech_after(skey, t0, appid)
         if name:
             log("延迟期间已被其它 bot 抢先，放弃（%s 在 %.1f 秒前发过）" % (name, ago), appid, cat="判定")
@@ -12436,18 +12495,24 @@ async def _post_group(api, appid, gid, mid, content="", markdown=None, at_names=
 
 
 async def _group_send(appid, botdir, message, gid, who, model_in, images=None,
-                      extra_sys="", closing=None, sticker_direct=False):
+                      extra_sys="", closing=None, sticker_direct=False, direct_at=False):
     """群回复的唯一出口：延迟 → 抢先检查 → 生成 → 群级互斥 → 发出去 → 记「刚说过」。
 
     closing = {"bot","target","minutes"} 时是 end_topic 的收尾：发出去之后给这对
     关系上静默、把该 bot 的句数清零。→ 发出去的纯文本；放弃 / 失败 → ""。
     sticker_direct：这一轮是用户主动找它（@ 了本 bot / 叫了名字）→ 表情跳过窗口与冷却。
+    direct_at：本条明确 @ 了本 bot → 不受跨 bot 抢先 / 群级互斥避让误杀。
     """
     gconf = _gate_conf(_base_dir)
     # 本轮的会话键：从**触发这一轮的那条消息正文**算（不是本 bot 自己的输出）。
     # 两个 bot 收到同一条消息算出来的是同一个键 —— 群级互斥因此才跨 bot 成立。
     skey = _session_key(getattr(message, "content", "") or "")
-    if not await _reply_delay(appid, skey, gconf, _my_entry(appid)):
+    dt_at = _direct_at_ctx.set(bool(direct_at))
+    try:
+        delay_ok = await _reply_delay(appid, skey, gconf, _my_entry(appid))
+    finally:
+        _direct_at_ctx.reset(dt_at)
+    if not delay_ok:
         return ""
     t0 = time.time()          # 本轮开始生成：群级互斥只看这之后别的 bot 的发言
     sent_plains = []
@@ -12483,7 +12548,8 @@ async def _group_send(appid, botdir, message, gid, who, model_in, images=None,
         # 群级互斥：总模型的决定是按「同一条消息」共享的（_gate_decide 的 8 秒窗口 key 带
         # 正文哈希），两条不同消息同时进来会各自被判 reply → 两个 bot 同时说话。
         # 所以在发送前再卡一道：本群这一轮已经有别的 bot 发出去了 → 本轮放弃。
-        busy_name, busy_ago = _group_busy(skey, appid, t0)
+        # 但用户明确 @ 了本 bot（direct_at=True）绝不因别的 bot 刚回过同文而被避让误杀。
+        busy_name, busy_ago = ("", 0.0) if direct_at else _group_busy(skey, appid, t0)
         if busy_name:
             log("不接：本群刚由 %s 发言过，避让" % busy_name, appid, cat="判定",
                 detail="群级互斥：本群 3 秒内已有 %s 发言，放弃（%.1f 秒前｜键=%s）"
@@ -12616,6 +12682,18 @@ async def _gated_turn(appid, botdir, message, gid, from_name, text, gconf, roste
     gc = _group_conf(botdir, gid)
     level, _n = _gate_level(gkey, gconf, _level_override(appid, roster))
     cand = _gate_candidates(_base_dir, gid, appid, gc)
+    # 本条消息的发言 bot 会跳过自己的回声，不可能接这条；从候选剔除，避免总模型点到它白丢一轮
+    if cand:
+        sender_appid = _outbox_sender_appid(text, exclude_appid=appid)
+        cand_eff = [
+            r for r in cand
+            if (not from_name or from_name == "其他bot" or r["name"] != from_name)
+            and (not sender_appid or r["appid"] != sender_appid)
+        ]
+        if not cand_eff:
+            log("跳过：上一条发言方以外无可用候选 bot", appid, cat="判定", lv="detail")
+            return
+        cand = cand_eff
     cand_names = set(r["name"] for r in cand)
     dec = await _gate_decide(appid, gid, text, gconf, cand, level, gkey=gkey)
     act = dec["action"]
@@ -17508,7 +17586,8 @@ async def _handle_group(appid, botdir, message, tag):
     tok_ctx = _UNTRUSTED_CTX.set(untrusted_ctx)
     try:
         await _group_send(appid, botdir, message, gid, "", model_in, images, extra_sys, closing,
-                          sticker_direct=(at_state == "yes") or name_call)
+                          sticker_direct=(at_state == "yes") or name_call,
+                          direct_at=(at_state == "yes"))
     finally:
         _UNTRUSTED_CTX.reset(tok_ctx)
 
