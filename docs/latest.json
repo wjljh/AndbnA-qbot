@@ -1,14 +1,1 @@
-{
-  "tag_name": "v3.0.3",
-  "name": "AndbnA 3.0.3",
-  "body": "# AndbnA 3.0.3\n\n> 这一版新增了 Grok 联网搜索，并修了定时问候、群公告设置和回复延迟的问题。\n\n## 新增\n\n### 联网搜索\n- 每个 HTTP API 配置都可以单独开启联网搜索，支持 DeepSeek 官方和 Grok；\n- 搜索时按 HTTP API 配置的顺序依次尝试，失败或没有结果会换下一个；\n- Grok 搜索可填搜索地址和搜索模型，默认 https://api.grok.com/v1/responses 与 grok-4.7；\n- 原有的全局搜索服务保留为兜底搜索源。\n\n## 修复\n\n### 回复延迟\n- 修复一条消息可能很久才回复、甚至要等别人再发一条跟机器人有关的消息才回的问题；\n- 修复总模型把回复交给刚说过话的机器人、导致这一轮没人回的问题；\n- 修复直接 @ 某个机器人时，可能因为别的机器人刚发过言而没回的问题。\n\n### 定时问候\n- 修复定时问候在部分群发送失败后会持续重试的问题；\n- 修复一个群发送失败会影响其它群的问题；\n- 修复新加入的群有时不被记为定时问候目标的问题。\n\n### 群公告\n- 群公告设置拆成两个开关：「允许 bot 看群公告」与「新人入群提醒看群公告」。\n",
-  "assets": [
-    {
-      "name": "AndbnA-3.0.3-release.apk",
-      "size": 17486147,
-      "browser_download_url": "https://github.com/wjljh/AndbnA-qbot/releases/download/v3.0.3/AndbnA-3.0.3-release.apk",
-      "sha256": "45cb0affe298a5293801e908f4b3673e1b513a701265b81af898c97c013c8a4a"
-    }
-  ],
-  "published_at": "2026-12-31T08:54:22Z"
-}
+{"assets":[{"browser_download_url":"https://github.com/wjljh/AndbnA-qbot/releases/download/v3.0.3/AndbnA-3.0.3-release.apk","name":"AndbnA-3.0.3-release.apk","size":17486147,"sha256":"45cb0affe298a5293801e908f4b3673e1b513a701265b81af898c97c013c8a4a"}],"body":"# AndbnA 3.0.3\n\n> 这一版新增了 Grok 联网搜索，并修了定时问候、群公告设置和回复延迟的问题。\n\n## 新增\n\n### 联网搜索\n- 每个 HTTP API 配置都可以单独开启联网搜索，支持 DeepSeek 官方和 Grok；\n- 搜索时按 HTTP API 配置的顺序依次尝试，失败或没有结果会换下一个；\n- Grok 搜索可填搜索地址和搜索模型，默认 https://api.grok.com/v1/responses 与 grok-4.7；\n- 原有的全局搜索服务保留为兜底搜索源。\n\n## 修复\n\n### 回复延迟\n- 修复一条消息可能很久才回复、甚至要等别人再发一条跟机器人有关的消息才回的问题；\n- 修复总模型把回复交给刚说过话的机器人、导致这一轮没人回的问题；\n- 修复直接 @ 某个机器人时，可能因为别的机器人刚发过言而没回的问题。\n\n### 定时问候\n- 修复定时问候在部分群发送失败后会持续重试的问题；\n- 修复一个群发送失败会影响其它群的问题；\n- 修复新加入的群有时不被记为定时问候目标的问题。\n\n### 群公告\n- 群公告设置拆成两个开关：「允许 bot 看群公告」与「新人入群提醒看群公告」。\n","name":"AndbnA 3.0.3","published_at":"2026-12-31T08:54:22Z","tag_name":"v3.0.3"}
