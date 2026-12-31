@@ -16,6 +16,7 @@ import java.util.Locale
  *  "keywords":["卖挂","开挂","外挂","挂机脚本","辅助脚本"],
  *  "steps":[{{"n":1,"mute_min":10}},{{"n":2,"mute_min":60}}],
  *  "kick_at":0,"warn_enabled":true,"recall_enabled":true,
+ *  "bot_kick_enabled":false,"announces":false,"announce_welcome_remind":false,
  *  "welcome":{{"enabled":false,"at":true,"text":""}}}}
  *
  * 三条约定：
@@ -74,8 +75,10 @@ object GroupAdmin {
         val recallEnabled: Boolean = true,
         /** bot 自主踢人：默认关。禁言不受它控制（常开）。 */
         val botKickEnabled: Boolean = false,
-        /** 让 bot 读群公告：默认关（与 Python 侧同一个键 announces）。 */
+        /** 允许 bot 看群公告：默认关（与 Python 侧同一个键 announces）。 */
         val announces: Boolean = false,
+        /** 新人入群提醒看群公告：默认关（与 Python 侧同一个键 announce_welcome_remind；旧规则缺此键时继承 announces）。 */
+        val announceWelcomeRemind: Boolean = false,
         val welcome: Welcome = Welcome(),
     )
 
@@ -104,10 +107,23 @@ object GroupAdmin {
 
     /** 读一个群的规则；没有文件 / 坏 JSON → 契约默认值（welcome 走 bot 级默认）。 */
     fun load(ctx: Context, appid: String, gid: String): Rule {
-        val base = Rule(welcome = defaultWelcome(ctx, appid), announces = defaultAnnounces(ctx, appid))
+        val base = Rule(
+            welcome = defaultWelcome(ctx, appid),
+            announces = defaultAnnounces(ctx, appid),
+            announceWelcomeRemind = defaultAnnounceWelcomeRemind(ctx, appid),
+        )
         val f = file(ctx, appid, gid)
         if (!f.isFile) return base
         val o = runCatching { JSONObject(f.readText(Charsets.UTF_8)) }.getOrNull() ?: return base
+        val announcesVal = if (o.isNull("announces")) base.announces
+        else o.optBoolean("announces", base.announces)
+        // 旧数据兼容：旧规则文件只有 announces，没有 announce_welcome_remind 时继承本群 announces，
+        // 避免老用户升级后开关行为突变。
+        val announceRemindVal = when {
+            !o.isNull("announce_welcome_remind") -> o.optBoolean("announce_welcome_remind", base.announceWelcomeRemind)
+            !o.isNull("announces") -> announcesVal
+            else -> base.announceWelcomeRemind
+        }
         return Rule(
             enabled = if (o.isNull("enabled")) base.enabled else o.optBoolean("enabled", base.enabled),
             mode = normMode(if (o.isNull("mode")) base.mode else o.optString("mode", base.mode)),
@@ -121,8 +137,8 @@ object GroupAdmin {
             else o.optBoolean("recall_enabled", base.recallEnabled),
             botKickEnabled = if (o.isNull("bot_kick_enabled")) base.botKickEnabled
             else o.optBoolean("bot_kick_enabled", base.botKickEnabled),
-            announces = if (o.isNull("announces")) base.announces
-            else o.optBoolean("announces", base.announces),
+            announces = announcesVal,
+            announceWelcomeRemind = announceRemindVal,
             // 本群文件里没有 welcome 就用 bot 级默认（「问候 › 进群欢迎」写的那份）
             welcome = if (o.isNull("welcome")) base.welcome
             else welcome(o.optJSONObject("welcome"), base.welcome),
@@ -149,17 +165,28 @@ object GroupAdmin {
             .put("recall_enabled", rule.recallEnabled)
             .put("bot_kick_enabled", rule.botKickEnabled)
             .put("announces", rule.announces)
+            .put("announce_welcome_remind", rule.announceWelcomeRemind)
             .put("welcome", welcomeJson(rule.welcome))
         return if (AtomicFile.write(file(ctx, appid, key), o.toString(2))) null
         else "写入 " + DIR + "/" + key + ".json 失败"
     }
 
-    /** bot 级进群欢迎（<botdir>/group_admin/_default.json 的 welcome）。 */
     /** _default.json 里的 announces：群文件没写这个键时的兜底（与 Python _gm_conf_of 一致）。 */
     fun defaultAnnounces(ctx: Context, appid: String): Boolean {
         val f = File(dir(ctx, appid), DEFAULT_FILE)
         if (!f.isFile) return false
         val o = runCatching { JSONObject(f.readText(Charsets.UTF_8)) }.getOrNull() ?: return false
+        return o.optBoolean("announces", false)
+    }
+
+    /** _default.json 里的 announce_welcome_remind：缺此键时回落到 _default.json 的 announces。 */
+    fun defaultAnnounceWelcomeRemind(ctx: Context, appid: String): Boolean {
+        val f = File(dir(ctx, appid), DEFAULT_FILE)
+        if (!f.isFile) return false
+        val o = runCatching { JSONObject(f.readText(Charsets.UTF_8)) }.getOrNull() ?: return false
+        if (!o.isNull("announce_welcome_remind")) {
+            return o.optBoolean("announce_welcome_remind", false)
+        }
         return o.optBoolean("announces", false)
     }
 

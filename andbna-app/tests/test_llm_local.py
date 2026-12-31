@@ -100,6 +100,108 @@ class FlattenTests(unittest.TestCase):
                 self.assertEqual(rows(llm_local.flatten_messages(messages, budget=1)), [RULE] + turn)
 
 
+class GrokSearchTests(unittest.TestCase):
+    def setUp(self):
+        self.conf = {"search_provider": "grok", "key": "main", "search_model": "rewrite"}
+        http = patch.object(br, "_http_open")
+        self.http = http.start()
+        self.addCleanup(http.stop)
+        usage = patch.object(br, "_usage_search")
+        self.usage = usage.start()
+        self.addCleanup(usage.stop)
+        self.response = self.http.return_value.__enter__.return_value
+        self.response.status = 200
+        self.meta = {}
+
+    def search(self, data):
+        self.response.read.return_value = json.dumps(data).encode()
+        return br.web_search(" 天气 ", self.conf, meta=self.meta)
+
+    def test_post_and_citations(self):
+        self.conf.update(provider="http:b", http_apis=[
+            {"id": "a", "key": "first"}, {"id": "b", "key": "selected"}])
+        a, b, c = "https://a.org", "https://b.org", "https://c.org"
+        hits = self.search({"status": "completed", "citations": [b, a], "output": [
+            {"type": "web_search_call", "action": {"type": "search", "sources": [
+                {"type": "url", "url": c}, {"type": "url", "url": a}]}},
+            {"type": "reasoning", "content": [{"type": "output_text", "text": "跳过"}]},
+            {"type": "message", "content": [
+                {"type": "output_text", "text": "晴。[[1]](https://a.org)", "annotations": [
+                    {"type": "url_citation", "url": a, "title": "气象台"}]},
+                {"type": "output_text", "text": "微风。"}]},
+        ]})
+        req = self.http.call_args.args[0]
+        self.assertEqual(req.get_method(), "POST")
+        self.assertEqual(req.full_url, "https://api.grok.com/v1/responses")
+        self.assertEqual(req.get_header("Authorization"), "Bearer selected")
+        self.assertEqual(req.get_header("Content-type"), "application/json")
+        self.assertEqual(json.loads(req.data), {
+            "model": "grok-4.7", "input": "天气", "tools": [{"type": "web_search"}],
+            "tool_choice": "required", "store": False})
+        self.assertEqual(hits, [
+            {"title": "气象台", "url": a, "summary": "晴。 微风。"},
+            {"title": "天气", "url": b, "summary": ""},
+            {"title": "天气", "url": c, "summary": ""}])
+        self.assertTrue(self.meta["ok"])
+        self.usage.assert_called_once()
+
+    def test_settings_and_independent_key(self):
+        url = "https://proxy.example.org/grok/responses/"
+        with tempfile.TemporaryDirectory() as base, patch.dict(br._llm, clear=True), \
+                patch.object(br, "_search_auth_mem", None):
+            br.set_search_auth("header:Authorization=Bearer independent", "grok", url)
+            Path(base, "llm.json").write_text(json.dumps({
+                "search_provider": "Grok", "search_base": url, "grok_model": " grok-custom ",
+                "search_model": "rewrite", "enabled_http": False, "search_auth": "none"}))
+            self.conf = br._llm_settings(base)
+        self.assertEqual(self.conf["search_model"], "rewrite")
+        hits = self.search({"output": [{"type": "web_search_call", "queries": ["天气"], "results": [
+            None, {"url": "file:///tmp/test"}, {"url": "https://a.org", "title": "天气预报",
+                                                "snippet": "下雨。"}]}]})
+        self.assertEqual(hits, [{"title": "天气预报", "url": "https://a.org", "summary": "下雨。"}])
+        req = self.http.call_args.args[0]
+        self.assertEqual(req.full_url, url)
+        self.assertEqual(req.get_header("Authorization"), "Bearer independent")
+        self.assertEqual(json.loads(req.data)["model"], "grok-custom")
+
+    def test_switching_backend_does_not_reuse_stale_auth(self):
+        with tempfile.TemporaryDirectory() as base, patch.dict(br._llm, clear=True), \
+                patch.object(br, "_search_auth_mem", None):
+            Path(base, "llm.json").write_text(json.dumps({
+                "search_provider": "grok", "search_base": "https://new.org", "key": "main"}))
+            for provider, url in (("custom", "https://new.org"), ("grok", "https://old.org")):
+                br.set_search_auth("header:Authorization=Bearer old", provider, url)
+                self.conf = br._llm_settings(base)
+                self.assertEqual(self.conf["search_auth"], "none")
+                self.assertEqual(self.search({}), [])
+            self.http.assert_not_called()
+        self.assertEqual(br._redact_secrets("bad key xai-12345678"), "bad key xai-***")
+
+    def test_text_only_and_empty(self):
+        self.assertEqual(self.search({"output": [{"type": "message", "content": [
+            {"type": "output_text", "text": "晴。"}]}]}),
+            [{"title": "天气", "url": "", "summary": "晴。"}])
+        self.assertEqual(self.search({"output": []}), [])
+        self.assertTrue(self.meta["ok"])
+
+    def test_missing_key_and_fetch_do_not_send(self):
+        self.assertEqual(br.web_fetch("https://example.org", self.conf), "")
+        for change in ({"key": ""}, {"enabled_http": False}, {"search_auth": "none"}):
+            self.assertEqual(br.web_search("天气", dict(self.conf, **change), meta=self.meta), [])
+            self.assertFalse(self.meta["ok"])
+        self.usage.assert_not_called()
+        self.http.assert_not_called()
+
+    def test_errors(self):
+        for data in ({"error": {"message": "bad"}, "output": []}, {"output": {}},
+                     {"status": "failed", "output": []}, []):
+            self.assertEqual(self.search(data), [])
+            self.assertFalse(self.meta["ok"])
+        self.http.side_effect = TimeoutError()
+        self.assertEqual(self.search({}), [])
+        self.assertFalse(self.meta["ok"])
+
+
 class LocalToolsTests(unittest.TestCase):
     def reply(self, config, text, images=None, answers=("收到啦",)):
         with tempfile.TemporaryDirectory() as base, patch.object(br, "_base_dir", base), \

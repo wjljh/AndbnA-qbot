@@ -33,6 +33,8 @@ import com.wjljh.andbna.local.BotStore.localModel
 import com.wjljh.andbna.local.BotStore.localTimeoutSec
 import com.wjljh.andbna.local.BotStore.replyJudge
 import com.wjljh.andbna.local.BotStore.searchAuth
+import com.wjljh.andbna.local.BotStore.searchBase
+import com.wjljh.andbna.local.BotStore.searchProvider
 import java.io.File
 import java.util.concurrent.Executors
 import kotlinx.coroutines.CoroutineScope
@@ -649,7 +651,7 @@ object BotHost {
                     }
                 }
             }
-            m.callAttr("set_search_auth", c.searchAuth)
+            m.callAttr("set_search_auth", c.searchAuth, c.searchProvider, c.searchBase)
             m.callAttr("set_bili_cookie", BiliAuth.cookieHeader(c))
             // 「回复判定」：非 @ 消息由模型判要不要插话（random 则按「闲聊概率」掷骰子）
             m.callAttr("set_reply_judge", c.replyJudge, c.chatProb)

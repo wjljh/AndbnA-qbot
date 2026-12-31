@@ -699,7 +699,7 @@ fun BotEditScreen(metrics: Metrics, appid: String, onBack: () -> Unit) {
                     )
                     PrefSwitchRow(
                         title = "发到所有已知群",
-                        summary = "运行记录里出现过的群都发，可到下方「按群单独设置」对群单独配置。",
+                        summary = "运行记录里出现过的群都发，可到下方「按群单独设置」对群单独配置；需群主在群机器人资料卡中开启「机器人主动在群聊内发言」。",
                         checked = greetGroups,
                         onCheckedChange = { greetGroups = it },
                     )

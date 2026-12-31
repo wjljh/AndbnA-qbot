@@ -123,14 +123,61 @@ def _msg_line(who, text, at="", own_ids=(), maxlen=MSG_SNIP, group=""):
     return "%s：%s" % (head, _msg_summary(text, own_ids, maxlen))
 
 
+def _err_text_with_code(e):
+    """拼出异常正文与常见错误码属性，便于识别 40034105 / 22009 等平台业务码。"""
+    parts = []
+    for attr in ("code", "err_code", "retcode"):
+        v = getattr(e, attr, None)
+        if v is not None and str(v).strip():
+            parts.append(str(v).strip())
+    for attr in ("msgs", "message", "msg"):
+        v = getattr(e, attr, None)
+        if v and str(v).strip():
+            parts.append(str(v).strip())
+    s = str(e)
+    if s:
+        parts.append(s)
+    r = repr(e)
+    if r:
+        parts.append(r)
+    return " ".join(parts)
+
+
+def _is_proactive_perm_err(e):
+    """平台拒绝群聊主动消息（40034105 等：群主未开启「机器人主动在群聊内发言」）。"""
+    s = _err_text_with_code(e)
+    if "40034105" in s or "40034106" in s or "机器人主动在群聊内发言" in s:
+        return True
+    if "主动消息" in s and any(k in s for k in ("群主", "资料卡", "无权限", "不允许", "开启", "打开")):
+        return True
+    return False
+
+
+def _is_proactive_quota_err(e):
+    """平台主动消息配额/频次达上限（22009 等）：本时段继续重试无意义。"""
+    s = _err_text_with_code(e)
+    low = s.lower()
+    if "22009" in s:
+        return True
+    if "主动消息" in s and any(k in s for k in ("上限", "次数", "超频", "限频", "配额")):
+        return True
+    if "proactive" in low and ("limit" in low or "quota" in low or "exceed" in low):
+        return True
+    return False
+
+
 def _err_brief(e):
     """把异常压成简短白话原因（简洁档用；详细档仍保留完整 repr）。"""
     raw = _clean_display(str(e))
     if not raw:
         raw = type(e).__name__
     low = raw.lower()
-    if "timed out" in low or isinstance(e, TimeoutError):
+    if "timed out" in low or isinstance(e, (TimeoutError, asyncio.TimeoutError)):
         return "请求超时"
+    if _is_proactive_perm_err(e):
+        if "40034105" in _err_text_with_code(e):
+            return "无权限（40034105）：需群主在群机器人资料卡中开启「机器人主动在群聊内发言」"
+        return "无权限：需群主在群机器人资料卡中开启「机器人主动在群聊内发言」"
     if "无权限" in raw:
         return raw[:36]
     if "connection" in low or "reset" in low or "refused" in low:
@@ -150,7 +197,7 @@ def _log_clean_simple(msg):
 
 _SECRET_URL_QUERY_RE = re.compile(r"(https?://[^\s?#]+)\?[^\s]*", re.I)
 _SECRET_TEXTS = (
-    (re.compile(r"sk-[A-Za-z0-9_\-]{6,}"), "sk-***"),
+    (re.compile(r"((?:sk|xai)-)[A-Za-z0-9_\-]{6,}"), r"\1***"),
     (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._\-]{6,}"), r"\1***"),
     (re.compile(r"(?i)([?&](?:key|api_key|access_token|token)=)[^&\s]+"), r"\1***"),
     (re.compile(r"(?i)(SESSDATA=)[^;\s&]+"), r"\1***"),
@@ -1305,15 +1352,16 @@ def set_llm(key, api, model, vision_model="", judge_model="", summary_model="",
     return "OK"
 
 
-# search_auth 的内存覆盖（Kotlin 侧将来可经 set_search_auth 传进来，避免明文落盘）；
-# None = 没设置，照旧读 llm.json。
+# search_auth 和目标一起替换。写 llm.json 与推送密钥之间可能有请求在读配置，
+# 不能把旧服务的凭据发给新地址。旧版单参数调用仍可用。
 _search_auth_mem = None
 
 
-def set_search_auth(auth):
+def set_search_auth(auth, provider=None, base=""):
     """内存覆盖 search_auth；传 None 恢复读盘回退，传空串表示显式清空。"""
     global _search_auth_mem
-    _search_auth_mem = None if auth is None else str(auth).strip()
+    target = (str(provider).strip().lower(), str(base).strip()) if provider else None
+    _search_auth_mem = None if auth is None else (target, str(auth).strip())
     return "OK"
 
 
@@ -1562,13 +1610,18 @@ def _llm_settings(base_dir, appid=""):
     judge_level = str(c.get("judge_level") or "").strip().lower()
     if judge_level not in _JUDGE_LEVELS:
         judge_level = _JUDGE_LEVEL_DEFAULT
-    provider = str(c.get("search_provider") or "").strip().lower()
-    if provider not in ("deepseek", "searxng", "custom", "off"):
-        provider = "deepseek"        # 旧配置没这个键 → 仍按 DeepSeek 官方
+    provider = _search_provider(c)
     s_base = str(c.get("search_base") or "").strip()
-    raw_auth = (_search_auth_mem if _search_auth_mem is not None
-                else str(c.get("search_auth") or ""))
-    s_auth = str(raw_auth).strip() or ("bearer" if provider == "deepseek" else "none")
+    auth_mem = _search_auth_mem
+    if auth_mem is not None:
+        target, raw_auth = auth_mem
+        if target is not None and target != (provider, s_base):
+            raw_auth = "none"
+        elif provider == "grok" and not raw_auth:
+            raw_auth = "none"
+    else:
+        raw_auth = str(c.get("search_auth") or "")
+    s_auth = raw_auth.strip() or ("bearer" if provider in ("deepseek", "grok") else "none")
     s_fields = str(c.get("search_fields") or "").strip() or "results[].title,url,summary"
     # 余额接口地址只在特殊场景手填（中转站 / 验收时造坏地址）；留空按 api 推导
     balance_api = str(c.get("balance_api") or "").strip()
@@ -1597,6 +1650,7 @@ def _llm_settings(base_dir, appid=""):
             "search_persona_style": config_bool(c.get("search_persona_style"), True),
             "search_auto_decide": config_bool(c.get("search_auto_decide"), True),
             "search_provider": provider, "search_base": s_base,
+            "grok_model": _model_name(c.get("grok_model")) or _GROK_MODEL,
             "search_auth": s_auth, "search_fields": s_fields,
             "balance_api": balance_api,
             "multi_reply_enabled": config_bool(c.get("multi_reply_enabled"), True),
@@ -4606,12 +4660,59 @@ async def _local_time_reply(appid, message, text, key="", group_openid=""):
     return True
 
 
+# 随机问候失败退避 / 止损表（内存态，重启后清零，避免 30 秒死循环轰炸 40034105 等失败目标）：
+#   (bot_root, date_s, target_key) -> {"count": int, "next_ts": float, "stopped": bool, "kind": str}
+# · 权限拒发（40034105 等）或配额上限（22009 等）：本时段直接停止重试（下个时段/重启再试）；
+# · 临时错误（超时/网络/5xx）：按 _GREET_RETRY_DELAYS 退避，累计达到上限后本时段停止重试。
+_greet_fail_state = {}
+_GREET_RETRY_DELAYS = (120.0, 300.0)
+_GREET_SEND_TIMEOUT = 20.0
+
+
+def _greet_fail_should_skip(botdir, date_s, key, now_ts):
+    fk = (_bot_root(botdir), str(date_s), str(key))
+    with _lock:
+        st = _greet_fail_state.get(fk)
+        if not st:
+            return False
+        if st.get("stopped"):
+            return True
+        return float(now_ts) < float(st.get("next_ts") or 0.0)
+
+
+def _greet_fail_record(botdir, date_s, key, now_ts, exc):
+    fk = (_bot_root(botdir), str(date_s), str(key))
+    if _is_proactive_perm_err(exc):
+        kind = "perm"
+    elif _is_proactive_quota_err(exc):
+        kind = "quota"
+    else:
+        kind = "transient"
+    with _lock:
+        prev = _greet_fail_state.get(fk) or {}
+        cnt = int(prev.get("count") or 0) + 1
+        if kind in ("perm", "quota") or cnt > len(_GREET_RETRY_DELAYS):
+            st = {"count": cnt, "next_ts": 0.0, "stopped": True, "kind": kind}
+        else:
+            delay = _GREET_RETRY_DELAYS[cnt - 1]
+            st = {"count": cnt, "next_ts": float(now_ts) + delay, "stopped": False, "kind": kind}
+        _bound_map_set(_greet_fail_state, fk, st, cap=512)
+    return kind, cnt, st["stopped"]
+
+
+def _greet_fail_clear(botdir, date_s, key):
+    fk = (_bot_root(botdir), str(date_s), str(key))
+    with _lock:
+        _greet_fail_state.pop(fk, None)
+
+
 async def _maybe_greet(client, appid, botdir, now=None):
     """随机问候：时段 at 到点后，在 [at, at+window_min) 内随机一刻，按 targets 主动发。
 
     返回发出去的时段名（没发返回空串）。目标由 greetings.json 的
     targets={"owner":true,"groups":false} 决定：主人私聊 / 所有已知群（逐群 0.6s 间隔）。
-    每个「时段|目标」当天只发一次（greeted.json）；enabled=false 一律不发；群发逐群 0.6s。
+    每个「时段|目标」当天只发一次（greeted.json）；enabled=false 一律不发；群发逐群 0.6s；
+    单群失败绝不阻塞其它群，权限拒发（40034105）本时段直接止损、临时错误退避重试。
     由 _sched_loop 每 30 秒调一次，不另起线程。
     """
     ts = time.time() if now is None else float(now)
@@ -4669,21 +4770,43 @@ async def _maybe_greet(client, appid, botdir, now=None):
                                  "随机问候跳过：%s 今天已经发过（时段 %s）" % ("主人私聊", slot["name"]), appid)
             elif not owner:
                 _greet_skip_once(botdir, date_s, "noowner", "随机问候跳过：没有主人 openid", appid)
+            elif _greet_fail_should_skip(botdir, date_s, key, ts):
+                pass
             else:
                 try:
-                    await client.api.post_c2c_message(openid=owner, msg_type=0, content=line)
+                    await asyncio.wait_for(
+                        client.api.post_c2c_message(openid=owner, msg_type=0, content=line),
+                        timeout=_GREET_SEND_TIMEOUT,
+                    )
+                    _greet_fail_clear(botdir, date_s, key)
                     _greet_mark(botdir, date_s, key)
                     log("随机问候：已向主人发送「%s」问候" % slot["name"], appid, cat="系统",
                         detail="随机问候：发主人私聊 成功（openid 前 8 位 %s｜时段 %s｜窗口 %s）" % (
                             _oid8(owner), slot["name"], label))
                     did = slot["name"]
                 except Exception as e:
-                    _greet_skip_once(
-                        botdir, date_s, "err:" + key,
-                        "随机问候发主人失败（%s）" % _err_brief(e),
-                        appid, cat="错误",
-                        detail="随机问候：发主人私聊 失败：%r" % e,
-                    )
+                    kind, cnt, stopped = _greet_fail_record(botdir, date_s, key, ts, e)
+                    if kind == "quota":
+                        _greet_skip_once(
+                            botdir, date_s, "err:" + key,
+                            "随机问候发主人失败：主动消息次数已达平台上限（本时段不再重试）",
+                            appid, cat="错误",
+                            detail="随机问候：发主人私聊 失败（主动消息次数达上限，本时段不再重试）：%r" % e,
+                        )
+                    elif stopped and kind == "transient":
+                        _greet_skip_once(
+                            botdir, date_s, "err_stop:" + key,
+                            "随机问候发主人连续失败 %d 次，本时段不再重试（%s）" % (cnt, _err_brief(e)),
+                            appid, cat="错误",
+                            detail="随机问候：发主人私聊 连续失败 %d 次，本时段停止重试：%r" % (cnt, e),
+                        )
+                    else:
+                        _greet_skip_once(
+                            botdir, date_s, "err:" + key,
+                            "随机问候发主人失败（%s）" % _err_brief(e),
+                            appid, cat="错误",
+                            detail="随机问候：发主人私聊 失败：%r" % e,
+                        )
         if tgt.get("groups"):
             groups = _known_groups(botdir)
             if not groups:
@@ -4692,17 +4815,25 @@ async def _maybe_greet(client, appid, botdir, now=None):
                 key = slot["name"] + "|group:" + gid
                 if key in sent:
                     continue
-                if not _group_conf(botdir, gid)["enabled"]:
-                    _greet_skip_once(
-                        botdir, date_s, "muted:" + key,
-                        "随机问候跳过：%s已静音" % _group_label(botdir, gid),
-                        appid, cat="系统", lv="detail",
-                        detail="随机问候跳过：%s已静音（enabled=false）" % _group_label(botdir, gid),
-                    )
+                if _greet_fail_should_skip(botdir, date_s, key, ts):
                     continue
-                gname_hit = _group_name_fast(botdir, gid)
+                attempted = False
                 try:
-                    await client.api.post_group_message(group_openid=gid, msg_type=0, content=_group_plain(line))
+                    if not _group_conf(botdir, gid)["enabled"]:
+                        _greet_skip_once(
+                            botdir, date_s, "muted:" + key,
+                            "随机问候跳过：%s已静音" % _group_label(botdir, gid),
+                            appid, cat="系统", lv="detail",
+                            detail="随机问候跳过：%s已静音（enabled=false）" % _group_label(botdir, gid),
+                        )
+                        continue
+                    gname_hit = _group_name_fast(botdir, gid)
+                    attempted = True
+                    await asyncio.wait_for(
+                        client.api.post_group_message(group_openid=gid, msg_type=0, content=_group_plain(line)),
+                        timeout=_GREET_SEND_TIMEOUT,
+                    )
+                    _greet_fail_clear(botdir, date_s, key)
                     _greet_mark(botdir, date_s, key)
                     if gname_hit:
                         log("随机问候：已向群「%s」发送「%s」问候" % (gname_hit, slot["name"]),
@@ -4716,13 +4847,38 @@ async def _maybe_greet(client, appid, botdir, now=None):
                                 _oid8(gid), slot["name"], label))
                     did = did or slot["name"]
                 except Exception as e:
-                    _greet_skip_once(
-                        botdir, date_s, "err:" + key,
-                        "随机问候发%s失败（%s）" % (_group_label(botdir, gid), _err_brief(e)),
-                        appid, cat="错误",
-                        detail="随机问候：发%s 失败：%r" % (_group_label(botdir, gid), e),
-                    )
-                await asyncio.sleep(_GROUP_SEND_GAP)
+                    glabel = _group_label(botdir, gid)
+                    kind, cnt, stopped = _greet_fail_record(botdir, date_s, key, ts, e)
+                    if kind == "perm":
+                        _greet_skip_once(
+                            botdir, date_s, "err:" + key,
+                            "随机问候发%s失败：需群主在群机器人资料卡中开启「机器人主动在群聊内发言」（本时段不再重试）" % glabel,
+                            appid, cat="错误",
+                            detail="随机问候：发%s 失败（平台禁止主动消息，需群主开启「机器人主动在群聊内发言」，本时段不再重试）：%r" % (glabel, e),
+                        )
+                    elif kind == "quota":
+                        _greet_skip_once(
+                            botdir, date_s, "err:" + key,
+                            "随机问候发%s失败：该群主动消息次数已达平台上限（本时段不再重试）" % glabel,
+                            appid, cat="错误",
+                            detail="随机问候：发%s 失败（主动消息次数达上限，本时段不再重试）：%r" % (glabel, e),
+                        )
+                    elif stopped:
+                        _greet_skip_once(
+                            botdir, date_s, "err_stop:" + key,
+                            "随机问候发%s连续失败 %d 次，本时段不再重试（%s）" % (glabel, cnt, _err_brief(e)),
+                            appid, cat="错误",
+                            detail="随机问候：发%s 连续失败 %d 次，本时段停止重试：%r" % (glabel, cnt, e),
+                        )
+                    else:
+                        _greet_skip_once(
+                            botdir, date_s, "err:" + key,
+                            "随机问候发%s失败（%s），将退避重试" % (glabel, _err_brief(e)),
+                            appid, cat="错误",
+                            detail="随机问候：发%s 失败（第 %d 次，将退避重试）：%r" % (glabel, cnt, e),
+                        )
+                if attempted:
+                    await asyncio.sleep(_GROUP_SEND_GAP)
         if did:
             return did
     return ""
@@ -6366,6 +6522,11 @@ def _plog(conf, msg, appid=""):
 
 
 def _web_post(conf, path, body, appid="", tag="", provider="deepseek"):
+    headers = {"Authorization": "Bearer " + str(conf.get("key") or "")}
+    return _web_post_json(_web_url(conf, path), headers, body, appid, tag, provider)
+
+
+def _web_post_json(url, headers, body, appid, tag, provider, timeout=_WEB_TIMEOUT):
     """POST 一个联网端点 → (ok, 响应 dict 或错误说明)。日志写清状态码与耗时（不写 Key）。"""
     import json
     import urllib.error
@@ -6375,11 +6536,10 @@ def _web_post(conf, path, body, appid="", tag="", provider="deepseek"):
     code = 0
     try:
         req = urllib.request.Request(
-            _web_url(conf, path), data=json.dumps(body).encode("utf-8"), method="POST",
-            headers={"Content-Type": "application/json",
-                     "Authorization": "Bearer " + str(conf.get("key") or "")},
+            url, data=json.dumps(body).encode("utf-8"), method="POST",
+            headers={**headers, "Content-Type": "application/json"},
         )
-        with _http_open(req, _WEB_TIMEOUT) as r:
+        with _http_open(req, timeout) as r:
             code = int(getattr(r, "status", 200) or 200)
             raw = r.read(_HTTP_WEB_MAX).decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
@@ -6406,18 +6566,21 @@ def _web_post(conf, path, body, appid="", tag="", provider="deepseek"):
     return (True, d) if isinstance(d, dict) else (False, "响应格式错误")
 
 
-# ── 搜索后端（deepseek / searxng / custom / off）────────────────
+# ── 搜索后端（deepseek / grok / searxng / custom / off）────────────────
 #
 # 用户不一定用 DeepSeek：中转站、第三方模型都没有 /v1/tools/*，所以搜索做成可切换后端，
 # 但上层（人设化合成 / 多轮循环 / 链接清洗）只认统一结构 [{"title","url","summary"}]。
 #   deepseek：POST {api 去掉 /chat/completions}/v1/tools/search 与 /v1/tools/fetch，
 #             Bearer 用主模型 Key（原有实现）
+#   grok    ：POST search_base（完整 Responses 地址），grok_model 独立于转述用的 search_model
 #   searxng ：GET {search_base}/search?q=…&format=json → results[].title/url/content
 #   custom  ：GET search_base（含 {query} 占位就替换，否则自动加 ?q=），
 #             鉴权 search_auth（none / bearer / header:Name=Value），
 #             结果字段 search_fields（默认 results[].title,url,summary）
 #   off     ：完全不联网
-_SEARCH_PROVIDERS = ("deepseek", "searxng", "custom", "off")
+_SEARCH_PROVIDERS = ("deepseek", "grok", "searxng", "custom", "off")
+_GROK_URL = "https://api.grok.com/v1/responses"
+_GROK_MODEL = "grok-4.7"
 _DEFAULT_FIELDS = "results[].title,url,summary"
 
 
@@ -6430,7 +6593,7 @@ def _search_provider(conf):
 def _search_headers(conf):
     """按 search_auth 拼请求头（绝不把 Key 写进日志）。"""
     auth = str((conf or {}).get("search_auth") or "").strip()
-    low = auth.lower()
+    low = auth.lower() or ("bearer" if _search_provider(conf) == "grok" else "none")
     h = {"Accept": "application/json", "User-Agent": "AndbnA-bot/1.0"}
     if low in ("", "none"):
         return h
@@ -6529,6 +6692,80 @@ def _parse_fields(spec, data):
     return rows
 
 
+def _grok_hits(data, query, count):
+    """Responses 正文只放首条；先列引用，再用工具来源补全标题、摘要和链接。"""
+    def items(value):
+        return value if isinstance(value, list) else []
+
+    def clean(value):
+        return value.strip() if isinstance(value, str) else ""
+
+    texts, citations, sources = [], [], []
+    for item in data["output"]:
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") == "web_search_call":
+            action = item.get("action")
+            if isinstance(action, dict):
+                sources.extend(items(action.get("sources")))
+            sources.extend(items(item.get("results")))
+        elif item.get("type") == "message":
+            for part in items(item.get("content")):
+                if not isinstance(part, dict) or part.get("type") != "output_text":
+                    continue
+                citations.extend(items(part.get("annotations")))
+                texts.append(clean(part.get("text")))
+
+    citations.extend(items(data.get("citations")))
+    # Responses 默认可能夹带 [[1]](url)，与独立链接去重，避免挤占摘要。
+    inline = re.compile(r"\[\[\d+\]\]\((https?://[^\s)]+)\)")
+    text = " ".join(texts)
+    citations.extend(inline.findall(text))
+    answer = " ".join(inline.sub("", text).split())
+    by_url = {}
+    for src in citations + sources:
+        if isinstance(src, str):
+            src = {"url": src}
+        if not isinstance(src, dict):
+            continue
+        url = clean(src.get("url"))
+        if not url or not _url_public_http(url)[0]:
+            continue
+        row = by_url.setdefault(url, {"url": url, "title": "", "summary": ""})
+        row["title"] = row["title"] or clean(src.get("title"))
+        row["summary"] = (row["summary"] or clean(src.get("snippet"))
+                          or clean(src.get("summary")) or clean(src.get("text")))
+
+    rows = list(by_url.values())[:count]
+    if answer and not rows:
+        return [{"title": query, "url": "", "summary": answer}]
+    for i, row in enumerate(rows):
+        row["title"] = row["title"] or query
+        if i == 0 and answer:
+            row["summary"] = answer
+    return rows
+
+
+def _grok_search(conf, q, count, appid):
+    headers = _search_headers(conf)
+    auth = next((v for k, v in headers.items() if k.lower() == "authorization"), "")
+    if not auth.lower().startswith("bearer ") or not auth[7:].strip():
+        log("联网(grok)：缺少 Bearer 鉴权，请检查搜索 Key 或 HTTP API Key", appid, cat="系统")
+        return False, []
+    url = str(conf.get("search_base") or "").strip() or _GROK_URL
+    body = {"model": _model_name(conf.get("grok_model")) or _GROK_MODEL,
+            "input": q, "tools": [{"type": "web_search"}],
+            "tool_choice": "required", "store": False}
+    _usage_search(_usage_dir(appid))
+    # 服务端先搜索再生成正文，给它比普通 GET 搜索更长的时间。
+    ok, data = _web_post_json(url, headers, body, appid, "search「%s」" % q[:24],
+                              "grok", timeout=60)
+    if (not ok or data.get("error") or data.get("status", "completed") != "completed"
+            or not isinstance(data.get("output"), list)):
+        return False, []
+    return True, _grok_hits(data, q, count)
+
+
 def web_search(query, conf, appid="", count=_WEB_COUNT, meta=None, source="", round_no=0):
     """搜索 → [{"title","url","summary"}]；失败或无结果返回 []。
 
@@ -6548,7 +6785,9 @@ def web_search(query, conf, appid="", count=_WEB_COUNT, meta=None, source="", ro
         return []
     t0 = time.time()
     base = str(conf.get("search_base") or "").strip().rstrip("/")
-    if provider == "searxng":
+    if provider == "grok":
+        ok, rows = _grok_search(conf, q, count, appid)
+    elif provider == "searxng":
         if not base:
             log("联网(searxng)：没填搜索地址（search_base），无法搜索", appid, cat="系统")
             return []
@@ -8044,14 +8283,16 @@ _GROUP_SEND_GAP = 0.6
 def _known_groups(botdir):
     """本 bot 已加入的群 openid（只读已有的运行记录，与 ids_for 同一批来源）。
 
-    known_chats.json 的 chats[kind=group] 为主，memory.json 的 g+openid 键兜底/补充；
-    老设备上可能只写过其中一种，所以两边都读、按出现顺序去重。
+    known_chats.json 的 chats[kind=group] 为主，memory.json 的 g+openid 键与
+    last_sender.json 的 group_openid 兜底/补充；统一走 _bot_root(botdir) 保证缓存键一致，
+    按出现顺序去重。
     """
     out = []
     seen = set()
     if not botdir:
         return out
-    kc = _load_json_cached(os.path.join(botdir, "known_chats.json"), {})
+    root = _bot_root(botdir)
+    kc = _load_json_cached(os.path.join(root, "known_chats.json"), {})
     chats = kc.get("chats") if isinstance(kc, dict) else None
     if isinstance(chats, list):
         for c in chats:
@@ -8063,12 +8304,18 @@ def _known_groups(botdir):
             if oid and oid not in seen:
                 seen.add(oid)
                 out.append(oid)
-    h = _memory(botdir)
+    h = _memory(root)
     for k in h.keys():
         s = str(k)
         if len(s) < 2 or not s.startswith("g"):
             continue
         oid = s[1:].strip()
+        if oid and oid not in seen:
+            seen.add(oid)
+            out.append(oid)
+    ls = _load_json_cached(os.path.join(root, "last_sender.json"), {})
+    if isinstance(ls, dict):
+        oid = str(ls.get("group_openid") or "").strip()
         if oid and oid not in seen:
             seen.add(oid)
             out.append(oid)
@@ -8101,16 +8348,20 @@ async def _send_all_groups(client, t, botdir=""):
     sent = 0
     failed = 0
     for oid in groups:
-        if not _group_conf(botdir, oid)["enabled"]:
-            log("定时消息跳过：%s已静音（enabled=false）"
-                % _group_label(botdir, oid), appid, cat="系统")
-            continue
         try:
-            await client.api.post_group_message(group_openid=oid, msg_type=0, content=_group_plain(text))
+            if not _group_conf(botdir, oid)["enabled"]:
+                log("定时消息跳过：%s已静音（enabled=false）"
+                    % _group_label(botdir, oid), appid, cat="系统")
+                continue
+            await asyncio.wait_for(
+                client.api.post_group_message(group_openid=oid, msg_type=0, content=_group_plain(text)),
+                timeout=_GREET_SEND_TIMEOUT,
+            )
             sent += 1
         except Exception as e:
             failed += 1
-            log("群发失败（%s）：%r" % (_group_label(botdir, oid), e), appid, cat="错误")
+            log("群发失败（%s）：%s" % (_group_label(botdir, oid), _err_brief(e)), appid, cat="错误",
+                detail="群发失败（%s）：%r" % (_group_label(botdir, oid), e))
         await asyncio.sleep(_GROUP_SEND_GAP)
     log("定时消息群发：%d/%d 个群成功" % (sent, len(groups)), appid, cat="系统")
     return sent > 0
@@ -12648,6 +12899,18 @@ def _gm_conf_of(raw, base_welcome=None, base_default=None):
     else:
         announces_on = bool(bd.get("announces", False))
 
+    # 新人入群提醒看群公告（announce_welcome_remind）：
+    # 旧规则文件只有 announces 时默认继承本群 announces，避免老用户升级后行为突变；
+    # 群文件两键都没写时回落 _default.json 的 announce_welcome_remind → _default.json 的 announces → False。
+    if "announce_welcome_remind" in raw and raw.get("announce_welcome_remind") is not None:
+        announce_remind_on = bool(raw.get("announce_welcome_remind"))
+    elif "announces" in raw and raw.get("announces") is not None:
+        announce_remind_on = announces_on
+    elif "announce_welcome_remind" in bd and bd.get("announce_welcome_remind") is not None:
+        announce_remind_on = bool(bd.get("announce_welcome_remind"))
+    else:
+        announce_remind_on = announces_on
+
     return {
         "enabled": bool(raw.get("enabled")),
         "mode": mode,
@@ -12658,6 +12921,7 @@ def _gm_conf_of(raw, base_welcome=None, base_default=None):
         "recall_enabled": bool(raw.get("recall_enabled", True)),
         "bot_kick_enabled": bool(raw.get("bot_kick_enabled", False)),
         "announces": announces_on,
+        "announce_welcome_remind": announce_remind_on,
         "welcome": {"enabled": bool(_w("enabled", False)),
                     "at": bool(_w("at", True)),
                     "text": str(_w("text", "") or "")},
@@ -15862,6 +16126,11 @@ def _gm_welcome_recent(appid, gid, oid, now=None):
 async def _gm_welcome_member_add(appid, botdir, api, gid, member_oid, ts=None, event_id=""):
     gid = str(gid or "")
     member_oid = str(member_oid or "")
+    if gid:
+        try:
+            _note_chat(botdir, "group", gid)
+        except Exception:
+            pass
     conf = group_admin_conf(botdir, gid)
     if not (conf.get("welcome") or {}).get("enabled"):
         log("群管理：成员进群（%s｜%s），但该群欢迎语关着 → 不发"
@@ -15887,18 +16156,25 @@ async def _gm_welcome_member_add(appid, botdir, api, gid, member_oid, ts=None, e
         ok = await _gm_say(api, appid, gid, "", "@新朋友 " + text)
         if ok:
             log("群管理：进群欢迎 markdown @ 失败 → 退回纯文本", appid, cat="系统")
-    if ok and conf.get("announces"):
+    read_ann = bool(conf.get("announces"))
+    remind_ann = bool(conf.get("announce_welcome_remind"))
+    if ok and (read_ann or remind_ann):
         try:
-            version = _mem_version(botdir, "g" + gid)
-            anns = await _gm_announces(api, gid, appid=appid)
-            if anns is not None:
-                await asyncio.to_thread(_gm_remember_announces, botdir, gid, anns, appid, version)
-            if _gm_has_announces(anns):
+            anns = None
+            if read_ann:
+                version = _mem_version(botdir, "g" + gid)
+                anns = await _gm_announces(api, gid, appid=appid)
+                if anns is not None:
+                    await asyncio.to_thread(_gm_remember_announces, botdir, gid, anns, appid, version)
+            # 两个开关独立：
+            # · 只开「新人入群提醒看群公告」时，不拉公告接口/不写记忆，直接发提醒；
+            # · 两项都开时，已拉到公告则仅在群里确有公告时提醒（与老行为一致）。
+            if remind_ann and (not read_ann or _gm_has_announces(anns)):
                 remind = _gm_announce_remind_text(botdir)
                 if remind:
                     await _gm_say(api, appid, gid, "", remind)
         except Exception as e:
-            log("群管理：进群欢迎后提醒看群公告异常（忽略）%r" % e,
+            log("群管理：进群欢迎后处理群公告/提醒异常（忽略）%r" % e,
                 appid, cat="系统", lv="detail")
     if not ok and claim_key:
         # 抢到了却没发出去：释放认领，事件重放时换一只 bot 补，别让这次进群没人欢迎
@@ -16005,6 +16281,11 @@ async def group_add_robot(appid, botdir, api, gid):
     机器人自己没有昵称、事件里也没有成员 openid，所以这里 at 不了人：只发一句欢迎语。
     """
     gid = str(gid or "")
+    if gid:
+        try:
+            _note_chat(botdir, "group", gid)
+        except Exception:
+            pass
     conf = group_admin_conf(botdir, gid)
     if not (conf.get("welcome") or {}).get("enabled"):
         log("群管理：本 bot 被拉进%s，该群欢迎语关着 → 不发" % _group_label(botdir, gid),
@@ -16774,6 +17055,10 @@ async def _handle_group(appid, botdir, message, tag):
     my_name = _my_name(appid)
     from_name, _from_appid, author_oid, from_bot = _sender_of(botdir, message, roster)
     if gid:
+        try:
+            _note_chat(botdir, "group", gid)
+        except Exception:
+            pass
         _arole = _gm_member_role(message)
         if author_oid and _arole:
             _note_member_role(gid, author_oid, _arole)

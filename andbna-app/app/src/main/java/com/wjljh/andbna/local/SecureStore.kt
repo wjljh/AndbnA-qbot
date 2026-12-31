@@ -33,7 +33,7 @@ object SecureStore {
     private const val TAG_BITS = 128
 
     /** 这些 SharedPreferences 键是密钥类字段，读写都走本对象 */
-    val SECRET_PREF_KEYS = setOf("llm_key", "local_secret", "token", "search_auth")
+    val SECRET_PREF_KEYS = setOf("llm_key", "local_secret", "token", "search_auth", "grok_auth")
 
     /** 判断键名是否属于加密密钥类偏好键（含按 id 存的多 HTTP API 密钥 http_api_key_<id>）。 */
     fun isSecretPrefKey(k: String): Boolean = k in SECRET_PREF_KEYS || k.startsWith("http_api_key_")

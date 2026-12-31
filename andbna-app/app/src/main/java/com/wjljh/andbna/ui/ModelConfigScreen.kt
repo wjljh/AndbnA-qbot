@@ -169,6 +169,14 @@ fun ModelConfigScreen(
         mutableStateOf(ModelPrefs.read(ctx, "search_provider").ifBlank { "deepseek" })
     }
     var searchBase by remember { mutableStateOf(ModelPrefs.read(ctx, "search_base")) }
+    var grokBase by remember {
+        mutableStateOf(ModelPrefs.read(ctx, "grok_base").ifBlank { BotStore.DEFAULT_GROK_BASE })
+    }
+    var grokModel by remember {
+        mutableStateOf(ModelPrefs.read(ctx, "grok_model").ifBlank { BotStore.DEFAULT_GROK_MODEL })
+    }
+    var grokReuseKey by remember { mutableStateOf(false) }
+    var grokKey by remember { mutableStateOf("") }
     var searchFields by remember { mutableStateOf(ModelPrefs.read(ctx, "search_fields")) }
     var authMode by remember { mutableStateOf("") }
     var authName by remember { mutableStateOf("") }
@@ -216,7 +224,7 @@ fun ModelConfigScreen(
             val eff = BotStore.readEffectiveLocalConfig(ctx)
             val keyMap = eff.httpApis.associate { it.id to BotStore.readHttpApiKeyState(ctx, it.id, it.api) }
             val authRaw = ModelPrefs.read(ctx, "search_auth")
-            LoadedModelConfig(eff, keyMap, authRaw)
+            LoadedModelConfig(eff, keyMap, authRaw, ModelPrefs.read(ctx, "grok_auth"))
         }
         val eff = loaded.effectiveLocal
         var nextHttp = eff.enabledHttp
@@ -240,6 +248,9 @@ fun ModelConfigScreen(
         localModelCodex = eff.localModelCodex
         localModelAgy = eff.localModelAgy
         localTimeoutSec = eff.localTimeoutSec.toString()
+        grokReuseKey = loaded.grokAuthRaw == "bearer"
+        grokKey = loaded.grokAuthRaw.removePrefix(GROK_AUTH_PREFIX)
+            .takeIf { loaded.grokAuthRaw.startsWith(GROK_AUTH_PREFIX) }.orEmpty()
         authMode = authModeOf(loaded.searchAuthRaw)
         authName = authNameOf(loaded.searchAuthRaw)
         authValue = authValueOf(loaded.searchAuthRaw)
@@ -461,8 +472,15 @@ fun ModelConfigScreen(
         val snapPersonaStyle = personaStyle
         val snapAutoDecide = autoDecide
         val snapSearchProvider = searchProvider
-        val snapSearchBase = searchBase
-        val snapSearchAuth = authWire(authMode, authName, authValue, searchProvider)
+        val isGrok = searchProvider == "grok"
+        val snapSearchBase = if (isGrok) grokBase.ifBlank { BotStore.DEFAULT_GROK_BASE } else searchBase
+        val snapGrokModel = grokModel.trim().ifBlank { BotStore.DEFAULT_GROK_MODEL }
+        val snapSearchAuth = when {
+            !isGrok -> authWire(authMode, authName, authValue, searchProvider)
+            grokReuseKey -> "bearer"
+            grokKey.isBlank() -> "none"
+            else -> GROK_AUTH_PREFIX + grokKey.trim()
+        }
         val snapSearchFields = searchFields
         val snapApis = httpApis
 
@@ -494,6 +512,7 @@ fun ModelConfigScreen(
                         autoDecide = snapAutoDecide,
                         searchProvider = snapSearchProvider,
                         searchBase = snapSearchBase,
+                        grokModel = snapGrokModel,
                         searchAuth = snapSearchAuth,
                         searchFields = snapSearchFields,
                     )
@@ -516,7 +535,7 @@ fun ModelConfigScreen(
                     }
                 }
                 if (!outcome.ok) {
-                    AppToast.show("保存失败：写入 llm.json 失败，配置未同步，未触发重启")
+                    AppToast.show("保存失败：请检查密钥库和配置文件，未同步或重启")
                     return@launch
                 }
                 if (!outcome.pushOk) {
@@ -1057,7 +1076,8 @@ fun ModelConfigScreen(
                 PrefSection(title = "联网搜索") {
                     PrefSwitchRow(
                         title = "联网搜索",
-                        summary = if (webOn) "开启 · #搜 / #读 和自动搜索都能用"
+                        summary = if (webOn && searchProvider == "grok") "开启 · 支持 #搜 和自动搜索，不支持 #读"
+                        else if (webOn) "开启 · #搜 / #读 和自动搜索都能用"
                         else "关闭就完全不出网",
                         checked = webOn,
                         onCheckedChange = { webOn = it },
@@ -1066,6 +1086,7 @@ fun ModelConfigScreen(
                         title = "搜索服务",
                         summary = providerLabel(searchProvider) +
                             if (searchProvider == "deepseek") " · 用当前 HTTP API Key 调 /v1/tools"
+                            else if (searchProvider == "grok") " · " + grokBase.ifBlank { BotStore.DEFAULT_GROK_BASE }
                             else if (searchProvider == "off") "" else " · " +
                                 searchBase.ifBlank { "还未填地址" },
                         items = PROVIDER_LABELS,
@@ -1075,6 +1096,33 @@ fun ModelConfigScreen(
                             AppToast.show("搜索服务已选「" + PROVIDER_LABELS[i] + "」，点保存才落盘")
                         },
                     )
+                    if (searchProvider == "grok") {
+                        PrefCardContent {
+                            PanelEllipsisField(
+                                value = grokBase, onValueChange = { grokBase = it },
+                                hint = BotStore.DEFAULT_GROK_BASE, label = "搜索地址（完整 Responses 地址）",
+                            )
+                            PanelEllipsisField(
+                                value = grokModel, onValueChange = { grokModel = it },
+                                hint = BotStore.DEFAULT_GROK_MODEL, label = "Grok 搜索模型",
+                            )
+                        }
+                        PrefSwitchRow(
+                            title = "复用 HTTP API Key",
+                            summary = if (grokReuseKey) "将当前 HTTP API Key 作为 Bearer 发往搜索地址"
+                            else "使用独立的 Grok API Key",
+                            checked = grokReuseKey,
+                            onCheckedChange = { grokReuseKey = it },
+                        )
+                        if (!grokReuseKey) {
+                            PrefCardContent {
+                                PanelEllipsisField(
+                                    value = grokKey, onValueChange = { grokKey = it },
+                                    hint = "只填密钥，无需 Bearer 前缀", label = "Grok API Key", secret = true,
+                                )
+                            }
+                        }
+                    }
                     if (searchProvider == "searxng" || searchProvider == "custom") {
                         PrefCardContent {
                             PanelEllipsisField(
@@ -1680,9 +1728,10 @@ private fun probeLocalSourceStatus(provider: String): String {
     }
 }
 
-private val PROVIDERS = listOf("deepseek", "searxng", "custom", "off")
+private const val GROK_AUTH_PREFIX = "header:Authorization=Bearer "
+private val PROVIDERS = listOf("deepseek", "grok", "searxng", "custom", "off")
 private val PROVIDER_LABELS = listOf(
-    "DeepSeek 官方", "SearXNG 自建", "自定义 JSON 接口", "关闭，不联网",
+    "DeepSeek 官方", "Grok", "SearXNG 自建", "自定义 JSON 接口", "关闭，不联网",
 )
 
 private fun providerLabel(p: String): String {
@@ -1725,6 +1774,7 @@ private data class LoadedModelConfig(
     val effectiveLocal: BotStore.EffectiveLocalConfig,
     val httpKeyStates: Map<String, SecureStore.PrefState>,
     val searchAuthRaw: String,
+    val grokAuthRaw: String,
 )
 
 private data class SaveModelOutcome(
@@ -1769,7 +1819,7 @@ private object ModelPrefs {
         "llm_reasoning_effort",
         "llm_context_window", "web_search_enabled", "search_persona_style",
         "search_auto_decide", "search_provider", "search_base", "search_auth",
-        "search_fields",
+        "search_fields", "grok_base", "grok_model", "grok_auth",
     )
 
     fun snapshot(ctx: Context): String {
@@ -1789,7 +1839,7 @@ private object ModelPrefs {
                 "search_llm_provider" -> localCfg.searchLlmProvider
                 "vision_provider" -> localCfg.visionProvider
                 "local_quota_limit_percent" -> localCfg.localQuotaLimitPercent.toString()
-                "search_auth" -> {
+                "search_auth", "grok_auth" -> {
                     val st = SecureStore.readPrefState(sp(ctx), k)
                     "${st.plain}|${st.broken}"
                 }
@@ -1822,6 +1872,7 @@ private object ModelPrefs {
         autoDecide: Boolean,
         searchProvider: String,
         searchBase: String,
+        grokModel: String,
         searchAuth: String,
         searchFields: String,
     ): Boolean {
@@ -1835,6 +1886,8 @@ private object ModelPrefs {
             BotStore.MIN_LOCAL_QUOTA_LIMIT_PERCENT,
             BotStore.MAX_LOCAL_QUOTA_LIMIT_PERCENT,
         )
+        // 地址和鉴权同一次提交，加密失败时不让新地址配上旧密钥。
+        val encryptedAuth = SecureStore.encryptOrNull(searchAuth.trim()) ?: return false
         val prefsOk = sp(ctx).edit()
             .putString("provider", normProvider)
             .putString("enabled_http", if (enabledHttp) "1" else "0")
@@ -1856,10 +1909,11 @@ private object ModelPrefs {
             .putString("search_persona_style", if (personaStyle) "1" else "0")
             .putString("search_auto_decide", if (autoDecide) "1" else "0")
             .putString("search_provider", searchProvider.trim().ifBlank { "deepseek" })
-            .putString("search_base", searchBase.trim())
+            .putString(BotStore.searchBasePref(searchProvider), searchBase.trim())
+            .putString(BotStore.searchAuthPref(searchProvider), encryptedAuth)
+            .apply { if (searchProvider == "grok") putString("grok_model", grokModel) }
             .putString("search_fields", searchFields.trim().ifBlank { "results[].title,url,summary" })
             .commit()
-        SecureStore.writePref(sp(ctx), "search_auth", searchAuth.trim())
         val fileOk = BotStore.writeLlmJson(ctx)
         return prefsOk && fileOk
     }

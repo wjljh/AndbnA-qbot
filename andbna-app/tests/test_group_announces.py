@@ -139,7 +139,46 @@ def case_config_contract():
     check("A5 群文件显式 announces=true 覆盖 _default.json=false", c4.get("announces") is True, repr(c4))
 
     c5 = br._gm_conf_of({"announces": True})
-    check("A6 直接调 _gm_conf_of 返回 dict 含 announces 键", c5.get("announces") is True, repr(c5))
+    check("A6 直接调 _gm_conf_of 返回 dict 含 announces 与 announce_welcome_remind 键（旧数据继承）",
+          c5.get("announces") is True and c5.get("announce_welcome_remind") is True, repr(c5))
+
+    # 新键 announce_welcome_remind 的独立配置与旧数据回落契约
+    d_split = os.path.join(BASE, "cfg_bot_split")
+    os.makedirs(d_split, exist_ok=True)
+    cs0 = br.group_admin_conf(d_split, GID_1)
+    check("A7 无配置文件时 announce_welcome_remind 默认 false",
+          cs0.get("announce_welcome_remind") is False, repr(cs0))
+
+    # 旧规则文件只有 announces=true，即使 _default.json 没写或为 false，新键默认继承本群 announces
+    write_admin_file(d_split, "_default", {"announces": False, "announce_welcome_remind": False})
+    write_admin_file(d_split, GID_1, {"announces": True})
+    cs1 = br.group_admin_conf(d_split, GID_1)
+    check("A8 旧群文件仅有 announces=true 时，announce_welcome_remind 继承为 true",
+          cs1.get("announces") is True and cs1.get("announce_welcome_remind") is True, repr(cs1))
+
+    # 旧规则文件只有 announces=false，即使 _default.json 全 true，新键也继承本群 announces=false
+    write_admin_file(d_split, "_default", {"announces": True, "announce_welcome_remind": True})
+    write_admin_file(d_split, GID_1, {"announces": False})
+    cs2 = br.group_admin_conf(d_split, GID_1)
+    check("A9 旧群文件仅有 announces=false 时，announce_welcome_remind 继承为 false",
+          cs2.get("announces") is False and cs2.get("announce_welcome_remind") is False, repr(cs2))
+
+    # _default.json 拆开配：群文件两键都没写时各自回落到 _default.json
+    write_admin_file(d_split, "_default", {"announces": False, "announce_welcome_remind": True})
+    write_admin_file(d_split, GID_2, {"enabled": True})
+    cs3 = br.group_admin_conf(d_split, GID_2)
+    check("A10 群文件两键均缺时分别回落 _default.json",
+          cs3.get("announces") is False and cs3.get("announce_welcome_remind") is True, repr(cs3))
+
+    # 群文件显式拆开：读公告=true + 提醒=false，以及 读公告=false + 提醒=true
+    write_admin_file(d_split, GID_1, {"announces": True, "announce_welcome_remind": False})
+    cs4 = br.group_admin_conf(d_split, GID_1)
+    write_admin_file(d_split, GID_2, {"announces": False, "announce_welcome_remind": True})
+    cs5 = br.group_admin_conf(d_split, GID_2)
+    check("A11 群文件两键可独立开关（互不干扰）",
+          cs4.get("announces") is True and cs4.get("announce_welcome_remind") is False
+          and cs5.get("announces") is False and cs5.get("announce_welcome_remind") is True,
+          (cs4, cs5))
 
 
 # ── B. _gm_announces：分页 / 错误降级 / 缓存 / 并发单飞 ─────────
@@ -489,6 +528,65 @@ def case_welcome_announce_reminder():
         check("E6 welcome.enabled=false 时欢迎和提醒都不发",
               ok is False and len(api_woff.sent) == 0 and len(api_woff._http.calls) == 0,
               "sent=%d calls=%d" % (len(api_woff.sent), len(api_woff._http.calls)))
+
+        # 7) announces=true & announce_welcome_remind=false → 查公告并落快照，但不发「记得看群公告」提醒
+        reset_state()
+        d_s1 = os.path.join(BASE, "wel_bot_read_only")
+        os.makedirs(d_s1, exist_ok=True)
+        write_persona(d_s1, True, "奥黛塔-完整")
+        write_admin_file(d_s1, GID_1, {
+            "announces": True,
+            "announce_welcome_remind": False,
+            "welcome": {"enabled": True, "at": False, "text": ""},
+        })
+        api_ro = FakeApi(FakeHttp(lambda r, p: {"announces": anns, "next_cursor": ""}))
+        ev = br._GmMemberEvent(api_ro, {"d": {"group_openid": GID_1, "member_openid": "MEM_RO"}})
+        ok = asyncio.run(br.group_admin_member_add(BOT_A, d_s1, ev))
+        texts = sent_texts(api_ro)
+        snap = br._gm_snapshot(d_s1, GID_1)
+        check("E7 announces=true & announce_welcome_remind=false → 读公告进快照，但不发提醒",
+              ok is True and len(api_ro._http.calls) == 1
+              and "欢迎进群，请先阅读群规" in snap
+              and len(texts) == 1 and br._GM_WELCOME_BUILTIN["奥黛塔"] in texts[0],
+              "texts=%r calls=%d snap=%r" % (texts, len(api_ro._http.calls), snap[:60]))
+
+        # 8) announces=false & announce_welcome_remind=true → 不拉公告接口/不写快照/不进上下文，但仍发提醒
+        reset_state()
+        d_s2 = os.path.join(BASE, "wel_bot_remind_only")
+        os.makedirs(d_s2, exist_ok=True)
+        write_persona(d_s2, True, "猫娘-完整")
+        write_admin_file(d_s2, GID_1, {
+            "announces": False,
+            "announce_welcome_remind": True,
+            "welcome": {"enabled": True, "at": False, "text": ""},
+        })
+        api_rm = FakeApi(FakeHttp(lambda r, p: {"announces": anns, "next_cursor": ""}))
+        ev = br._GmMemberEvent(api_rm, {"d": {"group_openid": GID_1, "member_openid": "MEM_RM"}})
+        ok = asyncio.run(br.group_admin_member_add(BOT_A, d_s2, ev))
+        texts = sent_texts(api_rm)
+        snap2 = br._gm_snapshot(d_s2, GID_1)
+        msgs2 = br._build_messages(d_s2, "g" + GID_1, "小明", "群公告写的啥？")
+        check("E8 announces=false & announce_welcome_remind=true → 不查公告不写快照，但欢迎后照发提醒",
+              ok is True and len(api_rm._http.calls) == 0 and snap2 == ""
+              and not any("群公告" in str(m.get("content") or "") and "入群须知" in str(m.get("content") or "") for m in msgs2)
+              and len(texts) == 2
+              and br._GM_WELCOME_BUILTIN["猫娘"] in texts[0]
+              and texts[1] == br._GM_ANNOUNCE_REMIND_BUILTIN["猫娘"],
+              "texts=%r calls=%d snap=%r" % (texts, len(api_rm._http.calls), snap2))
+
+        # 9) announce_welcome_remind=true + welcome.enabled=false → 同样什么都不发
+        reset_state()
+        write_admin_file(d_s2, GID_2, {
+            "announces": False,
+            "announce_welcome_remind": True,
+            "welcome": {"enabled": False, "at": False, "text": ""},
+        })
+        api_rm_off = FakeApi(FakeHttp(lambda r, p: {"announces": anns, "next_cursor": ""}))
+        ev = br._GmMemberEvent(api_rm_off, {"d": {"group_openid": GID_2, "member_openid": "MEM_RMOFF"}})
+        ok = asyncio.run(br.group_admin_member_add(BOT_A, d_s2, ev))
+        check("E9 welcome.enabled=false（即使 announce_welcome_remind=true）→ 什么都不发",
+              ok is False and len(api_rm_off.sent) == 0 and len(api_rm_off._http.calls) == 0,
+              "sent=%d calls=%d" % (len(api_rm_off.sent), len(api_rm_off._http.calls)))
     finally:
         br._GM_CLAIM_JITTER = real_jitter
 

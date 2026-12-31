@@ -405,12 +405,154 @@ def test_time():
     shutil.rmtree(base, ignore_errors=True)
 
 
+# ── 6 · 多群失败隔离 / 40034105 不死循环 / 临时错退避 / 群登记 ──────
+class FlakyGroupApi(object):
+    def __init__(self, group_errors=None, c2c_error=None):
+        self.c2c = []
+        self.groups = []
+        self.group_attempts = []
+        self.c2c_attempts = []
+        self.group_errors = dict(group_errors or {})
+        self.c2c_error = c2c_error
+
+    async def post_c2c_message(self, **kw):
+        self.c2c_attempts.append(kw)
+        if self.c2c_error is not None:
+            raise self.c2c_error
+        self.c2c.append(kw)
+
+    async def post_group_message(self, **kw):
+        gid = kw.get("group_openid")
+        self.group_attempts.append(gid)
+        err = self.group_errors.get(gid)
+        if err is not None:
+            if callable(err):
+                exc = err()
+                if exc is not None:
+                    raise exc
+            else:
+                raise err
+        self.groups.append(kw)
+
+
+def test_group_failure_isolation_and_backoff():
+    print("[6] 多群失败隔离与退避止损")
+    base = tempfile.mkdtemp(prefix="andbna-greet-fail-")
+    br._base_dir = base
+    br._greet_fail_state.clear()
+    br._greet_skip_logged.clear()
+    write(os.path.join(base, "llm.json"), {"log_level": "simple"})
+    bot = mkbot(base, "botF")
+    write(os.path.join(bot, "owner.json"), {"member_openid": "OWNER1234", "user_openid": "OWNER1234"})
+    write(os.path.join(bot, "group_names.json"), {
+        "0A941AAE11111111": {"name": "AndbnA", "ts": time.time()},
+        "2B882BBF22222222": {"name": "正常群", "ts": time.time()},
+    })
+    write(os.path.join(bot, "known_chats.json"), {"chats": [
+        {"openid": "0A941AAE11111111", "kind": "group"},
+        {"openid": "2B882BBF22222222", "kind": "group"},
+    ]})
+    write(os.path.join(bot, "greetings.json"),
+          {"preset": False, "enabled": True, "targets": {"owner": True, "groups": True}, "slots": SLOTS})
+
+    # 1) 群 1 报 40034105（未开启主动消息）+ 主人失败：不能阻塞群 2，且 31s 后不再重试群 1
+    perm_exc = RuntimeError(
+        '消息发送失败，群聊主动消息需要群主在群机器人资料卡中打开"机器人主动在群聊内发言" (code=40034105)'
+    )
+    api = FlakyGroupApi(
+        group_errors={"0A941AAE11111111": perm_exc},
+        c2c_error=RuntimeError("code=22009 主动消息次数已达上限"),
+    )
+    cli = type("C", (), {"api": api})()
+    date_s = "2026-11-10"
+    plan = plan_of(bot, date_s, "早上", "botF")
+
+    real_gap = br._GROUP_SEND_GAP
+    br._GROUP_SEND_GAP = 0.0
+    try:
+        clear_logs()
+        got1 = asyncio.get_event_loop().run_until_complete(br._maybe_greet(cli, "botF", bot, now=plan + 1))
+        check("群1 40034105 且主人失败 → 群2 仍正常收到问候",
+              got1 == "早上" and len(api.groups) == 1 and api.groups[0]["group_openid"] == "2B882BBF22222222",
+              (got1, api.groups))
+        check("日志清楚提示群主开启「机器人主动在群聊内发言」且不再重试",
+              "机器人主动在群聊内发言" in logs() and "本时段不再重试" in logs(), logs())
+
+        # 连续 5 轮 31 秒调度：群 1 与主人都不应再被打
+        for step in (31, 62, 93, 200, 500):
+            asyncio.get_event_loop().run_until_complete(br._maybe_greet(cli, "botF", bot, now=plan + 1 + step))
+        check("40034105 群本时段不再 31 秒死循环重试（只尝试 1 次）",
+              api.group_attempts.count("0A941AAE11111111") == 1, api.group_attempts)
+        check("22009 配额上限本时段不再重试（只尝试 1 次）",
+              len(api.c2c_attempts) == 1, len(api.c2c_attempts))
+
+        # 下个时段（午间）：群主如果打开开关，群 1 应能恢复发送
+        api.group_errors.pop("0A941AAE11111111", None)
+        api.c2c_error = None
+        plan_noon = plan_of(bot, date_s, "午间", "botF")
+        got_noon = asyncio.get_event_loop().run_until_complete(br._maybe_greet(cli, "botF", bot, now=plan_noon + 1))
+        noon_gids = [g["group_openid"] for g in api.groups[1:]]
+        check("下个时段（午间）群1 重新尝试并发送成功",
+              got_noon == "午间" and "0A941AAE11111111" in noon_gids and "2B882BBF22222222" in noon_gids,
+              (got_noon, noon_gids))
+
+        # 2) 临时错误退避重试：+30s 跳过、+121s 重试恢复；连续失败 3 次后止损
+        date_t = "2026-11-11"
+        plan_t = plan_of(bot, date_t, "早上", "botF")
+        tries = {"g1": 0}
+        def flaky_once():
+            tries["g1"] += 1
+            return TimeoutError("timed out") if tries["g1"] == 1 else None
+        api2 = FlakyGroupApi(group_errors={
+            "0A941AAE11111111": flaky_once,
+            "2B882BBF22222222": ConnectionResetError("connection reset"),
+        })
+        cli2 = type("C", (), {"api": api2})()
+        clear_logs()
+        asyncio.get_event_loop().run_until_complete(br._maybe_greet(cli2, "botF", bot, now=plan_t + 1))
+        check("临时错误第1次失败后记入退避",
+              api2.group_attempts.count("0A941AAE11111111") == 1
+              and api2.group_attempts.count("2B882BBF22222222") == 1, api2.group_attempts)
+        # +31s 处于 120s 退避窗内，不重打
+        asyncio.get_event_loop().run_until_complete(br._maybe_greet(cli2, "botF", bot, now=plan_t + 32))
+        check("退避窗内（+31s）不重复打失败群",
+              api2.group_attempts.count("0A941AAE11111111") == 1
+              and api2.group_attempts.count("2B882BBF22222222") == 1, api2.group_attempts)
+        # +125s 到第2次尝试：群1恢复成功，群2第2次失败（进入300s退避）
+        asyncio.get_event_loop().run_until_complete(br._maybe_greet(cli2, "botF", bot, now=plan_t + 126))
+        check("退避期满（+125s）群1 重试并发送成功",
+              any(g["group_openid"] == "0A941AAE11111111" for g in api2.groups), api2.groups)
+        # +200s 仍在300s退避窗内
+        asyncio.get_event_loop().run_until_complete(br._maybe_greet(cli2, "botF", bot, now=plan_t + 200))
+        check("第2次退避窗内（300s）不再打群2",
+              api2.group_attempts.count("2B882BBF22222222") == 2, api2.group_attempts)
+        # +430s 第3次失败 → 本时段止损
+        asyncio.get_event_loop().run_until_complete(br._maybe_greet(cli2, "botF", bot, now=plan_t + 430))
+        asyncio.get_event_loop().run_until_complete(br._maybe_greet(cli2, "botF", bot, now=plan_t + 1000))
+        check("临时错误连续 3 次失败后本时段止损",
+              api2.group_attempts.count("2B882BBF22222222") == 3 and "连续失败 3 次" in logs(),
+              (api2.group_attempts, logs()))
+
+        # 3) group_add_robot 登记新群 + last_sender.json 兜底进 _known_groups
+        bot2 = mkbot(base, "botF2")
+        asyncio.get_event_loop().run_until_complete(
+            br.group_add_robot("botF2", bot2, api, "NEWGROUP_ADDED_01"))
+        write(os.path.join(bot2, "last_sender.json"), {"group_openid": "LASTSENDER_GRP_02", "member_openid": "U1"})
+        kg = br._known_groups(bot2)
+        check("group_add_robot 与 last_sender.json 均纳入 _known_groups",
+              "NEWGROUP_ADDED_01" in kg and "LASTSENDER_GRP_02" in kg, kg)
+    finally:
+        br._GROUP_SEND_GAP = real_gap
+        shutil.rmtree(base, ignore_errors=True)
+
+
 def main():
     test_migrate()
     test_inject()
     test_greet()
     test_targets()
     test_time()
+    test_group_failure_isolation_and_backoff()
     print("\n%d ok / %d fail" % (len(OK), len(FAIL)))
     return 1 if FAIL else 0
 

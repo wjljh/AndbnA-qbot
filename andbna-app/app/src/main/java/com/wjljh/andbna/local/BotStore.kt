@@ -1655,8 +1655,11 @@ object BotStore {
             sp(this).edit().putString("search_persona_style", if (v) "1" else "0").apply()
         }
 
+    const val DEFAULT_GROK_BASE = "https://api.grok.com/v1/responses"
+    const val DEFAULT_GROK_MODEL = "grok-4.7"
+
     /**
-     * 搜索后端（默认 deepseek）：deepseek / searxng / custom / off。
+     * 搜索后端（默认 deepseek）：deepseek / grok / searxng / custom / off。
      *
      * 后端可换，上层只认统一结构 [{title,url,summary}]：中转站与第三方模型通常没有
      * DeepSeek 那套 /v1/tools 接口，那就改用自建 SearXNG 或自定义 JSON 接口。
@@ -1668,18 +1671,24 @@ object BotStore {
             sp(this).edit().putString("search_provider", v.trim().ifBlank { "deepseek" }).apply()
         }
 
-    /** 搜索后端地址：searxng 填实例根地址，custom 填带 {query} 占位（或不带、自动加 ?q=）的地址。 */
+    // Grok 与自建搜索分开保存，切换服务时不把地址和密钥带到另一个后端。
+    fun searchBasePref(provider: String) = if (provider == "grok") "grok_base" else "search_base"
+    fun searchAuthPref(provider: String) = if (provider == "grok") "grok_auth" else "search_auth"
+
+    /** 搜索后端地址：grok 填完整 Responses 地址，searxng 填实例根地址，custom 填带 {query} 占位（或不带、自动加 ?q=）的地址。 */
     var Context.searchBase: String
-        get() = sp(this).getString("search_base", "").orEmpty()
+        get() = sp(this).getString(searchBasePref(searchProvider), "").orEmpty()
+            .ifBlank { if (searchProvider == "grok") DEFAULT_GROK_BASE else "" }
         set(v) {
-            sp(this).edit().putString("search_base", v.trim()).apply()
+            sp(this).edit().putString(searchBasePref(searchProvider), v.trim()).apply()
         }
 
     /** 搜索鉴权：none / bearer（用主模型 Key）/ header:Name=Value；SharedPreferences 侧走 Keystore 加密。 */
     var Context.searchAuth: String
-        get() = SecureStore.readPref(sp(this), "search_auth")
+        get() = SecureStore.readPref(sp(this), searchAuthPref(searchProvider))
+            .ifBlank { if (searchProvider == "grok") "none" else "" }
         set(v) {
-            SecureStore.writePref(sp(this), "search_auth", v)
+            SecureStore.writePref(sp(this), searchAuthPref(searchProvider), v)
         }
 
     /** 自定义后端的结果字段路径：默认 results[].title,url,summary。 */
@@ -2169,6 +2178,7 @@ object BotStore {
             // search_auth 含鉴权密钥不再明文落盘 llm.json，由 BotHost.pushRuntimeConfig 经 set_search_auth 推入 Python 内存
             .put("search_provider", ctx.searchProvider)
             .put("search_base", ctx.searchBase)
+            .put("grok_model", prefs.getString("grok_model", "").orEmpty().ifBlank { DEFAULT_GROK_MODEL })
             .put("search_fields", ctx.searchFields)
             // Bot 互聊（1.0.8）：多 bot 谁回 / 连续发言上限 / 静默分钟 / 真人每小时上限 / 回复延迟
             .put("gate_enabled", ctx.botGateEnabled)

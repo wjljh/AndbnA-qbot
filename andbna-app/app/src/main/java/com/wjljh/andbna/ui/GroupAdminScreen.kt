@@ -359,10 +359,17 @@ private fun AdminRuleScreen(
                 icon = Icons.Filled.Tune,
             )
             PrefSwitchRow(
-                title = "让 bot 读群公告",
-                summary = "开启后把本群公告读进记忆；新人入群时顺带提醒看群公告",
+                title = "允许 bot 看群公告",
+                summary = "开启后把本群公告读进记忆与上下文",
                 checked = r.announces,
                 onCheckedChange = { v -> edit { it.copy(announces = v) } },
+                icon = Icons.Filled.Campaign,
+            )
+            PrefSwitchRow(
+                title = "新人入群提醒看群公告",
+                summary = "开启后在进群欢迎语之后提醒新成员看群公告（需已开启进群欢迎）",
+                checked = r.announceWelcomeRemind,
+                onCheckedChange = { v -> edit { it.copy(announceWelcomeRemind = v) } },
                 icon = Icons.Filled.Campaign,
             )
             PrefDivider()
